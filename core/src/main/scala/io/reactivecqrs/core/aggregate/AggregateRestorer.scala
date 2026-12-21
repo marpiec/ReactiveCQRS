@@ -13,12 +13,17 @@ import io.reactivecqrs.core.util.Errors
 
 /** An aggregate's version and root as read from the store; the root is null once the aggregate was deleted.
   * `fromSnapshot`: the version of the snapshot the state was read from, if one was used. `generation`: the history
-  * generation the state was read at, which a snapshot of it must be written with (F119); 0 without snapshots. */
-case class Restored[AGGREGATE_ROOT](version: AggregateVersion, root: AGGREGATE_ROOT, fromSnapshot: Option[AggregateVersion] = None, generation: Int = 0)
+  * generation the state was read at, which a snapshot of it must be written with (F119); 0 without snapshots.
+  * `otherType`: the aggregate is of another type, restored anyway (`aggregate-type-check = "log"`, F352). */
+case class Restored[AGGREGATE_ROOT](version: AggregateVersion, root: AGGREGATE_ROOT, fromSnapshot: Option[AggregateVersion] = None, generation: Int = 0,
+                                    otherType: Boolean = false)
 
-/** F197: the aggregate is of another type than the one restoring it (an id sent to the wrong command bus). */
-class AggregateTypeMismatchException(val aggregateId: AggregateId, val storedType: String, val expectedType: String)
-  extends IllegalStateException("Aggregate " + aggregateId.asLong + " is a " + storedType + ", not a " + expectedType)
+/** F197: the aggregate is of another type than the one restoring it (an id sent to the wrong command bus). With
+  * `aggregate-type-check = "log"` it is restored anyway, and a failure of that restore is this, with the failure as its
+  * cause (F352): the sender's mistake, not the aggregate's. */
+class AggregateTypeMismatchException(val aggregateId: AggregateId, val storedType: String, val expectedType: String, cause: Throwable = null)
+  extends IllegalStateException("Aggregate " + aggregateId.asLong + " is a " + storedType + ", not a " + expectedType +
+    (if (cause == null) "" else "; restoring it as one failed"), cause)
 
 /**
   * Reads aggregates of one type from the event store: their state at the newest version, at a version or at an
@@ -48,11 +53,20 @@ class AggregateRestorer[AGGREGATE_ROOT](eventStore: EventStoreState,
     // F119: read before the history, so the state is never paired with a later generation than its own. Read for every
     // context, as owners that may share their aggregate compare it with the store's (F131, F144).
     val (stored, storedType) = eventStore.generationAndType(aggregateId)
-    for (expected <- aggregateType; actual <- storedType if actual != expected.typeName) {
-      val mismatch = new AggregateTypeMismatchException(aggregateId, actual, expected.typeName)
+    val otherType = for (expected <- aggregateType; actual <- storedType if actual != expected.typeName) yield (actual, expected.typeName)
+    otherType.foreach { case (actual, expected) =>
+      val mismatch = new AggregateTypeMismatchException(aggregateId, actual, expected)
       if (refuseOtherTypes) throw mismatch else log.error(mismatch.getMessage + "; restored anyway (reactivecqrs.aggregate-type-check = log)")
     }
     val generation = if (at.isEmpty) stored else 0
+    // F352: restored anyway, its failure is the mismatch's, so the owner records nothing of the aggregate.
+    try restoreRead(aggregateId, at, generation).copy(otherType = otherType.isDefined) catch {
+      case NonFatal(e) if otherType.isDefined && !Errors.transient(e) =>
+        throw new AggregateTypeMismatchException(aggregateId, otherType.get._1, otherType.get._2, e)
+    }
+  }
+
+  private def restoreRead(aggregateId: AggregateId, at: Option[Either[AggregateVersion, Instant]], generation: Int): Restored[AGGREGATE_ROOT] = {
     usableSnapshot(aggregateId, at) match {
       case Some(snapshot) =>
         val (version, root) = applyAfter(aggregateId, snapshot.version, snapshot.state, at.flatMap(_.left.toOption))

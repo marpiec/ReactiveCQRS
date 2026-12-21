@@ -11,14 +11,16 @@ import io.reactivecqrs.core.commandhandler.AggregateCommandBusActor.PassivateAgg
 import io.reactivecqrs.core.commandhandler.{AggregateCommandBusActor, PostgresCommandResponseState}
 import io.reactivecqrs.core.eventbus.EventsBusActor
 import io.reactivecqrs.core.eventbus.EventsBusActor.RegisterSubscribers
-import io.reactivecqrs.core.eventstore.{NewEvents, PostgresEventStoreState}
+import io.reactivecqrs.core.eventstore.{NewEvents, PostgresEventStoreState, RestoreFailureSource}
 import io.reactivecqrs.core.types.PostgresTypesNamesState
 import io.reactivecqrs.core.uid.{PostgresUidGenerator, UidGeneratorActor}
 import io.reactivecqrs.testdomain.shoppingcart._
 import io.reactivecqrs.testkit.{CommonSpec, TestDatabase, TestIds}
-import org.apache.pekko.actor.{ActorRef, Props}
+import com.typesafe.config.ConfigFactory
+import org.apache.pekko.actor.{ActorRef, ActorSystem, Props}
 import scalikejdbc._
 
+import scala.concurrent.Await
 import scala.concurrent.duration._
 import scala.util.{Random, Try}
 
@@ -216,7 +218,50 @@ class SnapshotSpec extends CommonSpec {
       commandBus.askFor[Try[Aggregate[ShoppingCart]]](GetAggregate(cartId)).get.version mustBe AggregateVersion(3)
       system.stop(folders)
     }
+
+    // F352: "log" restores the other type anyway; what comes of it is the sender's mistake, not the aggregate's state.
+    Scenario("with aggregate-type-check = log, a restore as another type neither records nor clears the aggregate's restore failure") {
+      val logging = ActorSystem("type-check-log", ConfigFactory.parseString("reactivecqrs.aggregate-type-check = log").withFallback(ConfigFactory.load()))
+      try {
+        Given("a cart, and a bus of folders whose handlers take no cart event")
+        val cartId = storedCart()
+        val folders = logging.actorOf(AggregateCommandBusActor(new FolderContext, uidGenerator, eventStore, responses, eventBus))
+
+        When("the cart's id is sent to it")
+        val failed = folders.askFor[Try[Aggregate[Folder]]](GetAggregate(cartId))
+
+        Then("the answer names both types, and nothing is recorded of the cart")
+        failed.failed.get.getMessage must include("is a " + classOf[ShoppingCart].getName + ", not a " + classOf[Folder].getName)
+        ownerFailureOf(cartId) mustBe None
+
+        Given("another cart with its own owner failure on record, and a bus of folders whose handlers take any event")
+        val recordedCart = storedCart()
+        DB.autoCommit { implicit session =>
+          sql"""INSERT INTO restore_failures (aggregate_id, source, subscriber, type_id, space_id, version, error_class, error, first_seen, last_seen, times)
+               | VALUES (${recordedCart.asLong}, 'owner', '', ${typesNamesState.typeIdByClassName(classOf[ShoppingCart].getName)}, -1, 1,
+               |   'java.lang.IllegalStateException', 'the cart''s own failure', now(), now(), 1)""".stripMargin.update()
+        }
+        // A store of its own: one that saw the table empty would skip the delete for 10 s, and the scenario would pass unfixed.
+        val freshStore = new PostgresEventStoreState(mpjsons, typesNamesState, aggregateVersionLimit = 200000)
+        val lenient = logging.actorOf(AggregateCommandBusActor(new FolderContext {
+          override def eventHandlers = (_, _, folder) => { case _ => folder }
+          override val snapshots: Option[SnapshotPolicy] = None
+        }, uidGenerator, freshStore, responses, eventBus))
+
+        When("its id is sent to it, and restores")
+        lenient.askFor[Try[Aggregate[Folder]]](GetAggregate(recordedCart)) mustBe a[scala.util.Success[_]]
+
+        Then("the cart's own record stays")
+        ownerFailureOf(recordedCart) mustBe Some(classOf[ShoppingCart].getName)
+      } finally {
+        Await.result(logging.terminate(), 30.seconds)
+      }
+    }
   }
+
+  // The type of the owners' restore failure of the aggregate, if one is recorded.
+  private def ownerFailureOf(id: AggregateId): Option[String] =
+    eventStore.restoreFailures().find(r => r.aggregateId == id && r.source == RestoreFailureSource.Owner).map(_.aggregateType.typeName)
 
   Feature("Snapshots that would be wrong are deleted with the change that makes them wrong") {
 

@@ -4,6 +4,10 @@ Notable changes of ReactiveCQRS, newest first. Dates are DD/MM/YYYY.
 
 ## Unreleased
 
+- **Fixed: with `aggregate-type-check = "log"`, an id sent to another type's bus leaves no restore failure** (F352).
+  A restore as the wrong type that fails is answered with `AggregateTypeMismatchException` (naming both types, the
+  failure as its cause) and is not recorded in `restore_failures`; one that succeeds no longer deletes the aggregate's
+  own record. **New:** `Restored.otherType`.
 - **Changed: a build reads an aggregate once, or a part at a time** (D97, chapters 10 and 21). An aggregate whose events
   fit a chunk is read once, its events and its state together (1.0.5 read the events, then the whole history again for
   the state). A longer one gets its state first and its events a chunk at a time, as the projection takes them: 1.0.5

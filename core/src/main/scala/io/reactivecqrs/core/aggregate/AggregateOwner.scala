@@ -243,7 +243,8 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
         snapshotVersion = restored.fromSnapshot.getOrElse(AggregateVersion.ZERO)
         generation = restored.generation
         restoreFailure = None
-        recorded(eventStore.clearRestoreFailure(aggregateId, RestoreFailureSource.Owner))
+        // F352: one of another type restored anyway says nothing of the aggregate either: its own record stays.
+        if (!restored.otherType) recorded(eventStore.clearRestoreFailure(aggregateId, RestoreFailureSource.Owner))
         None
       case Failure(e) =>
         log.error(e, "Restoring aggregate " + aggregateId.asLong + " of type " + aggregateType.simpleName + " failed, retry after " + failedRestoreRetryAfter)
