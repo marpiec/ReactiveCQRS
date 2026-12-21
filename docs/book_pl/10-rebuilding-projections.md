@@ -247,7 +247,9 @@ odczytem nigdy nie każe ci czekać. Trzy kolejne liczby mówią, na co poszedł
 (czytanie zdarzeń każdego agregatu i odtwarzanie stanów, na wątkach budowy) oraz `waitingMillis`
 (czekanie, aż projekcja nałoży swoje porcje). Budowę, która głównie czeka, ogranicza praca samej
 projekcji; tę, która głównie odtwarza, czytanie magazynu i obsługa zdarzeń agregatów. Gdy żaden budowniczy nie pracuje, nadzorca odpowiada
-`Waiting` (budowa czeka na swoją kolej albo na restart po błędzie) lub `NoBuild`. Pozostałe liczby
+`Waiting` (budowa czeka na swoją kolej, na restart po błędzie albo, już dogoniwszy magazyn, na coś, co
+nie pozwala jej przejąć obsługi), `Starting` (sama projekcja startuje albo startuje ponownie, bo jej
+instancja się zatrzymała) lub `NoBuild`. Pozostałe liczby
 to: wysłane zdarzenia, wypełnione luki, agregaty przekazane do dostarczania na żywo i zdarzenia,
 których nie udało się odczytać.
 
@@ -262,7 +264,12 @@ Stan odpowiada też na dwa pytania, które każdy zadaje, gdy długa budowa trwa
   ostatnio przeczytał stronę. Gdy coś nie pozwala budowie iść dalej, a ona sama próbuje ponownie,
   `retrying` mówi co, a `retryingSince` od kiedy: `the store could not be read: ...`, `the projection
   could not apply a chunk: ...` albo, w fazie `Waiting`, że budowniczy lub instancja budowy zatrzymali
-  się i ruszą ponownie. Gdy budowa znów idzie, `retrying` jest puste.
+  się i ruszą ponownie. W fazie `Waiting` `retrying` mówi też, co nie pozwala przejąć obsługi budowie,
+  która dogoniła magazyn, a co możesz zakończyć tylko ty: `caught up; 3 failed subscriptions keep it
+  from replacing the active build: retry or skip them ...` ([rozdział 21](21-rebuilds-and-repairs.md)),
+  brak kontekstu w `ProjectionsSettings.contexts` albo rejestr zmieniony przez inny proces. W fazie
+  `Starting` mówi, dlaczego nie startuje własna instancja projekcji. Gdy budowa znów idzie, `retrying`
+  jest puste.
 
 Stan ze starym `lastProgressAt` i pustym `retrying` oznacza więc jeden długi krok, zwykle twoją
 projekcję nakładającą porcję; stan z ustawionym `retrying` oznacza, że budowa czeka, aż coś innego

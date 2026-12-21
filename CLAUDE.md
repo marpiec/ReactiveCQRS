@@ -218,7 +218,7 @@ Design of the delivery work in M2: `docs/design/M2-delivery.md`.
   `ERROR` phases. `SagaActor` (the 0.12 way, subclassing the runner) is deprecated and runs on the same
   state machine, `SagaRunning`.
 - **`OnlineJobsRunner`** (`core/.../jobs/`, 1.0.1-RC2, D91) — opt-in (`OnlineJobs.start`, a singleton plus an advisory
-  lock): the online jobs in order (indexes, spaces), saved in `online_jobs`
+  lock): the online jobs in order (indexes, spaces, leftovers: 0.12's unused tables, F360), saved in `online_jobs`
   and skipped once done; long statements on its own connection with `longStatementTimeout`. `BuildHold.untilStoreReady` in
   `ProjectionsSettings.holdBuilds` holds full builds until the store's `buildReadiness` (or `releaseBuildHold()`).
 - **`UidGeneratorActor`** — hands out id pools (`PostgresUidGenerator` reads
@@ -270,7 +270,7 @@ procedures** (`add_event`, `add_undo_event`, `add_duplication_event`) defined in
 ### Event bus tables (unused since 1.0)
 - **`event_bus`** (the 0.12 cursor of the last published version per aggregate) and
   **`events_to_route`** are no longer read or written: the bus keeps no cursor (D7).
-  Existing databases keep them until a later contract step (D24).
+  The online job `leftovers` drops them (`dropLegacyTables`, F360, D24's contract step).
 
 ### Projections / subscriptions / sagas / commands / documents
 - **`subscriptions`** (`SubscriptionsState.scala`) — per (subscriber type,

@@ -210,11 +210,14 @@ val projections = new Projections(system, ProjectionsSettings(eventStore, subscr
   contexts, holdBuilds = Some(BuildHold.untilStoreReady(eventStore))))
 ```
 
-`OnlineJobs.start` (na każdym węźle; w klastrze to singleton) wykonuje dwa zadania, jedno po drugim:
+`OnlineJobs.start` (na każdym węźle; w klastrze to singleton) wykonuje trzy zadania, jedno po drugim:
 
 1. **`indexes`**: duże indeksy magazynu zdarzeń i indeks każdej tabeli dokumentów według organizacji;
 2. **`spaces`**: organizację agregatów zapisanych, zanim ją miały, z twoim `spaceOf`
-   ([rozdział 16](16-organizations.md)).
+   ([rozdział 16](16-organizations.md));
+3. **`leftovers`**: usuwa tabele, których używało ReactiveCQRS 0.12, a których 1.0 nigdy nie czyta
+   (`event_bus`, `events_to_route` i ich sekwencje), każdą z ostrzeżeniem w logu. Po nim aplikacja na
+   0.12 nie ruszy na tej bazie bez kopii zapasowej.
 
 Każde idzie w tempie opisanym niżej i każde zapisuje się w tabeli `online_jobs`, gdy się skończy: węzeł,
 który zatrzyma się w połowie, zostawia pracę następnemu, a ten pomija to, co skończone. Naraz pracuje tylko jeden (trzyma blokadę doradczą PostgreSQL), a jego
@@ -226,7 +229,7 @@ idzie:
 import io.reactivecqrs.core.jobs.OnlineJobs.{GetOnlineJobsStatus, RetryOnlineJobs}
 
 onlineJobs ? GetOnlineJobsStatus  // OnlineJobsStatus(jobs, buildHoldReleased, readiness)
-onlineJobs ? RetryOnlineJobs      // runs the failed jobs again
+onlineJobs ? RetryOnlineJobs      // runs the failed jobs again, and those done with something left
 eventStore.releaseBuildHold()     // the override: held builds start, ready or not
 ```
 
@@ -238,6 +241,16 @@ też ponownie przy następnym starcie) albo, jeśli budowy mają ruszyć mimo to
 `eventStore.releaseBuildHold()`, które zwalnia je na każdym węźle, na stałe. Śledzą to metryki
 `reactivecqrs.online.job` (0 czeka, 1 działa, 2 gotowe, 3 porażka) i `reactivecqrs.online.job.progress`,
 według `job`, a każda zmiana stanu zadania to jedna linia w logu.
+
+Stan `Done` albo `Waiting` może ukryć dwie rzeczy, więc wykonawca zadań mówi je wprost:
+
+- Zadanie może być **gotowe, ale z resztą**: zadanie `spaces`, gdy twoje `spaceOf` nie umiało
+  przypisać części agregatów. Jego `detail` je wymienia, a linia w logu jest ostrzeżeniem. Samo nie
+  ruszy ponownie; gdy umiesz już je przypisać, `RetryOnlineJobs` uruchomi je jeszcze raz.
+- **Samo uruchomienie może się nie udać**, zanim dojdzie do zadania (brak połączenia albo nie da się
+  odczytać zapisanych zadań). Wykonawca próbuje ponownie co `checkEvery`, raz zapisuje porażkę w logu
+  jako błąd („The online jobs could not run: ...”), a `detail` każdego czekającego zadania ją podaje.
+  Budowy wstrzymane dla zadań czekają tak samo długo.
 
 Możesz też uruchomić zadania sam, z zadania serwisowego:
 
@@ -387,6 +400,18 @@ szynę każdego węzła pytaj osobno.
 | „Event bus asked ... for its subscriptions and got a failure” | szyna zdarzeń | subskrybent nie mógł odpowiedzieć; jest pytany ponownie przy każdym takcie, a linia podaje przyczynę |
 | „Aggregate ... cannot be restored; it is recorded” albo „Building ...: ... cannot be restored; it is recorded” (ostrzeżenia) | właściciel, budowniczy | agregat, którego twój kod nie umie odtworzyć; raz na agregat. Zob. „Gdy zapisane dane są błędne” |
 | „Online job ... failed: ...” | wykonawca zadań online | zadanie się nie powiodło; budowy wstrzymane na nie czekają do `RetryOnlineJobs`, następnego startu albo `releaseBuildHold()` |
+| „The online jobs could not run: ...” | wykonawca zadań online | uruchomienie nie powiodło się, zanim doszło do zadania; jest ponawiane co `checkEvery`, a budowy wstrzymane dla zadań czekają. Potem pojawia się „The online jobs run again” |
+| „Online job ... is done, with something left: ...” (ostrzeżenie) | wykonawca zadań online | zadanie się skończyło, ale nie zrobiło wszystkiego (agregaty bez przestrzeni); zajmij się tym, co wymienia, i wyślij `RetryOnlineJobs` |
+| „Online job leftovers dropped ...” (ostrzeżenie) | wykonawca zadań online | usunięto tabelę albo sekwencję z 0.12, której 1.0 nie używa |
+| „The event store has no valid index ...” (ostrzeżenie) | magazyn zdarzeń, przy każdym starcie | brakuje indeksów zbyt dużych, by budować je przy starcie; zbuduje je `OnlineJobs.start` albo `buildIndexesConcurrently()` |
+| „Projection ...: 0.12 recorded its version ..., but no subscriptions of ... are stored” (ostrzeżenie) | nadzorca projekcji | model odczytu zbudowany przez 0.12 nie zostaje przejęty, bo nic nie pokazuje, które zdarzenia mieści (klasa została przemianowana albo przeniesiona, albo nie przyjęła żadnego zdarzenia); jest budowany z magazynu |
+| „Projection ... dropped the table ...” (ostrzeżenie) | nadzorca projekcji | usunięto tabelę nazwaną od magazynów projekcji, której nie zapisała żadna budowa ([rozdział 21](21-rebuilds-and-repairs.md)) |
+| „Projection ...: no build records ...; they stay” (ostrzeżenie) | nadzorca projekcji | znaleziono takie tabele, ale nic nie pokazuje, że należały do projekcji (albo sprzątanie jest wyłączone); usuń je ręcznie, jeśli nie należą do kogoś innego |
+| „Projection ...: ... was there before build ... made it” (ostrzeżenie) | rejestr projekcji | nowa budowa zastała pod swoją nazwą tabelę po budowie, której rejestr nie ma; tabela została usunięta, a budowa zaczyna pusta |
+| „Projection ...: the instance that serves stopped: ...” | nadzorca projekcji | projekcja nie odpowiada, dopóki jej instancja nie wystartuje ponownie; linia podaje przyczynę, a `GetBuildStatus` odpowiada fazą `Starting` z tą przyczyną |
+| „Projection ...: build ... caught up with N failed subscriptions” (ostrzeżenie) | nadzorca projekcji | nowa budowa ma każde zdarzenie, ale nie przejmuje obsługi; ponów albo pomiń porażki przez `ToBuildInProgress` ([rozdział 21](21-rebuilds-and-repairs.md)). Zapisywane ponownie, gdy N się zmieni |
+| „Restoring aggregate ... failed again, as recorded” (ostrzeżenie) | właściciel agregatu | znów zapytano o agregat, który już jest w `restoreFailures`; cały wyjątek trafił do logu, gdy zapisano go pierwszy raz |
+| „Command ... refused, errorId: [...]” (ostrzeżenie) | właściciel agregatu | polecenie do agregatu, którego nie da się odtworzyć; wywołujący dostał `CommandHandlingError` z tym identyfikatorem błędu |
 | „Full builds of projections are held: ...” (ostrzeżenie) | `Projections` | `BuildHold` wstrzymuje budowy z podanego powodu; gdy wstrzymanie się skończy, pojawia się „... are released” |
 | „Event bus registered ... after its start” | szyna zdarzeń | `RegisterSubscribers` przyszło po starcie: ci subskrybenci ominęli to, co opublikowano wcześniej |
 | „Delivery waits for ...” i „... deliveries wait longer than ...” | szyna zdarzeń | subskrybent wolno odpowiada |

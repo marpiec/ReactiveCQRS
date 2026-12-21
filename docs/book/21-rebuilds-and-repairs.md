@@ -38,7 +38,15 @@ the registry and decides:
 
 A projection that ReactiveCQRS 0.12 built is **adopted** as build 0, with its tables and
 subscription rows as they are, at the version 0.12 recorded: nothing is rebuilt at the upgrade unless
-the version differs ([chapter 18](18-production.md), "When you upgrade to 1.0").
+the version differs ([chapter 18](18-production.md), "When you upgrade to 1.0"). It is adopted only
+where the subscription rows of its class are stored: they say which events its tables hold. Where
+0.12 recorded a version but no such rows exist (you renamed or moved the class since, or the
+projection never took an event), it is built from the store, and a warning says so.
+
+A new build never starts on what it finds under its name. If a table of its name is already there, or
+subscription versions are stored under its subscriber (a build the registry no longer has left them:
+the registry was reset, or restored from an older backup), they are dropped and cleared first, each
+with a warning, and the build applies every event.
 
 > **Remember:** the version you pass to `start` is a promise about the tables. Raise it whenever the
 > documents your code writes change in meaning or shape. Keep it when they do not, even if the code
@@ -92,6 +100,25 @@ The switch is a single row update: from that moment, queries go to the new build
   ([chapter 11](11-subscribable-projections.md)), answers its parked queries with `None`, and stops;
 - its tables and sequences are dropped, its subscription versions deleted (in batches of 10 000),
   its failure records and its records of aggregates it could not restore removed.
+
+A build drops only the tables it recorded. Tables named after the projection's stores that no build
+records are leftovers: of a build the registry forgot (`projection_notes_v2_b3`, after a registry
+reset or a restore from an older backup), or of 0.12, when the projection was built from the store
+instead of adopted (`projection_notes`). The supervisor drops them at its start and after each build
+it drops, each with a warning in the log (F353), but only where something shows they were this
+projection's own:
+
+| Leftover | Dropped when |
+|---|---|
+| a store's name with a build's suffix (`_v<n>`, `_v<n>_b<m>`) | subscription versions are stored under that build's subscriber (`projection:<name><suffix>`), or the tables hold no rows; those versions are cleared with the tables |
+| a store's name without a suffix (0.12's) | 0.12 left a trace of the projection: its version in `components_versions`, or the subscriptions of its class |
+
+Leftovers without that proof stay, and a warning names them: drop them by hand if they are not
+another's. A name that any build of any projection records is never touched, nor is a table of the
+library's. Each drop waits at most 2 seconds for its table's lock; one that could not be dropped is
+tried again at the next start. To see what a projection would drop, ask the registry:
+`registry.orphans("cart-names")` only reads. `ProjectionsSettings(..., dropOrphans = false)` turns the
+cleanup off; the leftovers are then only named in a warning at each start.
 
 > **Under the hood:** the bulk pass reads each aggregate by version, from version 1 (or its squash
 > event) up. A part of one aggregate that skips a version ends before the hole, and the next read

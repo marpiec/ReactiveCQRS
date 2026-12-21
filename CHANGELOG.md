@@ -4,6 +4,45 @@ Notable changes of ReactiveCQRS, newest first. Dates are DD/MM/YYYY.
 
 ## Unreleased
 
+- **Fixed: tables named after a managed projection's stores that no build records are dropped** (F353, chapter 21).
+  Such tables were left forever: 0.12's, where the projection was built from the store instead of adopted, and those of
+  builds a reset or restored registry forgot (`<store>_v<n>`, `<store>_v<n>_b<m>`). The supervisor drops them at its
+  start and after each build it drops, each in a transaction of its own (its lock waits 2 s at most) and with a warning,
+  but only where something shows they were the projection's own: a forgotten build's when its subscription versions are
+  stored (cleared with it) or its tables are empty; 0.12's when 0.12 left a trace of the projection (its version in
+  `components_versions`, or its subscriptions). The rest stay and are named in a warning. Names any build of any
+  projection records, and the library's own tables, are never touched. **New:** `ProjectionsSettings.dropOrphans` (true
+  by default), `ProjectionRegistry.orphans(name)` (a preview that only reads), `dropOrphan`, `nextBuild`.
+- **Fixed: a build never starts on what a forgotten build left under its name** (F354, chapter 21). Build suffixes
+  repeat after a registry reset, so a new build could find a table and subscription versions under its own name: it
+  then skipped every aggregate those versions named and replaced the active build without them. The subscriber's
+  versions, failures and restore failures are now cleared before a build is recorded, and a relation that is there
+  when a build first names it is dropped (unless another build records it), each with a warning.
+  **Changed:** `ProjectionRegistry.recordObject` takes `fresh`.
+- **Changed: a projection 0.12 built is adopted only where its class's subscriptions are stored** (F355, D81, chapters
+  18 and 21). A version in `components_versions` alone no longer adopts: the rows are what says which events the tables
+  hold. Without them (a class renamed or moved since 0.12, a read model that took no event, a registry that lost a
+  projection whose 0.12 tables are gone) the projection is built from the store, with a warning; before, it was
+  adopted, and events were applied again to 0.12's documents, or empty tables served as current.
+- **Fixed: a build that does not move says why** (F356, chapter 10). `GetBuildStatus` is answered while the
+  supervisor starts (`Starting`, with what keeps its instance from starting; before, it waited with every query and
+  the ask timed out). With `Waiting`, `retrying` now also says what keeps a caught-up build from taking over: failed
+  subscriptions (counted in full, and logged when the count changes, not every 30 s), its targeted rebuilds, a context
+  missing from `ProjectionsSettings.contexts`, a registry another process changed. The supervisor's lines about a
+  child that stopped give the cause, and `Projections.retire` logs what it dropped.
+- **Fixed: the online jobs say when they cannot run, and what they left** (F357, chapter 18). A run that failed before
+  it reached a job (no connection, saved jobs unreadable) was retried every `checkEvery` without a word, and lost the
+  retry of failed jobs a start asks for: it is now logged once as an error, shown in each waiting job's `detail`, and
+  the retry is kept until a run gets to the jobs. A job done with something left (`spaces` with aggregates it could not
+  place) logs a warning, and `RetryOnlineJobs` runs it again (not each start).
+- **Changed: an aggregate that cannot be restored is logged once with its exception** (F358). The owner logs the whole
+  exception when the failure is first recorded, then one warning per attempt; a command refused for it is one warning
+  with its error id; a builder logs each unreadable aggregate once, the first 20 with the exception.
+- **New: a warning at each start names the large indexes the store lacks** (F359): `aggregates_own_type_idx`, the
+  events' index by aggregate and version, `aggregates_space_id_idx`, with what builds them.
+- **New: the online job `leftovers` drops 0.12's unused tables** (F360, D24's contract step): `event_bus`,
+  `events_to_route` and their sequences, each with a warning. **New:** `PostgresEventStoreState.dropLegacyTables()`,
+  `OnlineJobs.Leftovers`. A host that lists the jobs by name sees a third one.
 - **Fixed: with `aggregate-type-check = "log"`, an id sent to another type's bus leaves no restore failure** (F352).
   A restore as the wrong type that fails is answered with `AggregateTypeMismatchException` (naming both types, the
   failure as its cause) and is not recorded in `restore_failures`; one that succeeds no longer deletes the aggregate's

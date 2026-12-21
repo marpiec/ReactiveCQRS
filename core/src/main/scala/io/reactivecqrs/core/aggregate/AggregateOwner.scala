@@ -247,15 +247,22 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
         if (!restored.otherType) recorded(eventStore.clearRestoreFailure(aggregateId, RestoreFailureSource.Owner))
         None
       case Failure(e) =>
-        log.error(e, "Restoring aggregate " + aggregateId.asLong + " of type " + aggregateType.simpleName + " failed, retry after " + failedRestoreRetryAfter)
         val failure = new AggregateRestoreFailedException(aggregateId, aggregateType, Errors.redacted(e))
         // CR-4: the aggregate's failure is recorded, so an operator finds it; one asked of the wrong type's bus (F197),
         // or a database that cannot be reached, says nothing of the aggregate.
+        var seenBefore = false
         if (!e.isInstanceOf[AggregateTypeMismatchException] && !Errors.transient(e)) recorded {
           if (eventStore.recordRestoreFailure(RestoreFailureSeen.of(aggregateId, aggregateType, RestoreFailureSource.Owner, e)))
             log.warning("Aggregate " + aggregateId.asLong + " of type " + aggregateType.simpleName + " cannot be restored; it is recorded " +
               "(restoreFailures): " + Errors.describe(e))
+          else seenBefore = true
         }
+        // F358: an aggregate that cannot be restored is tried again by a new owner every `failedRestoreRetryAfter` while it
+        // is asked for. The whole exception is logged when the failure is first recorded; after that one line says it
+        // failed again, as recorded.
+        if (seenBefore) log.warning("Restoring aggregate " + aggregateId.asLong + " of type " + aggregateType.simpleName + " failed again, as recorded " +
+          "(restoreFailures): " + Errors.describe(e) + "; retry after " + failedRestoreRetryAfter)
+        else log.error(e, "Restoring aggregate " + aggregateId.asLong + " of type " + aggregateType.simpleName + " failed, retry after " + failedRestoreRetryAfter)
         restoreFailure = Some(failure)
         context.become(failedRestore(failure))
         context.system.scheduler.scheduleOnce(failedRestoreRetryAfter, self, AskToStop)
@@ -710,7 +717,12 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
   /** An error for the caller; its id is written to the log with the cause, so both can be matched. */
   private def finishWithError(envelope: CommandEnvelope, cause: Throwable): Unit = {
     val error = commandHandlingError(envelope)
-    log.error(cause, "Error handling command " + envelope.command.getClass.getSimpleName + ", errorId: [" + error.errorId + "]")
+    cause match {
+      // F358: the restore's own line has the exception; a command refused for it adds one line, not the exception again.
+      case failed: AggregateRestoreFailedException =>
+        log.warning("Command " + envelope.command.getClass.getSimpleName + " refused, errorId: [" + error.errorId + "]: " + Errors.message(failed))
+      case _ => log.error(cause, "Error handling command " + envelope.command.getClass.getSimpleName + ", errorId: [" + error.errorId + "]")
+    }
     if (pending.contains(envelope.commandId.asLong)) finish(envelope.commandId, error) else envelope.respondTo ! error
   }
 

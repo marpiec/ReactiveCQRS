@@ -206,11 +206,14 @@ val projections = new Projections(system, ProjectionsSettings(eventStore, subscr
   contexts, holdBuilds = Some(BuildHold.untilStoreReady(eventStore))))
 ```
 
-`OnlineJobs.start` (on every node; in a cluster it is a singleton) runs two jobs, one after the other:
+`OnlineJobs.start` (on every node; in a cluster it is a singleton) runs three jobs, one after the other:
 
 1. **`indexes`**: the event store's large indexes and each document table's index by organization;
 2. **`spaces`**: the organization of aggregates stored before they had one, with your `spaceOf`
-   ([chapter 16](16-organizations.md)).
+   ([chapter 16](16-organizations.md));
+3. **`leftovers`**: drops the tables ReactiveCQRS 0.12 used and 1.0 never reads (`event_bus`,
+   `events_to_route` and their sequences), with a warning in the log for each. After it, a 0.12
+   application cannot run on the database without the backup.
 
 Each is paced as below, and each is saved in the table `online_jobs` when it ends: a node that stops
 in the middle leaves it to the next runner, which skips what is done. Only one runner works at a time (it holds a PostgreSQL advisory lock), and its
@@ -222,7 +225,7 @@ goes:
 import io.reactivecqrs.core.jobs.OnlineJobs.{GetOnlineJobsStatus, RetryOnlineJobs}
 
 onlineJobs ? GetOnlineJobsStatus  // OnlineJobsStatus(jobs, buildHoldReleased, readiness)
-onlineJobs ? RetryOnlineJobs      // runs the failed jobs again
+onlineJobs ? RetryOnlineJobs      // runs the failed jobs again, and those done with something left
 eventStore.releaseBuildHold()     // the override: held builds start, ready or not
 ```
 
@@ -233,6 +236,16 @@ keeps them waiting, and `Builds.heldBy` names the failure; fix the cause and sen
 (a failed job also runs again at the next start), or, if the builds should run anyway, call
 `eventStore.releaseBuildHold()`, which releases them on every node, for good. Metrics `reactivecqrs.online.job` (0 waiting, 1 running, 2 done, 3 failed) and
 `reactivecqrs.online.job.progress`, by `job`, follow it, and each change of a job is one log line.
+
+Two things a status of `Done` or `Waiting` can hide, so the runner says them:
+
+- A job can be **done with something left**: the `spaces` job when your `spaceOf` could not place
+  some aggregates. Its `detail` lists them and its log line is a warning. It does not run again by
+  itself; once you can place them, `RetryOnlineJobs` runs it again.
+- The **run itself can fail** before it reaches a job (no connection, or the saved jobs cannot be
+  read). The runner tries again every `checkEvery`, logs the failure once as an error ("The online
+  jobs could not run: ..."), and each waiting job's `detail` carries it. Builds held for the jobs
+  wait as long.
 
 You can also run the jobs yourself, from a maintenance task:
 
@@ -381,6 +394,18 @@ node; ask each node's bus separately.
 | "Event bus asked ... for its subscriptions and got a failure" | event bus | a subscriber could not answer; it is asked again at every tick, and the line gives the cause |
 | "Aggregate ... cannot be restored; it is recorded" or "Building ...: ... cannot be restored; it is recorded" (warnings) | owner, builder | an aggregate your code cannot replay; once per aggregate. See "When stored data is wrong" |
 | "Online job ... failed: ..." | the online jobs' runner | a job failed; builds held for it keep waiting until `RetryOnlineJobs`, the next start, or `releaseBuildHold()` |
+| "The online jobs could not run: ..." | the online jobs' runner | the run failed before it reached a job; it is tried again every `checkEvery`, and builds held for the jobs wait. "The online jobs run again" follows |
+| "Online job ... is done, with something left: ..." (a warning) | the online jobs' runner | the job ended but could not do everything (aggregates without a space); deal with what it names, then send `RetryOnlineJobs` |
+| "Online job leftovers dropped ..." (a warning) | the online jobs' runner | a table or sequence of 0.12 that 1.0 does not use was dropped |
+| "The event store has no valid index ..." (a warning) | event store, at each start | indexes too large to build at a start are missing; `OnlineJobs.start` or `buildIndexesConcurrently()` builds them |
+| "Projection ...: 0.12 recorded its version ..., but no subscriptions of ... are stored" (a warning) | projection supervisor | the read model 0.12 built is not adopted, as nothing shows which events it holds (its class was renamed or moved, or it took no event); it is built from the store |
+| "Projection ... dropped the table ..." (a warning) | projection supervisor | a table named after the projection's stores that no build records was dropped ([chapter 21](21-rebuilds-and-repairs.md)) |
+| "Projection ...: no build records ...; they stay" (a warning) | projection supervisor | such tables were found, but nothing shows they were the projection's own (or the cleanup is off); drop them by hand if they are not another's |
+| "Projection ...: ... was there before build ... made it" (a warning) | projection registry | a new build found a table under its name, left by a build the registry does not have; it was dropped, and the build starts empty |
+| "Projection ...: the instance that serves stopped: ..." | projection supervisor | the projection answers nothing until its instance starts again; the line gives the cause, and `GetBuildStatus` answers `Starting` with it |
+| "Projection ...: build ... caught up with N failed subscriptions" (a warning) | projection supervisor | the new build has every event but does not take over; retry or skip the failures through `ToBuildInProgress` ([chapter 21](21-rebuilds-and-repairs.md)). Logged again when N changes |
+| "Restoring aggregate ... failed again, as recorded" (a warning) | aggregate owner | an aggregate already in `restoreFailures` was asked for again; the whole exception was logged when it was first recorded |
+| "Command ... refused, errorId: [...]" (a warning) | aggregate owner | a command for an aggregate that cannot be restored; the caller got `CommandHandlingError` with that error id |
 | "Full builds of projections are held: ..." (a warning) | `Projections` | a `BuildHold` keeps builds waiting, for the reason given; "... are released" follows once it is over |
 | "Event bus registered ... after its start" | event bus | a `RegisterSubscribers` came after the start: those subscribers missed what was published before |
 | "Delivery waits for ..." and "... deliveries wait longer than ..." | event bus | a subscriber is slow to answer |

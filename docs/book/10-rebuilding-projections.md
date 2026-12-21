@@ -242,7 +242,9 @@ aggregates, and what the gaps and the reconciliation read), `replayingMillis` (r
 aggregate's events and restoring states, on the build's threads) and `waitingMillis` (waiting for the
 projection to apply its chunks). A build mostly waiting is bound by the projection's own work; one
 mostly replaying, by reading the store and the aggregates' event handlers. Without a builder at work the supervisor answers `Waiting` (the build
-waits for its turn, or for a restart after a failure) or `NoBuild`. The other numbers count the
+waits for its turn, for a restart after a failure, or, caught up, for something that keeps it from
+taking over), `Starting` (the projection itself starts, or starts again after its instance stopped)
+or `NoBuild`. The other numbers count the
 events sent, the gaps filled, the aggregates handed over to live delivery and the events that
 could not be read.
 
@@ -257,7 +259,12 @@ The status also answers the two questions everyone asks while a long build runs:
   read a page. When something keeps the build from moving while it tries again by itself, `retrying`
   says what and `retryingSince` since when: `the store could not be read: ...`, `the projection could
   not apply a chunk: ...`, or, with the phase `Waiting`, that the builder or the build's instance
-  stopped and starts again. Once the build moves, `retrying` is empty again.
+  stopped and starts again. With `Waiting`, `retrying` also says what keeps a build that has caught up
+  from taking over, which only you can end: `caught up; 3 failed subscriptions keep it from replacing
+  the active build: retry or skip them ...` ([chapter 21](21-rebuilds-and-repairs.md)), a context
+  missing from `ProjectionsSettings.contexts`, or a registry that another process changed. With
+  `Starting`, it says why the projection's own instance does not start. Once the build moves,
+  `retrying` is empty again.
 
 So a status with an old `lastProgressAt` and nothing in `retrying` means one long step, usually your
 projection applying a chunk; one with `retrying` set means the build waits for something else to come

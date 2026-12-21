@@ -1,6 +1,7 @@
 package io.reactivecqrs.core.rebuild
 
 import io.reactivecqrs.core.documentstore.OutdatedTables
+import io.reactivecqrs.core.rebuild.ProjectionBuilder.BuildPosition
 
 /**
   * One build of a managed projection (D57), given to the function that creates the projection's instance for it: the
@@ -26,8 +27,8 @@ class ProjectionBuild private[rebuild](val record: BuildRecord, registry: Projec
     fits("projection_" + named)
     fits("sequence_" + named)
     OutdatedTables.mark(named, outdated = !current)
-    registry.recordObject(name, number, "projection_" + named, sequence = false)
-    registry.recordObject(name, number, "sequence_" + named, sequence = true) // the auto-id store's
+    registry.recordObject(name, number, "projection_" + named, sequence = false, fresh)
+    registry.recordObject(name, number, "sequence_" + named, sequence = true, fresh) // the auto-id store's
     named
   }
 
@@ -39,9 +40,12 @@ class ProjectionBuild private[rebuild](val record: BuildRecord, registry: Projec
 
   private def recorded(base: String, sequence: Boolean): String = {
     val named = fits(checked(base) + record.suffix)
-    registry.recordObject(name, number, named, sequence)
+    registry.recordObject(name, number, named, sequence, fresh)
     named
   }
+
+  // F354: the build has applied nothing yet, so a table it finds under its name is not its own.
+  private def fresh: Boolean = record.position == BuildPosition.Start
 
   // F203: PostgreSQL cuts a longer name silently, so two builds would share one table, and dropping the older would drop
   // the newer's; refused before anything is recorded or written, while the active build serves on.

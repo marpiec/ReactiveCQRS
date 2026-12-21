@@ -73,7 +73,36 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
   /** Creates the tables, indexes and procedures it needs, when missing; returns this store. */
   def initSchema(): PostgresEventStoreState = {
     (new PostgresEventStoreSchemaInitializer).initSchema()
+    warnOfMissingIndexes()
     this
+  }
+
+  /** F360, the contract step of D24: drops what 0.12 used and 1.0 neither reads nor writes, if it is there: the tables
+    * `event_bus` and `events_to_route` and their sequences. Each in a transaction of its own whose lock waits at most
+    * `Ddl.LockTimeout`; done again, it finds nothing. Answers what it dropped. The online jobs run it last (`leftovers`). */
+  def dropLegacyTables(): Seq[String] = PostgresEventStoreState.LegacyRelations.filter { case (name, sequence) =>
+    DB.localTx { implicit session =>
+      val there = exists(sql"""SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                              | WHERE c.relname = $name AND n.nspname = current_schema())""".stripMargin)
+      if (there) {
+        SQL("SET LOCAL lock_timeout = '" + io.reactivecqrs.core.util.Ddl.LockTimeout.toMillis + "ms'").execute.apply()
+        SQL((if (sequence) "DROP SEQUENCE IF EXISTS " else "DROP TABLE IF EXISTS ") + name).execute.apply()
+      }
+      there
+    }
+  }.map(_._1)
+
+  // F359: the indexes too large to build at a start come from the online jobs, or from `buildIndexesConcurrently`. A store
+  // without them works, slowly where they are read by, and nothing said so: said at each start until they are built.
+  private def warnOfMissingIndexes(): Unit = Try(DB.readOnly { implicit session =>
+    Seq("aggregates_own_type_idx" -> validIndex("aggregates_own_type_idx"),
+      "events_aggregate_version_uidx or events_aggregate_version_idx" ->
+        (validIndex(PostgresEventStoreSchemaInitializer.UniqueVersions) || validIndex("events_aggregate_version_idx")),
+      "aggregates_space_id_idx" -> validIndex("aggregates_space_id_idx")).collect { case (name, false) => name }
+  }).foreach { missing =>
+    if (missing.nonEmpty) PostgresEventStoreState.log.warn("The event store has no valid index " + missing.mkString(", ") + ": too large to build at a " +
+      "start. Builds of projections, rebuilds and purges of an organization read by them, slowly without. OnlineJobs.start builds them in the " +
+      "background, as does buildIndexesConcurrently()")
   }
 
   // D29: events are stored under their own class name with type version 0. Another version was written through the
@@ -1037,6 +1066,10 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
 object PostgresEventStoreState {
 
   private[eventstore] val log = org.slf4j.LoggerFactory.getLogger(classOf[PostgresEventStoreState])
+
+  /** What 0.12 made and 1.0 does not use (D7, D24): tables first, then their sequences (`true`). */
+  private val LegacyRelations: Seq[(String, Boolean)] =
+    Seq("event_bus" -> false, "events_to_route" -> false, "event_bus_seq" -> true, "events_to_route_seq" -> true)
 
   private val Utc = TimeZone.getTimeZone("UTC")
 

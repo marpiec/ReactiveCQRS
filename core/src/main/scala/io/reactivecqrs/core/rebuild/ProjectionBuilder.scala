@@ -96,6 +96,9 @@ object ProjectionBuilder {
 
   private case object Retry
   private case object ReportStatus
+
+  /** F358: how many aggregates that cannot be read a builder logs with the whole exception; the others get a line each. */
+  private[rebuild] val UnreadableLoggedWhole = 20
 }
 
 /**
@@ -168,6 +171,9 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
   private var gapsFilled = 0L
   private var handedOver = 0L
   private var unreadable = 0L
+  // F358: the aggregates whose failure this builder logged: each is logged once, not per kind of listener and pass, and
+  // only the first of them with the whole exception.
+  private val unreadableLogged = mutable.Set[Long]()
 
   private val reports = if (reportStatus) Some(context.system.scheduler.scheduleWithFixedDelay(2.seconds, 2.seconds, self, ReportStatus)(context.dispatcher)) else None
 
@@ -542,7 +548,11 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
   // F82: the subscription fails at `version`, visibly, recorded (CR-4).
   private def unreadableItem(aggregateType: AggregateType, id: AggregateId, kind: SubscriptionType, version: AggregateVersion, e: Throwable): ChunkItem = {
     unreadable += 1
-    log.error(e, "Building " + subscriberName + ": " + aggregateType.simpleName + " " + id.asLong + " cannot be read from version " + version.asInt)
+    if (unreadableLogged.add(id.asLong)) {
+      val line = "Building " + subscriberName + ": " + aggregateType.simpleName + " " + id.asLong + " cannot be read from version " + version.asInt
+      if (unreadableLogged.size <= ProjectionBuilder.UnreadableLoggedWhole) log.error(e, line)
+      else log.error(line + ": " + Errors.describe(e) + " (the build's restore failures list each: restoreFailures)")
+    }
     record(aggregateType, id, e)
     ChunkItem(kind, aggregateType, id, version, version, Nil, None, unreadable = Some(failureText(e)))
   }

@@ -136,6 +136,9 @@ class MissingVersionsSpec extends CommonSpec {
     installation.eventStore.partReads.get() mustBe reads
     reads must be < 10
     builds(node.supervisor).active.map(_.number) mustBe Some(1)
+    // F356: the build's status says why it does not take over, and what to do
+    awaitAssert(node.supervisor.askFor[BuildStatus](GetBuildStatus, 1.second).retrying.getOrElse("") must
+      (startWith("caught up; 1 failed subscriptions keep it from replacing the active build") and include("ToBuildInProgress")), 40.seconds, 200.millis)
     installation.eventStore.restoreFailures(RestoreFailureFilter(projection = Some("gap-notes"))).map(r => (r.aggregateId, r.errorClass)) mustBe
       Seq((note, "missing versions"))
   }

@@ -21,7 +21,8 @@ import scala.util.Try
 /**
   * CR-3, D91: the online jobs of an upgrade (chapter 18, step 7), run in the background inside the application, after it
   * started, in this order: the indexes (`buildIndexesConcurrently` and the document tables' space indexes), and the
-  * organizations of old aggregates (`backfillSpaces` with the host's `spaceOf`). Each is paced as when called by hand and
+  * organizations of old aggregates (`backfillSpaces` with the host's `spaceOf`), and 0.12's tables that 1.0 does not use
+  * (`dropLegacyTables`, F360). Each is paced as when called by hand and
   * idempotent; their state is saved in `online_jobs`, so a runner started again skips what is done. A failed job runs
   * again at the next start, or on `RetryOnlineJobs`. One runner works at a
   * time: it is a cluster singleton, and it also holds a PostgreSQL advisory lock while it works, as two installations'
@@ -35,7 +36,9 @@ object OnlineJobs {
   /** The jobs, in the order they run. */
   val Indexes = "indexes"
   val Spaces = "spaces"
-  val Names: Seq[String] = Seq(Indexes, Spaces)
+  /** F360: drops the tables 0.12 used and 1.0 does not (`dropLegacyTables`, D24). */
+  val Leftovers = "leftovers"
+  val Names: Seq[String] = Seq(Indexes, Spaces, Leftovers)
 
   /** Asks the runner for its `OnlineJobsStatus`. */
   case object GetOnlineJobsStatus
@@ -43,7 +46,7 @@ object OnlineJobs {
     * for full builds (None when it could not be read). */
   case class OnlineJobsStatus(jobs: Seq[OnlineJobStatus], buildHoldReleased: Boolean, readiness: Option[StoreReadiness])
   /** One job: its state; `detail`: what it waits for, why it failed, or what it left (the spaces job's aggregates left
-    * without one); `counts`: the indexes job's `documentTables`, the spaces' `filled` and `left`. */
+    * without one); `counts`: the indexes job's `documentTables`, the spaces' `filled` and `left`, the leftovers' `dropped`. */
   case class OnlineJobStatus(name: String, state: OnlineJobState, detail: Option[String], counts: Map[String, Long],
                              started: Option[Instant], finished: Option[Instant])
 
@@ -58,6 +61,10 @@ object OnlineJobs {
 
   // The advisory lock that one runner holds while it works: "RCQRJOBS".
   private[jobs] val LockKey = 0x524351524A4F4253L
+
+  private[jobs] val RetryNone = 0
+  private[jobs] val RetryFailed = 1
+  private[jobs] val RetryLeftToo = 2
 }
 
 /** The state of an online job; `code` is its gauge's value. */
@@ -91,12 +98,16 @@ class OnlineJobsRunner(settings: OnlineJobsSettings) extends Actor with MyActorL
 
   private var statuses: Map[String, OnlineJobStatus] = Names.map(n => n -> OnlineJobStatus(n, Waiting, None, Map.empty, None, None)).toMap
   private var running = false
-  private var retryFailed = true // the first run after a start runs failed jobs again
+  // What the next run takes up again: nothing, the failed jobs (the first run after a start), or, asked for with
+  // `RetryOnlineJobs`, also the jobs that ended with something left (F357). Kept until a run got to the jobs.
+  private var retry = RetryFailed
+  private var runFailure = Option.empty[String] // what the last run failed with, so the same failure is logged once
   @volatile private var stopping = false
 
   private case object Run
   private case class Report(status: OnlineJobStatus)
-  private case class Ended(again: Boolean)
+  // `ran`: it got to the jobs (it had the lock); `failure`: the run itself failed, before or between them.
+  private case class Ended(again: Boolean, ran: Boolean, failure: Option[Throwable], retried: Int)
 
   override def preStart(): Unit = self ! Run
 
@@ -105,18 +116,36 @@ class OnlineJobsRunner(settings: OnlineJobsSettings) extends Actor with MyActorL
   override def receive: Receive = {
     case Run => if (!running) {
       running = true
-      val failedToo = retryFailed
-      retryFailed = false
-      Future(work(failedToo))(BlockingDispatcher(context.system)).onComplete(ended => me ! Ended(ended.getOrElse(true)))(context.dispatcher)
+      val retried = retry
+      retry = RetryNone
+      Future(work(retried))(BlockingDispatcher(context.system)).onComplete {
+        case scala.util.Success((again, ran)) => me ! Ended(again, ran, None, retried)
+        case scala.util.Failure(e) => me ! Ended(again = true, ran = false, Some(e), retried)
+      }(context.dispatcher)
     }
     case Report(status) => reported(status)
-    case Ended(again) =>
+    case Ended(again, ran, failure, retried) =>
       running = false
-      if (retryFailed) self ! Run // asked for while it ran
+      // F357: a run that did not get to the jobs (another runner held the lock, or it failed) keeps what it was to retry.
+      if (!ran) retry = math.max(retry, retried)
+      failure match {
+        case Some(e) =>
+          // F357: the run itself failed (no connection, the lock or a job's saved state could not be read). It is tried
+          // again, but said: builds held for these jobs wait as long.
+          val cause = Errors.describe(e)
+          if (!runFailure.contains(cause)) log.error("The online jobs could not run: " + cause + "; trying again every " + settings.checkEvery +
+            ". Full builds of projections held for them (BuildHold.untilStoreReady) wait meanwhile")
+          runFailure = Some(cause)
+          statuses.values.filter(s => s.state != Done && s.state != Failed).foreach(s => reported(waiting(s.name, "the jobs could not run: " + cause)))
+        case None =>
+          if (runFailure.isDefined && ran) log.warning("The online jobs run again")
+          if (ran) runFailure = None
+      }
+      if (retry != RetryNone && ran) self ! Run // asked for while it ran
       else if (again && !stopping) context.system.scheduler.scheduleOnce(settings.checkEvery, self, Run)(context.dispatcher)
     case GetOnlineJobsStatus => sender() ! status
     case RetryOnlineJobs =>
-      retryFailed = true
+      retry = RetryLeftToo
       self ! Run
       sender() ! status
   }
@@ -130,7 +159,10 @@ class OnlineJobsRunner(settings: OnlineJobsSettings) extends Actor with MyActorL
     statuses += status.name -> status
     if (before.state != status.state || before.detail != status.detail) status.state match {
       case Running => log.info("Online job " + status.name + " runs")
-      case Done => log.info("Online job " + status.name + " is done: " + counted(status) + status.detail.fold("")("; " + _))
+      case Done if status.detail.isEmpty => log.info("Online job " + status.name + " is done: " + counted(status))
+      // F357: done, but not with everything: said as a warning, with what takes it up again.
+      case Done => log.warning("Online job " + status.name + " is done, with something left: " + counted(status) + "; " + status.detail.get +
+        ". Once that is dealt with, RetryOnlineJobs runs the job again")
       case Failed => log.error("Online job " + status.name + " failed: " + status.detail.getOrElse("") + "; it runs again on RetryOnlineJobs or at the next start")
       case Waiting => log.info("Online job " + status.name + " waits: " + status.detail.getOrElse(""))
     }
@@ -144,18 +176,18 @@ class OnlineJobsRunner(settings: OnlineJobsSettings) extends Actor with MyActorL
 
   private def report(status: OnlineJobStatus): Unit = me ! Report(status)
 
-  // Whether to look again later: another runner held the lock, or it was stopped.
-  private def work(failedToo: Boolean): Boolean = {
+  // Whether to look again later (another runner held the lock, or it was stopped), and whether it got to the jobs.
+  private def work(retried: Int): (Boolean, Boolean) = {
     val connection = ConnectionPool.borrow()
     try {
       val locked = DB(connection).autoClose(false).autoCommit(implicit session => sql"SELECT pg_try_advisory_lock(${OnlineJobs.LockKey})".map(_.boolean(1)).single().get)
       if (!locked) {
         Names.foreach(n => if (!store.onlineJob(n).exists(_.state == Done.toString)) report(waiting(n, "another runner holds the jobs' lock")))
-        true
+        (true, false)
       } else try {
         val timeout = connection.getNetworkTimeout
         connection.setNetworkTimeout(DirectExecutor, settings.longStatementTimeout.toMillis.toInt)
-        try runJobs(connection, failedToo) finally connection.setNetworkTimeout(DirectExecutor, timeout)
+        try (runJobs(connection, retried), true) finally connection.setNetworkTimeout(DirectExecutor, timeout)
       } finally {
         // A session lock: one this connection keeps (the unlock failed) is the pool's until the connection is closed;
         // meanwhile only a runner that borrows it again gets it.
@@ -168,21 +200,24 @@ class OnlineJobsRunner(settings: OnlineJobsSettings) extends Actor with MyActorL
   private def waiting(name: String, why: String): OnlineJobStatus = OnlineJobStatus(name, Waiting, Some(why), Map.empty, None, None)
 
   // Each job in turn; one that fails does not stop the others. True when it was stopped, to look again.
-  private def runJobs(connection: Connection, failedToo: Boolean): Boolean = Names.foldLeft(false) { (again, name) =>
+  private def runJobs(connection: Connection, retried: Int): Boolean = Names.foldLeft(false) { (again, name) =>
     val row = store.onlineJob(name).getOrElse(OnlineJobRow(name, Waiting.toString, 0L, None, None, None, None))
     val state = OnlineJobState.of(row.state)
+    // A job done with something left (its `error` says what) runs again only when asked for.
+    val leftToo = state == Done && row.error.isDefined && retried == RetryLeftToo
     if (stopping) true
-    else if (state == Done || state == Failed && !failedToo) {
+    else if (state == Done && !leftToo || state == Failed && retried == RetryNone) {
       report(statusOf(row))
       again
     } else {
-      val fresh = if (state == Failed) OnlineJobRow(name, Waiting.toString, 0L, None, None, None, None) else row
+      val fresh = if (state == Failed || leftToo) OnlineJobRow(name, Waiting.toString, 0L, None, None, None, None) else row
       val runningRow = fresh.copy(state = Running.toString, started = fresh.started.orElse(Some(Instant.now)), error = None)
       store.saveOnlineJob(runningRow)
       report(statusOf(runningRow))
       val outcome = Try(name match {
         case Indexes => indexes(connection, runningRow)
-        case _ => spaces(runningRow)
+        case Spaces => spaces(runningRow)
+        case _ => leftovers(runningRow)
       })
       val ended = outcome.fold(e => runningRow.copy(state = Failed.toString, error = Some(Errors.describe(e)), finished = Some(Instant.now)), identity)
       Try(store.saveOnlineJob(ended))
@@ -204,6 +239,13 @@ class OnlineJobsRunner(settings: OnlineJobsSettings) extends Actor with MyActorL
     row.copy(state = Done.toString, result = Some(json(JobCounts(Map("filled" -> result.filled.toLong, "left" -> result.left.size.toLong)))),
       error = if (result.left.isEmpty) None else Some("aggregates left without a space (the first 100): " + result.left.take(100).map(_.asLong).mkString(", ")),
       finished = Some(Instant.now))
+  }
+
+  // F360: 0.12's tables that 1.0 never reads; each drop is said, as it cannot be undone without the backup.
+  private def leftovers(row: OnlineJobRow): OnlineJobRow = {
+    val dropped = store.dropLegacyTables()
+    dropped.foreach(name => OnlineJobs.log.warn("Online job leftovers dropped " + name + ", which 0.12 used and 1.0 does not (D24, F360)"))
+    row.copy(state = Done.toString, result = Some(json(JobCounts(Map("dropped" -> dropped.size.toLong)))), finished = Some(Instant.now))
   }
 
   private def json(value: AnyRef): String = store.jsons.serialize(value, value.getClass.getName)

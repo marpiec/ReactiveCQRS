@@ -559,6 +559,52 @@ but F93 are fixed in M2; the tests named were red first, or red under a mutation
 - **Fix:** a restore of another type that fails throws `AggregateTypeMismatchException` with the failure as its cause, so the owner records nothing and the answer names both types; `Restored.otherType` marks one that succeeded, and the owner then keeps the aggregate's record.
 - **Found:** Neula's logs after its upgrade to 1.0.8 (21/12/2026).
 
+#### F353 — Tables of a managed projection's stores that no build records are never dropped
+- **Medium**, confirmed · **Fixed for 1.0.9** (21/12/2026; `ProjectionsSpec` "F353", three scenarios) · `ProjectionRegistry.orphans`, `dropOrphan`, `ProjectionSupervisor.dropOrphans`
+- **Mechanism:** a build drops only the tables and sequences it recorded (`projection_build_objects`). Tables no build records stay for good: 0.12's, where the projection was built from the store instead of adopted, and those of builds a registry reset or restored from a backup forgot. Neula's database kept `projection_tasks` (264 739 rows), `projection_substitutions`, `projection_absences_info`, `projection_flow_operational_info` and `sequence_tasks` of ProcessFlowDetails' 0.12 form after build 1 (`_v27`) served, and `projection_tasks_v27_b2` of a build 2 its registry never had.
+- **Fix:** the supervisor looks, at its start (once the serving instance made its stores) and after each build it drops, for the tables and sequences in the current schema named after the projection's stores (the recorded names less their builds' suffixes) followed by a build's suffix or by nothing. A group of one suffix is dropped where something shows it was the projection's own: a build's suffix when subscription versions are stored under that build's subscriber or its tables hold no rows; no suffix when 0.12 left a trace of the projection (its version in `components_versions`, or subscriptions of its class). The subscriber's rows are cleared with the tables. Never a name any build of any projection records, one of a build the projection has (made or not), or one of the library's (`ProjectionRegistry.Reserved`). Each drop is a transaction of its own whose lock waits `Ddl.LockTimeout`; each is logged at WARN, as is a group left for lack of proof. `ProjectionsSettings.dropOrphans = false` turns it off (the leftovers are then named at each start); `registry.orphans(name)` previews.
+- **Found:** Neula's bleeding-edge database after its upgrade to 1.0.8 (21/12/2026); the review of the first fix (same day) found that it left the forgotten build's subscription rows (F354), could drop a table of the library's named by `build.table`, and dropped by name alone.
+
+#### F354 — A new build starts on what a forgotten build left under its name, and switches in without the aggregates its versions name
+- **High**, confirmed · **Fixed for 1.0.9** (21/12/2026; `ProjectionsSpec` "F354", red without the fix) · `ProjectionSupervisor.startBuild`, `ProjectionRegistry.nextBuild`, `recordObject`
+- **Mechanism:** a build's suffix and subscriber come from the projection's version and `last_build`, so they repeat after the registry loses its rows (a reset, a restore from an older backup). The next build of that name found the old table (`CREATE TABLE IF NOT EXISTS`) and the old subscription versions: the bulk pass and the reconciliation skipped every aggregate at a stored version, the build caught up and replaced the active one. With the table and its versions as a consistent pair that gave an old read model caught up; with the table gone (dropped by hand, or by F353's first form) an empty one.
+- **Fix:** before a build is recorded, the versions, failures and restore failures stored under the subscriber it will have are cleared (`nextBuild` names it); when a build that has applied nothing first records an object and a relation of that name is there, it is dropped in the same transaction, unless another build records it. Both are logged at WARN.
+- **Found:** the review of 21/12/2026.
+
+#### F355 — A projection is adopted from 0.12 on its recorded version alone, whatever its tables and subscriptions
+- **Medium**, confirmed · **Fixed for 1.0.9** (21/12/2026; `ProjectionsSpec` "F355", red without the fix) · `ProjectionSupervisor.adoptOrBuild`
+- **Mechanism:** D81 adopted a projection whose name `components_versions` has, without looking for the subscription rows of its class. Where the class was renamed or moved since 0.12, build 0 had a subscriber without versions: each aggregate's next event had its owner re-publish from version 1 onto 0.12's documents (event listeners applied twice). Where the registry lost a projection after its build 0 was dropped, 0.12's tables were made again empty and, at the recorded version, served as current. The trace is never cleared, so both stayed possible for good.
+- **Fix:** adoption needs the subscriptions of the projection's class; the recorded version only says at which version. Without them the projection is built from the store, and a WARN says why. The decision is logged either way.
+- **Found:** the review of 21/12/2026; the re-adoption after `retire` was noted in `risk-assessment/rebuilds.md` §3.
+
+#### F356 — A build that does not move, or a projection that cannot start, does not say why
+- **Medium**, confirmed · **Fixed for 1.0.9** (21/12/2026; `ProjectionsSpec` "F356", `MissingVersionsSpec`) · `ProjectionSupervisor`
+- **Mechanism:** while a supervisor started (or started again after its instance stopped) every message was stashed, `GetBuildStatus` among them: a host's ask timed out, and the log said "an instance stopped" without the cause. With no builder at work the status was `Waiting` whatever the reason: a slot, failed subscriptions that keep a caught-up build from switching, its targeted rebuilds, a missing context, a registry that names another build. "caught up with N failed subscriptions" counted the first 100 and repeated every 30 s.
+- **Fix:** `GetBuildStatus` is answered in `starting` (`Starting`, with `retrying` and `retryingSince`); `retrying` of a `Waiting` build names what keeps it; the failed subscriptions are counted in full and logged when their number changes; the lines about a stopped child give its failure; `retire` logs what it dropped. `GetBuilds` still waits while the supervisor starts: an answer would say that no build is in progress before that is known.
+- **Found:** the review of 21/12/2026.
+
+#### F357 — A run of the online jobs that fails is retried silently and loses the start's retry; a job done with something left cannot be run again
+- **Medium**, confirmed · **Fixed for 1.0.9** (21/12/2026; `OnlineJobsSpec` "F357", two scenarios) · `OnlineJobsRunner`
+- **Mechanism:** a failure of the run itself (borrowing the connection, the lock, reading a job's saved state) became `Ended(true)` without a log line or a status, every `checkEvery`; builds held for the jobs waited with a reason that named the missing indexes. The first run after a start retries failed jobs, but the flag was spent even when the run did not get to them (another runner held the lock, or it failed). `spaces` ended `Done` with aggregates left, at INFO, and nothing ran it again.
+- **Fix:** a failed run is logged once per cause as an error and shown in each waiting job's `detail`; what a run was to retry is kept until a run gets to the jobs; a job done with something left logs a warning and runs again on `RetryOnlineJobs` (not at each start).
+- **Found:** the review of 21/12/2026.
+
+#### F358 — An aggregate that cannot be restored logs its whole exception at every request
+- **Low**, confirmed · **Fixed for 1.0.9** (21/12/2026; no test of its own: the log lines) · `AggregateOwner.restore`, `finishWithError`, `ProjectionBuilder.unreadableItem`
+- **Mechanism:** a new owner restores every `failedRestoreRetryAfter` while the aggregate is asked for, and logged the three-level exception each time, as did each command refused for it; a builder logged it per aggregate, kind of listener and pass.
+- **Fix:** the whole exception when the failure is first recorded (`recordRestoreFailure` answers whether it is new), then one warning; a refused command is one warning with its error id; a builder logs an aggregate once, the first 20 whole.
+- **Found:** Neula's log of 21/12/2026.
+
+#### F359 — A store without its large indexes says nothing at start
+- **Low**, confirmed · **Fixed for 1.0.9** (21/12/2026; no test of its own) · `PostgresEventStoreState.initSchema`
+- **Fix:** a WARN at each start names the missing or invalid ones and what builds them.
+- **Found:** the review of 21/12/2026.
+
+#### F360 — Nothing drops 0.12's unused tables (D24's contract step)
+- **Low**, confirmed · **Fixed for 1.0.9** (21/12/2026; `OnlineJobsSpec`) · `PostgresEventStoreState.dropLegacyTables`, the online job `leftovers`
+- **Fix:** the online jobs end with `leftovers`, which drops `event_bus`, `events_to_route` and their sequences where they are, each logged at WARN. `components_versions` stays: adoption and F353 read it.
+- **Found:** the review of 21/12/2026.
+
 #### F194 — After its base is erased, an attached duplicate is reported unchanged and never rebuilt; a lost history notice is never repaired
 - **High**, likely · **Fixed for 1.0.1** (18/10/2026, step 2; `CompleteRewriteSpec` "F194", red under a mutation) · `HistoryRewriter`, `AggregateOwner.rewriteHistory`
 - **Fix:** every visited aggregate is rebuilt (F192), the attached copies that show their base's values among them; an owner tells its duplicates' owners after every rewrite, changed or not, so a run again repairs a lost notice, and reads its state again when the stored version or history generation is not the one it holds.

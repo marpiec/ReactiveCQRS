@@ -32,7 +32,8 @@ import io.reactivecqrs.core.util.Errors
   */
 case class ProjectionsSettings(eventStore: EventStoreState, subscriptionsState: SubscriptionsState, registry: ProjectionRegistry,
                                contexts: Seq[AggregateContext[_]], builder: BuilderSettings = BuilderSettings(),
-                               buildsAtOnce: Int = 2, restartAfter: FiniteDuration = 10.seconds, holdBuilds: Option[BuildHold] = None)
+                               buildsAtOnce: Int = 2, restartAfter: FiniteDuration = 10.seconds, holdBuilds: Option[BuildHold] = None,
+                               dropOrphans: Boolean = true)
 
 /**
   * CR-2, D89: full builds of managed projections (their bulk passes, which read the whole store) wait while `heldBy`
@@ -92,12 +93,15 @@ class Projections(actors: ActorRefFactory, val settings: ProjectionsSettings) {
       retiresLater += name
       Try(system.scheduler.scheduleOnce(10.seconds)(retire(name))(system.dispatchers.lookup(BlockingDispatcher.id))) // none once the system stops
     } else SchemaLock {
-      settings.registry.builds(name).foreach { build =>
+      val builds = settings.registry.builds(name)
+      builds.foreach { build =>
         settings.subscriptionsState.clearSubscriptionsInfo(build.subscriber)
         settings.eventStore.clearBuildRestoreFailures(name, build.number) // CR-4
         settings.registry.drop(name, build.number)
       }
       settings.registry.remove(name)
+      if (builds.nonEmpty) Projections.log.warn("Projection " + name + " is retired: its builds " + builds.map(_.number).mkString(", ") +
+        ", with their tables, subscription versions and failure records, are dropped")
     }
 
   private val retiresLater = java.util.concurrent.ConcurrentHashMap.newKeySet[String]().asScala
@@ -344,6 +348,10 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
   // D98: why the build does not move while no builder runs (its builder or its instance stopped and starts again), since
   // when; and what the child that stopped last failed with, if it failed.
   private var trouble = Option.empty[(String, java.time.Instant)]
+  // F356: why the build in progress does not move or switch though nothing is retried: what only an operator ends (failed
+  // subscriptions, a wiring fault, a registry that names another build) or what it waits for. Said in its status.
+  private var blocked = Option.empty[String]
+  private var failedLogged = -1 // the number of failed subscriptions last logged, so the line is not repeated every 30 s
   private var childFailure = Option.empty[(ActorRef, String)]
 
   // AR7: an instance that fails to start (its stores cannot be made) is stopped, not restarted, and the projection
@@ -354,10 +362,11 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
   }
 
   // The build waits to start again after `what` stopped: said in its status, with the failure `stopped` ended with.
-  private def troubled(what: String, stopped: ActorRef): Unit = {
-    val cause = childFailure.collect { case (`stopped`, failure) => ": " + failure }.getOrElse("")
-    trouble = Some((what + " stopped" + cause + "; it starts again in " + settings.restartAfter, trouble.fold(java.time.Instant.now)(_._2)))
-  }
+  private def troubled(what: String, stopped: ActorRef): Unit =
+    trouble = Some((what + " stopped" + causeOf(stopped) + "; it starts again in " + settings.restartAfter, trouble.fold(java.time.Instant.now)(_._2)))
+
+  // What the child that stopped failed with, for the log line and the status: the strategy's own line is Pekko's.
+  private def causeOf(stopped: ActorRef): String = childFailure.collect { case (`stopped`, failure) => ": " + failure }.getOrElse("")
 
   override def preStart(): Unit = self ! Start
 
@@ -392,6 +401,8 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       try decideBuilds() catch {
         case NonFatal(e) =>
           log.error(e, "Projection " + spec.name + " could not read its builds; trying again in " + settings.restartAfter)
+          trouble = Some(("its builds could not be read (" + Errors.describe(e) + "); it tries again in " + settings.restartAfter,
+            trouble.fold(java.time.Instant.now)(_._2)))
           (active ++ building).foreach(i => context.stop(i.ref)) // made before the failure; the next try makes its own
           active = None
           building = None
@@ -399,8 +410,10 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       }
     case Listeners(subscriptions) if serving.isDefined =>
       listeners = subscriptions
+      trouble = None
       logged("could not check the versions of its contexts; it checks them at the next start")(rebuildForChangedContexts())
       connect()
+      dropOrphans()
       context.become(guarded(running))
       unstashAll()
       // The targeted rebuilds a stop interrupted run again; those of a build that is no longer in progress are not needed:
@@ -414,6 +427,9 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       catchUp()
     case GetSubscriptionRequests(registered) => asked(sender(), registered) // answered once the instances are known
     case Terminated(ref) => terminated(ref)
+    // F356: while it starts (or starts again after an instance stopped) it says so, with what keeps it; the other
+    // messages wait. `GetBuilds` waits too: an answer would say no build is in progress before that is known.
+    case GetBuildStatus => sender() ! BuildStatus("Starting", 0, 0, 0, 0, 0, retrying = trouble.map(_._1), retryingSince = trouble.map(_._2))
     case _ => stash()
   }
 
@@ -435,7 +451,7 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       registered = registry.projection(spec.name).get
     }
     if (registered.building.isEmpty && registered.active.forall(_.version != spec.version)) {
-      registry.startBuild(spec.name, spec.version, runtime.contextVersions)
+      startBuild()
       registered = registry.projection(spec.name).get
     }
     // F116: a build retired or abandoned before a stop let it be dropped is dropped now.
@@ -447,17 +463,41 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     serving.foreach(_.ref ! GetListeners)
   }
 
-  // D81: a projection 0.12 built is adopted at the version 0.12 recorded, or, when it recorded none but its subscriptions
-  // are there, at the code's version; one with no trace is built.
+  // D81: a projection 0.12 built is adopted, with its tables and the subscription rows of its class, at the version 0.12
+  // recorded, or at the code's version when it recorded none. F355: only where those rows are stored. A version alone
+  // proves nothing about the tables: the class may have been renamed since (the rows are another name's, and every event
+  // would be applied again to 0.12's documents), or the registry lost a projection whose 0.12 tables are gone. Such a
+  // projection, as one with no trace, is built from the store.
   private def adoptOrBuild(): RegisteredProjection = {
     val legacy = registry.legacyVersions()
-    legacy.projections.get(spec.name) match {
-      case Some(version) => registry.adopt(spec.name, version, spec.legacySubscriber, runtime.contextVersions ++ legacy.aggregates)
-      case None if settings.subscriptionsState.hasSubscriptions(spec.legacySubscriber) =>
-        registry.adopt(spec.name, spec.version, spec.legacySubscriber, runtime.contextVersions)
-      case None => registry.startBuild(spec.name, spec.version, runtime.contextVersions)
+    val recorded = legacy.projections.get(spec.name)
+    if (settings.subscriptionsState.hasSubscriptions(spec.legacySubscriber)) {
+      val version = recorded.getOrElse(spec.version)
+      registry.adopt(spec.name, version, spec.legacySubscriber, runtime.contextVersions ++ recorded.fold(Map.empty[String, Int])(_ => legacy.aggregates))
+      log.info("Projection " + spec.name + ": the read model 0.12 built is adopted as build 0, at version " + version)
+    } else {
+      recorded.foreach { version =>
+        log.warning("Projection " + spec.name + ": 0.12 recorded its version " + version + ", but no subscriptions of " + spec.legacySubscriber +
+          " are stored (it took no event, its class was renamed or moved since, or its read model was removed), so it is not adopted: it is " +
+          "built from the store, and answers from what is built so far until then")
+      }
+      startBuild()
     }
     registry.projection(spec.name).get
+  }
+
+  // F354: a build never starts on what a build the registry forgot left under its name. The versions stored under the
+  // subscriber it will have are cleared before it is recorded (they would make it skip every aggregate they name, and
+  // switch in without them), and its tables are dropped when it first names them (`recordObject`).
+  private def startBuild(): BuildRecord = {
+    val (number, suffix) = registry.nextBuild(spec.name, spec.version)
+    val subscriber = ProjectionRegistry.subscriber(spec.name, suffix)
+    if (settings.subscriptionsState.hasSubscriptions(subscriber))
+      log.warning("Projection " + spec.name + ": subscription versions of a build the registry does not have were stored under " + subscriber +
+        "; they are cleared, so build " + number + " applies every event (F354)")
+    settings.subscriptionsState.clearSubscriptionsInfo(subscriber)
+    settings.eventStore.clearBuildRestoreFailures(spec.name, number)
+    registry.startBuild(spec.name, spec.version, runtime.contextVersions)
   }
 
   private def instanceOf(record: BuildRecord): Instance = {
@@ -474,7 +514,7 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     val changed = stateTypes.filter(t => runtime.contextVersions.get(t).exists(v => a.record.contexts.get(t).exists(_ != v)))
     if (changed.nonEmpty) {
       log.info("Projection " + spec.name + " is built again: the version of " + changed.mkString(", ") + " changed (D63)")
-      building = Some(instanceOf(registry.startBuild(spec.name, spec.version, runtime.contextVersions)))
+      building = Some(instanceOf(startBuild()))
     }
   }
 
@@ -569,10 +609,17 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       trySwitch()
     case CheckSwitch => trySwitch()
     case status: ProjectionStatus if building.exists(_.ref == sender()) =>
-      if (buildJobsWaiting) () // the last of them tries again
+      if (buildJobsWaiting) blocked = Some("caught up; its targeted rebuilds run before it replaces the active build") // the last of them tries again
       else if (status.failures.isEmpty && status.retrying.isEmpty) switchNow() else {
-        log.warning("Projection " + spec.name + ": build " + building.get.record.number + " caught up with " + (status.failures.size + status.retrying.size) +
-          " failed subscriptions; it replaces the active build once they are retried or skipped (ToBuildInProgress)")
+        // `failures` holds the first 100 only, and an aggregate retried now may be among them: the total counts each once.
+        val failed = math.max(status.failuresTotal, status.failures.size) + status.retrying.count(id => !status.failures.exists(_.aggregateId == id))
+        blocked = Some("caught up; " + failed + " failed subscriptions keep it from replacing the active build: retry or skip them " +
+          "(ToBuildInProgress with RetryAllFailedSubscriptions, RetryFailedSubscription, SkipFailedVersion or SkipAggregate)")
+        if (failed != failedLogged) {
+          failedLogged = failed
+          log.warning("Projection " + spec.name + ": build " + building.get.record.number + " caught up with " + failed +
+            " failed subscriptions; it replaces the active build once they are retried or skipped (ToBuildInProgress)")
+        }
         context.system.scheduler.scheduleOnce(30.seconds, self, CheckSwitch)(context.dispatcher)
       }
     case SubscriberRemoved(old) => removedFrom(old, sender())
@@ -606,7 +653,7 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     case GetBuildStatus => builder.orElse(targeted.flatMap(_.builder)) match {
       case Some(b) => sender() ! reports.getOrElse(b, BuildStatus("Starting", saved(building.getOrElse(active.get).record).position.position, 0, 0, 0, 0))
       case None => sender() ! building.fold(BuildStatus.NoBuild)(b =>
-        BuildStatus.waiting(saved(b.record).position.position, heldBy).copy(retrying = trouble.map(_._1), retryingSince = trouble.map(_._2)))
+        BuildStatus.waiting(saved(b.record).position.position, heldBy).copy(retrying = trouble.map(_._1).orElse(blocked), retryingSince = trouble.map(_._2)))
     }
     case request: RequestRepublish => builder.foreach(_.forward(request)) // from the build in progress, before its builder runs
     case Terminated(ref) => terminated(ref)
@@ -635,10 +682,14 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     val missing = listeners.collect { case (t, kind) if kind != SubscriptionType.EVENTS && !runtime.sources.contains(t) => t.typeName }.distinct
     if (missing.nonEmpty) {
       log.error("Projection " + spec.name + " cannot be built: no aggregate context of " + missing.mkString(", ") + " was given to Projections")
+      blocked = Some("cannot be built: no aggregate context of " + missing.mkString(", ") + " was given to Projections; it is built once the " +
+        "application passes them (ProjectionsSettings.contexts) and starts again")
       runtime.slots ! ReleaseBuildSlot
     } else {
       val positions = new RegistryBuildPositions(registry, spec.name, b.record.number)
       trouble = None // a builder runs again: it says itself whether it moves
+      blocked = None
+      failedLogged = -1
       builder = Some(context.watch(context.actorOf(Props(new ProjectionBuilder(b.ref, b.record.subscriber, BuildPlan(listeners), settings.eventStore,
         settings.subscriptionsState, runtime.sources, positions, self, settings.builder, restoreFailures = Some(failuresOf(b.record)), reportStatus = true))
         .withDispatcher(BlockingDispatcher.id),
@@ -669,6 +720,8 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       building = None
       caughtUp = false
       builder = None
+      blocked = None
+      failedLogged = -1
       old.foreach { o =>
         retiring += o.ref -> o.record
         if (o.subscribed && buses.nonEmpty) {
@@ -677,7 +730,10 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
         } else o.ref ! Retire(active.map(_.ref))
       }
     } else if (switched.contains(false)) {
-      log.error("Projection " + spec.name + ": build " + b.record.number + " is no longer the build in progress in the registry; it does not switch")
+      log.error("Projection " + spec.name + ": build " + b.record.number + " is no longer the build in progress in the registry; it does not switch. " +
+        "Another process changed the registry (a second application on this database?); the projection reads it again when it starts again")
+      blocked = Some("caught up, but the registry no longer has it as the build in progress, so it does not switch: another process changed " +
+        "the registry (a second application on this database?); start this application again")
     }
   }
 
@@ -813,7 +869,7 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     case (Some(b), _) => sender() ! RebuildRefused("build " + b.record.number + " is in progress")
     case (_, Some(j)) => sender() ! RebuildRefused("the rebuild of " + j.target + " is in progress")
     case _ =>
-      val b = instanceOf(registry.startBuild(spec.name, spec.version, runtime.contextVersions))
+      val b = instanceOf(startBuild())
       building = Some(b)
       log.info("Projection " + spec.name + " is built again on request (build " + b.record.number + ")")
       connect()
@@ -834,18 +890,19 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     retiring.remove(ref) match {
       case Some(retired) => drop(retired)
       case None if catchingUp.contains(ref) =>
-        log.warning("Projection " + spec.name + ": the active build's catch-up stopped; it runs again in " + settings.restartAfter)
+        log.warning("Projection " + spec.name + ": the active build's catch-up stopped" + causeOf(ref) + "; it runs again in " + settings.restartAfter)
         catchingUp = None
         catchUpDue = true
         context.system.scheduler.scheduleOnce(settings.restartAfter, self, CatchUp)(context.dispatcher)
       case None if targeted.exists(_.builder.contains(ref)) =>
-        log.warning("Projection " + spec.name + ": the rebuild of " + targeted.get.target + " stopped; it runs again in " + settings.restartAfter)
+        log.warning("Projection " + spec.name + ": the rebuild of " + targeted.get.target + " stopped" + causeOf(ref) + "; it runs again in " + settings.restartAfter)
         targeted = targeted.map(_.copy(builder = None))
         context.system.scheduler.scheduleOnce(settings.restartAfter, self, RunTargetedBuilder)(context.dispatcher)
       case None if builder.contains(ref) =>
         builder = None
         if (!caughtUp) {
-          log.warning("Projection " + spec.name + ": the builder of build " + building.map(_.record.number).getOrElse("-") + " stopped; it continues in " + settings.restartAfter)
+          log.warning("Projection " + spec.name + ": the builder of build " + building.map(_.record.number).getOrElse("-") + " stopped" + causeOf(ref) +
+            "; it continues in " + settings.restartAfter)
           troubled("the builder", ref)
           runtime.slots ! ReleaseBuildSlot
           context.system.scheduler.scheduleOnce(settings.restartAfter, runtime.slots, RequestBuildSlot(spec.priority))(context.dispatcher, self)
@@ -853,7 +910,8 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       case None if building.exists(_.ref == ref) && !active.exists(_.ref == ref) =>
         // The build's instance stopped by itself (its stores could not be made): the active build serves on (D57), and
         // the build starts again in a new instance after a wait.
-        log.error("Projection " + spec.name + ": the instance of build " + building.get.record.number + " stopped; it starts again in " + settings.restartAfter)
+        log.error("Projection " + spec.name + ": the instance of build " + building.get.record.number + " stopped" + causeOf(ref) + "; it starts again in " +
+          settings.restartAfter)
         troubled("the build's instance", ref)
         if (building.exists(_.subscribed)) replaced :+= ref
         builder.foreach(context.stop)
@@ -872,7 +930,9 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       case None if (active ++ building).exists(_.ref == ref) =>
         // The active instance stopped by itself: every instance starts again after a wait. The bus keeps their
         // subscriptions as stopped subscribers meanwhile, so no event leaves the outbox without them (F110).
-        log.error("Projection " + spec.name + ": an instance stopped; the projection starts again in " + settings.restartAfter)
+        log.error("Projection " + spec.name + ": the instance that serves stopped" + causeOf(ref) + "; the projection answers nothing until it starts again, in " +
+          settings.restartAfter)
+        troubled("the instance that serves", ref)
         (active ++ building).toSeq.distinct.foreach { i =>
           if (i.subscribed) replaced :+= i.ref
           if (i.ref != ref) context.stop(i.ref)
@@ -902,9 +962,55 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       settings.eventStore.clearBuildRestoreFailures(spec.name, retired.number) // CR-4
       registry.drop(spec.name, retired.number)
       log.info("Projection " + spec.name + ": build " + retired.number + " is dropped")
+      if (serving.isDefined) dropOrphans()
     } catch {
-      case NonFatal(e) => log.error(e, "Projection " + spec.name + ": build " + retired.number + " could not be dropped; its tables stay")
+      case NonFatal(e) => log.error(e, "Projection " + spec.name + ": build " + retired.number + " could not be dropped; its tables stay until " +
+        "the projection starts again, which drops it (a table of its own that something else depends on or holds a lock on keeps it from that)")
     }
+
+  // F353: the tables and sequences named after the projection's stores that no build records are dropped: at the start,
+  // once the serving instance made its stores (so their names are recorded), and after each build dropped. Each group of
+  // one suffix needs a proof that it was this projection's, as the names alone may be another's:
+  // - a build's suffix (a build the registry forgot): the subscription versions stored under that build's subscriber, or
+  //   tables without rows;
+  // - no suffix (0.12's names, where the projection was built anew instead of adopted): a trace of 0.12, its recorded
+  //   version or the subscriptions of its class.
+  // The subscriber's rows go with the tables: left behind, they would make a later build of the same suffix skip every
+  // aggregate they name. A group without proof stays, and is named in the log.
+  private def dropOrphans(): Unit = logged("could not look for the tables no build records; it looks again at its next start") {
+    val orphans = registry.orphans(spec.name)
+    if (orphans.nonEmpty && !settings.dropOrphans)
+      log.warning("Projection " + spec.name + ": no build records " + orphans.map(_.objectName).mkString(", ") +
+        ", named after its stores; they stay, as dropOrphans is off")
+    else if (orphans.nonEmpty) {
+      lazy val legacy = registry.legacyVersions().projections.contains(spec.name) || settings.subscriptionsState.hasSubscriptions(spec.legacySubscriber)
+      orphans.groupBy(_.suffix).toSeq.sortBy(_._1).foreach { case (suffix, group) =>
+        val subscriber = if (suffix.isEmpty) spec.legacySubscriber else ProjectionRegistry.subscriber(spec.name, suffix)
+        val names = group.map(_.objectName).mkString(", ")
+        val proof = if (suffix.isEmpty) legacy else settings.subscriptionsState.hasSubscriptions(subscriber) || group.forall(_.empty)
+        if (!proof)
+          log.warning("Projection " + spec.name + ": no build records " + names + ", named after its stores; they stay, as nothing shows they " +
+            "were its own (" + (if (suffix.isEmpty) "0.12 left no trace of the projection" else "they hold rows, and no subscriptions of " +
+            subscriber + " are stored") + "). Drop them by hand if they are not another's")
+        else {
+          val left = group.filterNot { orphan =>
+            try {
+              val dropped = registry.dropOrphan(orphan)
+              if (dropped) log.warning("Projection " + spec.name + " dropped the " + (if (orphan.sequence) "sequence " else "table ") + orphan.objectName +
+                ", named after its stores, which no build records (F353): " + (if (suffix.isEmpty) "0.12's" else "left by a build the registry does not have"))
+              dropped
+            } catch {
+              case NonFatal(e) =>
+                log.error("Projection " + spec.name + " could not drop " + orphan.objectName + ", which no build records (F353): " +
+                  Errors.describe(e) + "; it tries again at its next start")
+                false
+            }
+          }
+          if (left.isEmpty) settings.subscriptionsState.clearSubscriptionsInfo(subscriber)
+        }
+      }
+    }
+  }
 
   private def describe: String =
     "serves build " + active.map(a => s"${a.record.number} (version ${a.record.version})").getOrElse("-") +

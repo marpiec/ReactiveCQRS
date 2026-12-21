@@ -74,6 +74,9 @@ class ManagedNoteEvents(val subscriptionsState: SubscriptionsState, store: Docum
 /** The same projection, of a class of its own: the class names the subscriptions of a projection 0.12 built. */
 class LegacyNotes(subscriptionsState: SubscriptionsState, store: DocumentStore[NoteLines]) extends ManagedNotes(subscriptionsState, store, shout = false)
 
+/** A projection whose class 0.12 did not know: renamed since, so no subscriptions are stored under its name. */
+class RenamedNotes(subscriptionsState: SubscriptionsState, store: DocumentStore[NoteLines]) extends ManagedNotes(subscriptionsState, store, shout = false)
+
 /** The store, but a listing of space 77 in pages of 1 000 (a targeted rebuild's) waits after its last page, the empty one,
   * while `armed`: it counts `listed` down, then waits for `resume`. */
 class PausingListing(mpjsons: MPJsons, typesNamesState: PostgresTypesNamesState) extends PostgresEventStoreState(mpjsons, typesNamesState) {
@@ -160,12 +163,13 @@ class ProjectionsSpec extends CommonSpec {
 
   /** One system on a node: an event bus, a command bus of notes and the managed projections `start` makes. */
   private class Node(context: AggregateContext[BuildNote] = new BuildNoteContext, settings: BuilderSettings = BuilderSettings(pageSize = 20, chunkEvents = 10),
-                     registryOf: ProjectionRegistry = registry, storeOf: EventStoreState = eventStore)(start: Projections => Seq[ActorRef]) {
+                     registryOf: ProjectionRegistry = registry, storeOf: EventStoreState = eventStore, dropOrphans: Boolean = true)
+                    (start: Projections => Seq[ActorRef]) {
     systems += 1
     val bus: ActorRef = system.actorOf(Props(new EventsBusActor()), "m4p-bus-" + systems)
     val notes: ActorRef = system.actorOf(AggregateCommandBusActor(context, uidGenerator, eventStore, responses, bus))
     val projections = new ProjectionsOf(new Projections(system, ProjectionsSettings(storeOf, subscriptions, registryOf, Seq(context), settings,
-      restartAfter = 1.second)), systems)
+      restartAfter = 1.second, dropOrphans = dropOrphans)), systems)
     val supervisors: Seq[ActorRef] = start(projections.runtime)
     bus ! RegisterSubscribers(supervisors)
 
@@ -205,6 +209,33 @@ class ProjectionsSpec extends CommonSpec {
     }, 60.seconds, 100.millis)
 
   private def linesOf(supervisor: ActorRef, id: AggregateId): Option[NoteLines] = supervisor.askFor[Option[NoteLines]](GetNoteLines(id), 5.seconds)
+
+  /** As 0.12's rebuild recorded the version of a projection it built. */
+  private def recordedBy012(name: String, version: Int): Unit = DB.autoCommit { implicit s =>
+    sql"CREATE TABLE IF NOT EXISTS components_versions (component_name VARCHAR(255) NOT NULL, component_type SMALLINT NOT NULL, component_version INT NOT NULL)".execute()
+    sql"INSERT INTO components_versions VALUES ($name, 2, $version)".update()
+  }
+
+  private def typeId(subscriber: String): Short = typesNamesState.typeIdByClassName(subscriber)
+
+  /** Stores a version under the subscriber, as a build of that name would have. */
+  private def storeVersion(subscriber: String, aggregateId: Long, version: Int): Unit = {
+    val id = typeId(subscriber)
+    DB.autoCommit { implicit s =>
+      sql"""INSERT INTO subscriptions (id, subscriber_type_id, subscription_type, aggregate_id, aggregate_version)
+           | VALUES (nextval('subscriptions_seq'), $id, 1, $aggregateId, $version)""".stripMargin.update()
+    }
+  }
+
+  /** Stores, under `to`, every version stored under `from`. */
+  private def copyVersions(from: String, to: String): Unit = {
+    val (source, target) = (typeId(from), typeId(to))
+    DB.autoCommit { implicit s =>
+      sql"""INSERT INTO subscriptions (id, subscriber_type_id, subscription_type, aggregate_id, aggregate_version)
+           | SELECT nextval('subscriptions_seq'), $target, subscription_type, aggregate_id, aggregate_version
+           | FROM subscriptions WHERE subscriber_type_id = $source""".stripMargin.update()
+    }
+  }
 
   private def tableExists(table: String): Boolean = DB.readOnly(implicit s => sql"SELECT to_regclass($table) IS NOT NULL".map(_.boolean(1)).single().get)
 
@@ -343,6 +374,36 @@ class ProjectionsSpec extends CommonSpec {
       switchedTo(v2, 2)
       awaitAssert(linesOf(v2, note) mustBe Some(NoteLines("note", Vector("ONE", "TWO"))), 10.seconds)
       second.stop()
+    }
+
+    Scenario("F356 a projection whose serving instance cannot start says so in its status, with the cause, and serves once it can") {
+      Given("a projection whose instance fails to start")
+      val repaired = new java.util.concurrent.atomic.AtomicBoolean(false)
+      var supervisor: ActorRef = null
+      val node = new Node()(projections => {
+        supervisor = projections.start[ManagedNotes]("m4p-unstartable", 1, "m4p-unstartable-" + systems) { build =>
+          if (!repaired.get()) throw new IllegalStateException("its store cannot be made")
+          new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](build.documentStore("m4p_unstartable"), mpjsons, new NoopDocumentStoreCache), shout = false)
+        }
+        Seq(supervisor)
+      })
+
+      Then("its status is answered while it starts again and again: what stopped, with what, and that it starts again")
+      awaitAssert({
+        val starting = supervisor.askFor[BuildStatus](GetBuildStatus, 1.second)
+        starting.phase mustBe "Starting"
+        starting.retrying.get must (startWith("the instance that serves stopped: ") and include("its store cannot be made") and include("it starts again in"))
+        starting.retryingSince mustBe defined
+      }, 10.seconds, 50.millis)
+
+      When("it can start")
+      repaired.set(true)
+      val note = node.create("unstartable", "one")
+
+      Then("it serves, and its status no longer says it is retried")
+      awaitAssert(linesOf(supervisor, note) mustBe Some(NoteLines("unstartable", Vector("one"))), 20.seconds)
+      awaitAssert(supervisor.askFor[BuildStatus](GetBuildStatus, 1.second).retrying mustBe None, 20.seconds)
+      node.stop()
     }
 
     Scenario("a new version that declares an index the active build's documents violate leaves the active build serving with its own indexes (F189)") {
@@ -592,6 +653,150 @@ class ProjectionsSpec extends CommonSpec {
       linesOf(adopted, note) mustBe Some(NoteLines("legacy", Vector("kept")))
       node.send(AddBuildNoteLine(userId, note, AggregateVersion(2), "more"))
       awaitAssert(linesOf(adopted, note) mustBe Some(NoteLines("legacy", Vector("kept", "more"))), 10.seconds)
+      node.stop()
+    }
+
+    Scenario("F353 the tables of a projection's stores that no build records are dropped, where something shows they were its own") {
+      Given("tables named after a projection's store that no build records: 0.12's, and builds' a reset registry forgot")
+      DB.autoCommit { implicit s =>
+        Seq("m4p_orphans", "m4p_orphans_v1_b7", "m4p_orphans_v8", "m4p_orphans_v9", "m4p_orphans_extra", "m4p_orphansx")
+          .foreach(t => SQL("CREATE TABLE projection_" + t + " (id BIGINT)").execute.apply())
+        sql"CREATE SEQUENCE sequence_m4p_orphans".execute()
+        sql"CREATE SEQUENCE sequence_m4p_orphans_v1_b7".execute()
+        // build 7's holds rows, and its versions are stored; version 8's holds rows, and nothing says whose; version 9's is empty
+        Seq("m4p_orphans_v1_b7", "m4p_orphans_v8").foreach(t => SQL("INSERT INTO projection_" + t + " VALUES (1)").update.apply())
+      }
+      storeVersion("projection:m4p-orphans_v1_b7", 1, 3)
+
+      When("the projection starts with its first build")
+      var supervisor: ActorRef = null
+      val first = new Node()(projections => {
+        supervisor = notesProjection(projections, "m4p-orphans", 1, "m4p_orphans")
+        Seq(supervisor)
+      })
+      val note = first.create("orphans", "one")
+      switchedTo(supervisor, 1)
+
+      Then("the forgotten builds' tables are dropped: the one whose versions are stored, with its sequence and those versions, and the empty one")
+      awaitAssert({
+        tableExists("projection_m4p_orphans_v1_b7") mustBe false
+        tableExists("sequence_m4p_orphans_v1_b7") mustBe false
+        tableExists("projection_m4p_orphans_v9") mustBe false
+        subscriptions.hasSubscriptions("projection:m4p-orphans_v1_b7") mustBe false
+      }, 10.seconds)
+      And("the one that holds rows without a trace of a build stays, as do the projection's own table and other names")
+      Seq("projection_m4p_orphans_v8", "projection_m4p_orphans_v1", "projection_m4p_orphans_extra", "projection_m4p_orphansx")
+        .foreach(t => (t, tableExists(t)) mustBe ((t, true)))
+      registry.orphans("m4p-orphans").map(_.objectName).toSet mustBe Set("projection_m4p_orphans_v8", "projection_m4p_orphans", "sequence_m4p_orphans")
+      And("0.12's names stay, as 0.12 left no trace of the projection: they may be another's")
+      tableExists("projection_m4p_orphans") mustBe true
+      tableExists("sequence_m4p_orphans") mustBe true
+      first.stop()
+
+      When("it starts again where 0.12 recorded the projection's version, as when it was built anew instead of adopted")
+      recordedBy012("m4p-orphans", 0)
+      val second = new Node()(projections => {
+        supervisor = notesProjection(projections, "m4p-orphans", 1, "m4p_orphans")
+        Seq(supervisor)
+      })
+
+      Then("0.12's table and sequence are dropped too, and build 1 serves on")
+      awaitAssert({
+        tableExists("projection_m4p_orphans") mustBe false
+        tableExists("sequence_m4p_orphans") mustBe false
+      }, 10.seconds)
+      builds(supervisor).active.map(_.number) mustBe Some(1)
+      linesOf(supervisor, note) mustBe Some(NoteLines("orphans", Vector("one")))
+      Seq("projection_m4p_orphans_v8", "projection_m4p_orphans_extra", "projection_m4p_orphansx").foreach(t => (t, tableExists(t)) mustBe ((t, true)))
+      second.stop()
+
+      When("it starts with the cleanup off")
+      DB.autoCommit(implicit s => sql"CREATE TABLE projection_m4p_orphans_v7 (id BIGINT)".execute())
+      val third = new Node(dropOrphans = false)(projections => {
+        supervisor = notesProjection(projections, "m4p-orphans", 1, "m4p_orphans")
+        Seq(supervisor)
+      })
+      Then("nothing is dropped")
+      linesOf(supervisor, note) mustBe Some(NoteLines("orphans", Vector("one")))
+      tableExists("projection_m4p_orphans_v7") mustBe true
+      third.stop()
+    }
+
+    Scenario("F353 a projection's table named as one of the library's is never dropped") {
+      Given("a projection 0.12 left a trace of, with a table of its own state whose name, less the build's suffix, is the library's events table")
+      recordedBy012("m4p-reserved", 1)
+      var supervisor: ActorRef = null
+      val node = new Node()(projections => {
+        supervisor = projections.start[ManagedNotes]("m4p-reserved", 1, "m4p-reserved-" + systems) { build =>
+          build.table("events")
+          new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](build.documentStore("m4p_reserved"), mpjsons, new NoopDocumentStoreCache), shout = false)
+        }
+        Seq(supervisor)
+      })
+
+      When("it has started, and looked for the tables no build records")
+      switchedTo(supervisor, 1)
+
+      Then("the events table is not among them, and the store works on")
+      registry.orphans("m4p-reserved") mustBe Nil
+      tableExists("events") mustBe true
+      val note = node.create("reserved", "one")
+      awaitAssert(linesOf(supervisor, note) mustBe Some(NoteLines("reserved", Vector("one"))), 10.seconds)
+      node.stop()
+    }
+
+    Scenario("F354 a build starts empty where a build the registry forgot left a table and versions under its name") {
+      Given("a projection that serves, and what a forgotten build 2 of its version left: a table of other lines, and the versions of every note")
+      var supervisor: ActorRef = null
+      val node = new Node()(projections => {
+        supervisor = notesProjection(projections, "m4p-clean", 1, "m4p_clean")
+        Seq(supervisor)
+      })
+      val note = node.create("clean", "one")
+      switchedTo(supervisor, 1)
+      awaitAssert(linesOf(supervisor, note) mustBe Some(NoteLines("clean", Vector("one"))), 10.seconds)
+      DB.autoCommit { implicit s =>
+        sql"CREATE TABLE projection_m4p_clean_v1_b2 AS SELECT * FROM projection_m4p_clean_v1".execute()
+        sql"""UPDATE projection_m4p_clean_v1_b2 SET document = '{"title":"stale","lines":[]}'::jsonb""".update()
+      }
+      copyVersions("projection:m4p-clean_v1", "projection:m4p-clean_v1_b2")
+      subscriptions.hasSubscriptions("projection:m4p-clean_v1_b2") mustBe true
+
+      When("the projection is rebuilt: build 2 of the same version gets that name")
+      supervisor.askFor[RebuildStarted](RebuildProjection, 5.seconds) mustBe RebuildStarted(2)
+      switchedTo(supervisor, 2)
+
+      Then("build 2 serves every note as the store has it")
+      builds(supervisor).active.map(_.suffix) mustBe Some("_v1_b2")
+      linesOf(supervisor, note) mustBe Some(NoteLines("clean", Vector("one")))
+      node.stop()
+    }
+
+    Scenario("F355 a projection 0.12 recorded, whose class has no subscriptions stored, is built from the store instead of adopted") {
+      Given("0.12's version of a projection and its table, of lines that are not the store's, but no subscriptions of its class: it was renamed since")
+      val before = new Node()(_ => Nil)
+      val note = before.create("renamed", "one")
+      before.stop()
+      val legacyStore = new PostgresDocumentStore[NoteLines]("m4p_renamed", mpjsons, new NoopDocumentStoreCache)
+      DB.autoCommit(implicit s => legacyStore.insertDocument(0, note.asLong, NoteLines("stale", Vector())))
+      recordedBy012("m4p-renamed", 1)
+      subscriptions.hasSubscriptions(classOf[RenamedNotes].getName) mustBe false
+
+      When("it starts managed, at the version 0.12 recorded")
+      var supervisor: ActorRef = null
+      val node = new Node()(projections => {
+        supervisor = projections.start[RenamedNotes]("m4p-renamed", 1, "m4p-renamed-" + systems) { build =>
+          new RenamedNotes(subscriptions, new PostgresDocumentStore[NoteLines](build.documentStore("m4p_renamed"), mpjsons, new NoopDocumentStoreCache))
+        }
+        Seq(supervisor)
+      })
+
+      Then("it is built from the store, in tables of its own, and serves the store's lines")
+      switchedTo(supervisor, 1)
+      builds(supervisor).active.map(_.suffix) mustBe Some("_v1")
+      linesOf(supervisor, note) mustBe Some(NoteLines("renamed", Vector("one")))
+      And("0.12's table, which nothing reads, is dropped")
+      awaitAssert(tableExists("projection_m4p_renamed") mustBe false, 10.seconds)
       node.stop()
     }
 

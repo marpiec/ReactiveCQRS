@@ -96,10 +96,15 @@ What carries over by itself:
   (10 seconds after its start).
 - **Projections.** A projection 0.12 built is adopted as build 0 of its managed projection (D81): at the version 0.12
   recorded, or at the code's version when only its subscription rows exist. One whose code's version differs is built
-  again in tables of its own while build 0 serves, and replaces it once caught up.
+  again in tables of its own while build 0 serves, and replaces it once caught up. Adoption needs the subscription rows
+  of the projection's class (F355): a projection whose class was renamed or moved since 0.12, or that took no event, is
+  built from the store instead, and a warning names it. Check the rehearsal's log for those warnings: each is a full
+  build you may not have planned for. The 0.12 tables of such a projection are dropped once it serves (F353).
 - **Sagas.** Stored sagas resume where they were, under the saga definition of their name, or as `SagaActor`s.
 - **Subscriptions and idempotent responses** stay as they are.
-- **0.12's `event_bus` and `events_to_route` tables** stay unused; do not drop them yet (D24).
+- **0.12's `event_bus` and `events_to_route` tables** stay unused. The online job `leftovers` drops them, after the
+  indexes and the spaces (F360); an application that does not start the online jobs drops them with
+  `eventStore.dropLegacyTables()`. From then on the way back to 0.12 is the backup only.
 
 ## 5. Right after: is it working?
 

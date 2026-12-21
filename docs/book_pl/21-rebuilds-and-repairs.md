@@ -39,6 +39,15 @@ decyduje:
 Projekcja zbudowana przez ReactiveCQRS 0.12 zostaje **przejęta** jako budowa 0, z tabelami i wierszami
 subskrypcji takimi, jakie są, w wersji zapisanej przez 0.12: przy aktualizacji nic nie jest
 przebudowywane, chyba że wersja się różni ([rozdział 18](18-production.md), „Przejście na 1.0”).
+Zostaje przejęta tylko tam, gdzie są zapisane wiersze subskrypcji jej klasy: to one mówią, które
+zdarzenia mieszczą jej tabele. Gdy 0.12 zapisało wersję, ale takich wierszy nie ma (klasa została od
+tego czasu przemianowana albo przeniesiona, albo projekcja nie przyjęła żadnego zdarzenia), projekcja
+jest budowana z magazynu, a ostrzeżenie o tym mówi.
+
+Nowa budowa nigdy nie zaczyna na tym, co zastanie pod swoją nazwą. Jeśli tabela o jej nazwie już
+istnieje albo pod jej subskrybentem są zapisane wersje subskrypcji (zostawiła je budowa, której rejestr
+już nie ma: rejestr został wyzerowany albo odtworzony ze starszej kopii), najpierw zostają usunięte,
+każde z ostrzeżeniem, a budowa nakłada każde zdarzenie.
 
 > **Pamiętaj:** wersja, którą podajesz w `start`, to obietnica dotycząca tabel. Podnoś ją zawsze, gdy
 > dokumenty zapisywane przez twój kod zmieniają znaczenie albo kształt. Zostaw ją, gdy się nie
@@ -93,6 +102,26 @@ Przełączenie to aktualizacja jednego wiersza: od tej chwili zapytania trafiaj�
   i się zatrzymuje;
 - jej tabele i sekwencje zostają usunięte, jej wersje subskrypcji skasowane (partiami po 10 000), a jej
   zapisy o awariach i zapisy o agregatach, których nie umiała odtworzyć, usunięte.
+
+Budowa usuwa tylko tabele, które zapisała. Tabele nazwane od magazynów projekcji, których nie zapisała
+żadna budowa, to pozostałości: po budowie, o której rejestr zapomniał (`projection_notes_v2_b3`, po
+wyzerowaniu rejestru albo odtworzeniu go ze starszej kopii), albo po 0.12, gdy projekcję zbudowano
+z magazynu zamiast ją przejąć (`projection_notes`). Nadzorca usuwa je przy starcie i po każdej
+usuniętej budowie, każdą z ostrzeżeniem w logu (F353), ale tylko tam, gdzie coś pokazuje, że należały
+do tej projekcji:
+
+| Pozostałość | Usuwana, gdy |
+|---|---|
+| nazwa magazynu z przyrostkiem budowy (`_v<n>`, `_v<n>_b<m>`) | pod subskrybentem tej budowy (`projection:<nazwa><przyrostek>`) są zapisane wersje subskrypcji albo tabele nie mają wierszy; te wersje znikają razem z tabelami |
+| nazwa magazynu bez przyrostka (z 0.12) | 0.12 zostawiło ślad projekcji: jej wersję w `components_versions` albo subskrypcje jej klasy |
+
+Pozostałości bez takiego dowodu zostają, a ostrzeżenie je wymienia: usuń je ręcznie, jeśli nie należą
+do kogoś innego. Nazwa, którą zapisała jakakolwiek budowa dowolnej projekcji, nigdy nie jest ruszana,
+podobnie jak tabele samej biblioteki. Każde usunięcie czeka na blokadę swojej tabeli najwyżej
+2 sekundy; to, którego nie udało się wykonać, jest ponawiane przy następnym starcie. Żeby zobaczyć, co
+projekcja by usunęła, zapytaj rejestr: `registry.orphans("cart-names")` tylko czyta.
+`ProjectionsSettings(..., dropOrphans = false)` wyłącza sprzątanie; pozostałości są wtedy tylko
+wymieniane w ostrzeżeniu przy każdym starcie.
 
 > **Pod maską:** główny przebieg czyta każdy agregat według wersji, od wersji 1 (albo od jego
 > zdarzenia zgniecenia) w górę. Część jednego agregatu, która pomija wersję, kończy się przed luką, a
