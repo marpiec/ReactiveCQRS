@@ -52,6 +52,20 @@ class MemorySubscriptionsStateSpec extends AnyFeatureSpec with GivenWhenThen wit
   }
 
   Feature("Advancing a subscription is a compare-and-set") {
+    Scenario("a group keeps listener order and advances each existing subscription") {
+      val state = new MemorySubscriptionsState
+      val ids = Seq(AggregateId(3), AggregateId(1))
+      val kind = SubscriptionType.EVENTS
+      ids.foreach(id => state.newVersion("Projection", kind, id, AggregateVersion.ZERO, AggregateVersion(1))(NoSession))
+      var seen = Vector.empty[AggregateId]
+      state.advanceGroup("Projection", ids) { id =>
+        seen :+= id
+        VersionChange(kind, id, AggregateVersion(1), AggregateVersion(2))
+      }(NoSession)
+      seen mustBe ids
+      ids.foreach(id => state.lastVersion("Projection", kind, id) mustBe AggregateVersion(2))
+    }
+
     Scenario("an update from the expected version is stored without a prior read") {
       val state = new MemorySubscriptionsState
       state.newVersion("Projection", SubscriptionType.AGGREGATES, aggregateId, AggregateVersion.ZERO, AggregateVersion(2))(NoSession)

@@ -51,6 +51,28 @@ class PostgresDocumentStoreConflictSpec extends AnyFeatureSpec with GivenWhenThe
 
   Feature("Updating a document whose cached copy is out of date") {
 
+    Scenario("a full overwrite does not fetch the old document on a cache miss") {
+      withStore(new PostgresDocumentStore[Note](tableName, mpjsons, new NoopDocumentStoreCache)) { store =>
+        DB.localTx { implicit session => store.insertDocument(0, 1, Note("before")) }
+        val previous = GlobalSettings.queryCompletionListener
+        val reads = new java.util.concurrent.atomic.AtomicInteger
+        try {
+          GlobalSettings.queryCompletionListener = (query, _, _) =>
+            if (query.startsWith("SELECT version, document FROM projection_" + tableName)) reads.incrementAndGet()
+          DB.localTx { implicit session => store.overwriteDocument(1, Note("after")) }
+        } finally GlobalSettings.queryCompletionListener = previous
+        reads.get() mustBe 0
+        storedNote(1) mustBe Some(Note("after"))
+        DB.localTx { implicit session => store.overwriteDocument(1, Note("after")) }
+        DB.readOnly { implicit s =>
+          sql"SELECT version FROM projection_conflict_test WHERE id = 1".map(_.int(1)).single().get
+        } mustBe 3
+        intercept[IllegalStateException] {
+          DB.localTx { implicit session => store.overwriteDocument(2, Note("missing")) }
+        }
+      }
+    }
+
     Scenario("updateDocument applies the change to the stored version") {
       withStore(new PostgresDocumentStore[Note](tableName, mpjsons, new MapDocumentStoreCache[Note])) { store =>
         Given("a cached document 'a' that another writer changed to 'b'")

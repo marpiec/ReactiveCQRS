@@ -400,6 +400,21 @@ class EventsBusActorSpec extends CommonSpec {
 
   Feature("Subscribers added and removed after the start (D57)") {
 
+    Scenario("C3 an add is confirmed to its sender, also when it is sent again") {
+      val (a, b, supervisor) = (TestProbe(), TestProbe(), TestProbe())
+      val bus = busWith(a)
+
+      supervisor.send(bus, AddSubscriptions(Seq(SubscribeForEvents(cartType, b.ref))))
+      supervisor.expectMsg(3.seconds, SubscriptionsAdded(Seq(b.ref)))
+      supervisor.send(bus, AddSubscriptions(Seq(SubscribeForEvents(cartType, b.ref))))
+      supervisor.expectMsg(3.seconds, SubscriptionsAdded(Seq(b.ref)))
+
+      val (owner, id) = (TestProbe(), newId())
+      publish(bus, owner, id, 1)
+      delivered(b) mustBe Seq(1) // once, not once per add
+      b.expectNoMessage(300.millis)
+    }
+
     Scenario("an added subscription takes the events published after it") {
       val (a, b, owner) = (TestProbe(), TestProbe(), TestProbe())
       val bus = busWith(a)

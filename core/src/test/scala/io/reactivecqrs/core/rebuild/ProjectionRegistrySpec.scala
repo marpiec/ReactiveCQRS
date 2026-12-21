@@ -14,9 +14,62 @@ class ProjectionRegistrySpec extends AnyFeatureSpec with Matchers {
   private val postgres = new PostgresProjectionRegistry().initSchema()
   private def newName(): String = "registry-" + System.nanoTime()
 
+  Feature("Upgrading a legacy object registry") {
+    Scenario("ownership is enforced without the index and ambiguous legacy claims do not prevent startup") {
+      val (a, b) = (newName(), newName())
+      DB.autoCommit { implicit s =>
+        sql"DROP INDEX IF EXISTS projection_build_objects_owner_idx".execute()
+        sql"CREATE TABLE registry_shared_v1 (id int)".execute()
+        sql"INSERT INTO registry_shared_v1 VALUES (7)".update()
+        sql"INSERT INTO projection_build_objects VALUES ($a, 1, 'Registry_Shared_v1', false)".update()
+      }
+      try {
+        val claim = scala.util.Try(postgres.recordObject(b, 2, "registry_shared_v1", sequence = false, fresh = true))
+        DB.autoCommit { implicit s =>
+          sql"INSERT INTO projection_build_objects VALUES ($b, 2, 'registry_shared_v1', false) ON CONFLICT DO NOTHING".update()
+        }
+        new PostgresProjectionRegistry().initSchema()
+        claim.isFailure mustBe true
+        val gate = new java.util.concurrent.CyclicBarrier(2)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+          val claims = Seq(a -> "Registry_Race", b -> "registry_race").map { case (owner, table) =>
+            pool.submit(new java.util.concurrent.Callable[Boolean] {
+              def call(): Boolean = {
+                gate.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                try {
+                  postgres.recordObject(owner, 2, table, sequence = false)
+                  true
+                } catch { case _: IllegalStateException => false }
+              }
+            })
+          }
+          claims.count(_.get(10, java.util.concurrent.TimeUnit.SECONDS)) mustBe 1
+        } finally pool.shutdownNow()
+        postgres.drop(b, 2)
+        DB.readOnly { implicit s => sql"SELECT id FROM registry_shared_v1".map(_.int(1)).single().get } mustBe 7
+      } finally {
+        DB.autoCommit { implicit s =>
+          sql"DELETE FROM projection_build_objects WHERE name IN ($a, $b)".update()
+          sql"DROP TABLE IF EXISTS registry_shared_v1".execute()
+        }
+        postgres.initSchema()
+      }
+    }
+  }
+
   for ((store, registry) <- Seq("PostgreSQL" -> (() => postgres), "memory" -> (() => new MemoryProjectionRegistry))) {
 
     Feature("Builds of a projection, in " + store) {
+
+      Scenario("the same owner may repeat a claim and a conflict names both owners") {
+        val (r, a, b) = (registry(), newName(), newName())
+        r.recordObject(a, 1, "Registry_Claim", sequence = true)
+        r.recordObject(a, 1, "registry_claim", sequence = true)
+        val error = intercept[IllegalStateException](r.recordObject(b, 2, "registry_claim", sequence = false))
+        error.getMessage must include(a)
+        error.getMessage must include(b)
+      }
 
       Scenario("the first build serves while it is built, and a switch makes it the active build only") {
         val (r, name) = (registry(), newName())

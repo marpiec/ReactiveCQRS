@@ -85,8 +85,11 @@ object EventsBusActor {
   // their owners, so their rows stay in the outbox and are published again to the replacement (F110). `registered`: the
   // registered subscriber the added ones belong to, which the bus asks again when they stop (M5).
 
-  /** Adds subscriptions after the start. */
+  /** Adds subscriptions after the start; answered `SubscriptionsAdded`. Adding what is there already changes nothing,
+    * so a sender that got no answer sends it again (C3). */
   case class AddSubscriptions(requests: Seq[SubscribeRequest], registered: Option[ActorRef] = None)
+  /** The answer to `AddSubscriptions`: the subscribers whose subscriptions the bus now has. */
+  case class SubscriptionsAdded(subscribers: Seq[ActorRef])
   /** Removes a subscriber's subscriptions; answered `SubscriberRemoved`. */
   case class RemoveSubscriber(subscriber: ActorRef, keepOutbox: Boolean = false)
   /** The answer to `RemoveSubscriber`. */
@@ -235,7 +238,9 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
       awaitingRegistration -= registeredSubscriber
       startIfRegistered()
     case RegisterPublisher(aggregateType, publisher) => publishers += aggregateType -> publisher
-    case AddSubscriptions(requests, registeredSubscriber) => added(requests, registeredSubscriber)
+    case AddSubscriptions(requests, registeredSubscriber) =>
+      added(requests, registeredSubscriber)
+      sender() ! SubscriptionsAdded(requests.map(_.subscriber).distinct) // C3: the sender waits for it
     case RemoveSubscriber(subscriber, keepOutbox) =>
       awaitingRegistration -= subscriber
       removeSubscriber(subscriber, keepOutbox)
@@ -390,7 +395,9 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
         "what was published before they answer is not delivered to them. Register every subscriber in the first " +
         "RegisterSubscribers, or start a new projection with Projections.start, which builds it from the stored events")
     case SubscriptionRequests(requests, registeredSubscriber) => answered(registeredSubscriber, requests)
-    case AddSubscriptions(requests, registeredSubscriber) => added(requests, registeredSubscriber)
+    case AddSubscriptions(requests, registeredSubscriber) =>
+      added(requests, registeredSubscriber)
+      sender() ! SubscriptionsAdded(requests.map(_.subscriber).distinct) // C3: the sender waits for it
     case RemoveSubscriber(subscriber, keepOutbox) =>
       removeSubscriber(subscriber, keepOutbox)
       sender() ! SubscriberRemoved(subscriber)

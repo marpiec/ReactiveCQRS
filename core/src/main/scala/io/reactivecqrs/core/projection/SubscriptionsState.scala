@@ -53,6 +53,8 @@ object SubscriptionType {
 case class SubscriptionFailure(subscriptionType: SubscriptionType, aggregateType: AggregateType, aggregateId: AggregateId, version: AggregateVersion,
                                error: String, since: Instant)
 
+private[projection] case class VersionChange(kind: SubscriptionType, id: AggregateId, from: AggregateVersion, to: AggregateVersion)
+
 /** Where subscribers keep, per kind of subscription and aggregate, the last version they applied (`subscriptions`), and
   * the aggregates they gave up on (`subscription_failures`): `PostgresSubscriptionsState`, or `MemorySubscriptionsState`
   * for tests. */
@@ -73,11 +75,23 @@ trait SubscriptionsState {
   def newVersion(subscriberName: String, subscriptionType: SubscriptionType, aggregateId: AggregateId,
                  lastAggregateVersion: AggregateVersion, aggregateVersion: AggregateVersion)(implicit session: DBSession): Unit
 
+  // Distinct existing keys only. Custom stores retain listener-by-listener advancement.
+  private[projection] def advanceGroup[A](subscriber: String, items: Seq[A])(applyItem: A => VersionChange)
+                                        (implicit session: DBSession): Unit = items.foreach { item =>
+    val change = applyItem(item)
+    newVersion(subscriber, change.kind, change.id, change.from, change.to)
+  }
+
   /** Forgets everything about the subscriber: its versions, cached ones included (F6), and its failures. */
   def clearSubscriptionsInfo(subscriberName: String): Unit
 
   /** Whether the subscriber applied any version of any aggregate: a projection 0.12 built has (D81). */
   def hasSubscriptions(subscriberName: String): Boolean
+
+  /** Up to `limit` aggregates the subscriber has a version of, of any kind, with ids above `after`, in id order (F311).
+    * A store that does not list them answers none, and its projections keep the documents of aggregates deleted for good
+    * while they served unchanged. */
+  def subscribedAggregates(subscriberName: String, after: AggregateId, limit: Int): Seq[AggregateId] = Seq.empty
 
   /** In the caller's transaction, forgets the subscriber's versions of these aggregates, of every kind, and their
     * failures: a targeted rebuild delivers them anew (D63). */
@@ -137,6 +151,11 @@ class MemorySubscriptionsState extends SubscriptionsState {
   }
 
   override def hasSubscriptions(subscriberName: String): Boolean = synchronized(state.keys.exists(_.subscriberName == subscriberName))
+
+  override def subscribedAggregates(subscriberName: String, after: AggregateId, limit: Int): Seq[AggregateId] = synchronized {
+    state.keys.filter(key => key.subscriberName == subscriberName && key.aggregateId.asLong > after.asLong).map(_.aggregateId).toSeq.distinct
+      .sortBy(_.asLong).take(limit)
+  }
 
   override def resetVersions(subscriberName: String, aggregateIds: Seq[AggregateId])(implicit session: DBSession): Unit = synchronized {
     val reset = aggregateIds.toSet
@@ -384,8 +403,52 @@ class PostgresSubscriptionsState(typesNamesState: TypesNamesState, eventsLogger:
     }
   }
 
+  // D100: the document writes and this compare-and-set share the caller's transaction. VALUES order
+  // alone does not determine row lock order. Lock matching rows in key order before updating them.
+  override private[projection] def advanceGroup[A](subscriber: String, items: Seq[A])(applyItem: A => VersionChange)
+                                                 (implicit session: DBSession): Unit = {
+    val changes = items.map(applyItem).sortBy(c => (c.kind.id, c.id.asLong))
+    val publish = changes.map(c => prepareVersion(subscriber, c.kind, c.id, c.from, c.to))
+    val subscriberId = typesNamesState.typeIdByClassName(subscriber)
+    try {
+      // Bound the parameter count even for hosts with unusually large chunks.
+      changes.grouped(1000).foreach { group =>
+        val values = List.fill(group.size)("(?::smallint, ?::bigint, ?::int, ?::int)").mkString(",")
+        val params = group.flatMap(c => Seq[Any](c.kind.id, c.id.asLong, c.from.asInt, c.to.asInt))
+        val updated = SQL(s"""WITH changes(kind, agg, expected, next_version) AS (VALUES $values),
+                             | locked AS (
+                             |   SELECT s.id, c.next_version FROM subscriptions s JOIN changes c
+                             |     ON s.subscription_type = c.kind AND s.aggregate_id = c.agg
+                             |   WHERE s.subscriber_type_id = ? AND s.aggregate_version = c.expected
+                             |   ORDER BY s.subscription_type, s.aggregate_id FOR UPDATE OF s)
+                             |UPDATE subscriptions s SET aggregate_version = locked.next_version
+                             | FROM locked WHERE s.id = locked.id""".stripMargin).bind((params :+ subscriberId): _*).update()
+        if (updated != group.size) throw new OptimisticLockingFailed(
+          "Updated " + updated + " of " + group.size + " subscriptions of " + subscriber)
+      }
+    } catch {
+      case e: Exception =>
+        synchronized { changes.foreach { c => perAggregate.remove(c.id); changed(c.id) } }
+        throw e
+    }
+    publish.foreach(_())
+  }
+
   override def newVersion(subscriberName: String, subscriptionType: SubscriptionType, aggregateId: AggregateId,
                           lastAggregateVersion: AggregateVersion, aggregateVersion: AggregateVersion)(implicit session: DBSession): Unit = {
+    val publish = prepareVersion(subscriberName, subscriptionType, aggregateId, lastAggregateVersion, aggregateVersion)
+    try newEventIdInDB(aggregateId, subscriberName, subscriptionType, lastAggregateVersion, aggregateVersion, typesNamesState)
+    catch {
+      case e: Exception =>
+        // The stored version is not the cached one (another writer, a repair): read it again next time (F77).
+        synchronized { perAggregate.remove(aggregateId); changed(aggregateId) }
+        throw e
+    }
+    publish()
+  }
+
+  private def prepareVersion(subscriberName: String, subscriptionType: SubscriptionType, aggregateId: AggregateId,
+                             lastAggregateVersion: AggregateVersion, aggregateVersion: AggregateVersion)(implicit session: DBSession): () => Unit = {
     val key = SubscriptionCacheKey.get(typesNamesState, subscriberName, subscriptionType)
 
     def mismatch(current: AggregateVersion): OptimisticLockingFailed =
@@ -404,24 +467,13 @@ class PostgresSubscriptionsState(typesNamesState: TypesNamesState, eventsLogger:
         .foreach(current => throw mismatch(current))
     }
     eventsLogger.filter(_.isDebugEnabled).foreach(_.debug("Updating subscription state for " + aggregateId.asLong+": " + lastAggregateVersion.asInt+" -> "+aggregateVersion.asInt+" for subscriber "+subscriberName))
-    try {
-      newEventIdInDB(aggregateId, subscriberName, subscriptionType, lastAggregateVersion, aggregateVersion, typesNamesState)
-    } catch {
-      case e: Exception =>
-        // The stored version is not the cached one (another writer, a repair): read it again next time (F77).
+    () => {
+      moved.foreach(_ += (aggregateId, key) -> aggregateVersion)
+      AfterCommit(session) {
         synchronized {
-          perAggregate.remove(aggregateId)
+          Option(perAggregate.get(aggregateId)).foreach(_ += key -> aggregateVersion)
           changed(aggregateId)
         }
-        throw e
-    }
-    moved.foreach(_ += (aggregateId, key) -> aggregateVersion)
-    // Into the aggregate's cached versions as they are now: if they were dropped meanwhile, the next read loads the
-    // committed version anyway.
-    AfterCommit(session) {
-      synchronized {
-        Option(perAggregate.get(aggregateId)).foreach(_ += key -> aggregateVersion)
-        changed(aggregateId)
       }
     }
   }
@@ -461,6 +513,16 @@ class PostgresSubscriptionsState(typesNamesState: TypesNamesState, eventsLogger:
   override def hasSubscriptions(subscriberName: String): Boolean = DB.readOnly { implicit session =>
     sql"""SELECT EXISTS (SELECT 1 FROM subscriptions WHERE subscriber_type_id = ${typesNamesState.typeIdByClassName(subscriberName)})"""
       .map(_.boolean(1)).single().getOrElse(false)
+  }
+
+  // A range of the unique index per kind, as the index starts with the kind.
+  override def subscribedAggregates(subscriberName: String, after: AggregateId, limit: Int): Seq[AggregateId] = DB.readOnly { implicit session =>
+    val subscriber = typesNamesState.typeIdByClassName(subscriberName)
+    sql"""SELECT DISTINCT p.aggregate_id FROM unnest(ARRAY[1, 2, 3]::smallint[]) t(kind) CROSS JOIN LATERAL (
+         |   SELECT s.aggregate_id FROM subscriptions s
+         |    WHERE s.subscriber_type_id = $subscriber AND s.subscription_type = t.kind AND s.aggregate_id > ${after.asLong}
+         |    ORDER BY s.aggregate_id LIMIT $limit) p
+         | ORDER BY p.aggregate_id LIMIT $limit""".stripMargin.map(rs => AggregateId(rs.long(1))).list()
   }
 
   // The cache keeps every subscriber's versions of an aggregate: the aggregates are read again after the commit.

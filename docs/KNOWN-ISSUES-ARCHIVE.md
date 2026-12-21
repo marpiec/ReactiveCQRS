@@ -6,6 +6,64 @@ decisions, the invariants and the architecture reviews; the [index by milestone]
 lists them all. Each entry is as it was when it was closed. Severity and confidence are explained at the top of
 `KNOWN-ISSUES.md`.
 
+### Managed projections in 1.0.9
+
+#### F361 — A fresh build could drop another projection's table or share it until retirement
+
+High, confirmed and fixed. F354 compared unquoted PostgreSQL names case-sensitively.
+Claims now serialize by normalized name and check ownership explicitly. A unique index
+adds protection on clean registries. Duplicate legacy records trigger a warning and the
+next startup retries index creation. Retiring one owner preserves a shared relation.
+`ProjectionRegistrySpec` covers missing indexes, conflicting legacy rows, concurrent claims
+and memory parity. `ProjectionsSpec` checks that the original populated table survives.
+
+#### F362 — An interrupted state projection could switch in documents from an older context
+
+High, confirmed and fixed. D63 checked only completed builds. An unchanged event version
+hid stale documents during reconciliation. The supervisor now checks the candidate before
+connecting it. A failure to create a replacement leaves a distinct active instance online.
+`ProjectionsSpec` verifies the returned document after restart and live service on registry failure.
+
+#### F364 — A lost `AddSubscriptions` left a bus without a build's subscriptions, unnoticed
+
+High, likely (code); the loss needs a broken connection between nodes; fixed. The add had no answer, while
+the removal of the replaced subscriber had one: a bus that never got the add acknowledged events without
+the new build, and after the switch nothing delivered them. The bus now answers `SubscriptionsAdded`, and
+adding again changes nothing. The supervisor keeps, per instance, the buses that have not confirmed; it
+sends the add again every `restartAfter`, forgets a bus that ended, and until all confirmed asks for no
+build slot, removes no replaced instance and does not switch (the build status says which node is waited
+for). Buses that ask (`GetSubscriptionRequests`) are answered as before and need no confirmation. The
+cluster was deployed nowhere, so nodes of older versions are not handled. `EventsBusActorSpec`: "C3 an add
+is confirmed ..."; `ProjectionsSpec`: "with the buses of two nodes ..."; `ClusterSerializationSpec`.
+
+#### F363 — The catch-up after a rollback was not recorded: a stop during it lost it for good
+
+Medium, confirmed (code) and fixed; continues F202 and F282. The supervisor abandoned the build, then
+ran the catch-up from memory. It now writes the line `catch-up` first in the projection's pending
+targets before the abandon is committed, keeps it while the catch-up runs, and removes it when the
+catch-up ends or another build switches in. Every start that finds the line runs the catch-up. A
+node of 1.0.8 or older that saves targeted rebuilds drops the line, as it does not know it.
+`ProjectionsSpec`: "C4 a catch-up that a stop interrupted runs at the next start".
+
+#### F311 — After a rollback, aggregates deleted for good during a `ServeStale` build kept their documents in the active build
+
+Medium, confirmed and fixed; continues F202. Only the abandoned build saw the delete, and the delete
+removed every subscription row of the aggregate, so nothing was left to find. A permanent delete now
+leaves the rows that are behind the aggregate's last version: those of a subscriber that never applied
+the delete. The catch-up starts with a sweep (`DeletedSweep`): it lists the active build's subscription
+rows (`SubscriptionsState.subscribedAggregates`), asks the store which aggregates it no longer has
+(`EventStoreState.missingAggregates`) and resets each as a targeted rebuild of one aggregate does
+(`clearForRebuild`). A projection without `clearForRebuild` is warned about and keeps the documents
+until it is built again. A subscriber that no longer runs keeps such rows; they hold an id and a version.
+`ProjectionsSpec`: "F311 after a rollback, a note deleted for good ...".
+
+#### F313 — A purge was not refused while the catch-up ran, whose chunks could write a purged organization's documents back
+
+Medium, confirmed (code) and fixed; continues F202. `PurgeCheck` is refused while a catch-up is owed or
+runs, and `applyChunk` skips the items of purged aggregates as deliveries are skipped (R17), which also
+covers targeted builders. `ProjectionsSpec`: "F313 a purge is refused while the active build catches
+up"; `ProjectionDeliverySpec`: "F313 a chunk item of an aggregate whose organization was purged writes nothing".
+
 ### Delivery and subscriptions
 
 #### F304 — Since F201, a "versions missing" failure cannot be skipped past versions that can never arrive

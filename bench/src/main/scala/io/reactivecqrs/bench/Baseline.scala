@@ -667,7 +667,7 @@ object Baseline {
       c.getInt("parallelism-max"))
   }
 
-  private def writeHistory(stores: BenchStores, id: AggregateId, events: Int, note: String): Unit = {
+  private[bench] def writeHistory(stores: BenchStores, id: AggregateId, events: Int, note: String): Unit = {
     var version = 0
     while (version < events) {
       val batch: Seq[Event[Counter]] = (version until math.min(events, version + 1000)).map(v => if (v == 0) CounterCreated(io.reactivecqrs.api.id.SpaceId(0)) else Incremented(note))

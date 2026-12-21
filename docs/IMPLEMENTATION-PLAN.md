@@ -1,5 +1,7 @@
 # ReactiveCQRS 1.0 — implementation plan
 
+For the subsequent correctness, runtime and rebuild work, see the [1.0.9 improvement plan](IMPROVEMENT-PLAN.md).
+
 How the library gets from 0.12.47 to 1.0: goals, milestones, work items, and how each goal
 is verified. The decisions (Dn) and issues (Fn, Hn) referenced here are defined in
 [KNOWN-ISSUES.md](KNOWN-ISSUES.md); the current architecture is described in

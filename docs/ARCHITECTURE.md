@@ -864,7 +864,8 @@ projection (`<name>-build-<n>-<k>`), which the status, gauges and logs use (F258
 bus (F79).
 
 **Subscribers that come and go (M4).** After the start, a projection's supervisor adds the
-subscriptions of a build it starts later (`AddSubscriptions`) and removes those of a build it
+subscriptions of a build it starts later (`AddSubscriptions`, answered with `SubscriptionsAdded`;
+adding twice changes nothing, so it is sent again until answered, F364) and removes those of a build it
 retires (`RemoveSubscriber`, answered with `SubscriberRemoved`): the deliveries that waited for
 a removed subscriber end for it, and one it was the last to answer acknowledges its owner, so no
 outbox row waits for a retired build (unlike a subscriber that stops, whose rows stay). An
@@ -1320,7 +1321,11 @@ instance (a child) per build it needs: the active build, and the build in progre
 starts when the code's version differs from the active build's, when the version of a context
 whose states the projection receives differs from the one the active build recorded (D63), or
 on `RebuildProjection`; a build of a version the code no longer has is abandoned and dropped. When the active build
-served unchanged meanwhile (`ServeStale`), it then catches up through a reconciliation-only builder (F202).
+served unchanged meanwhile (`ServeStale`), it then catches up (F202): first it clears the aggregates it has
+subscription rows of that the store no longer has (deleted for good meanwhile, F311: a permanent delete leaves the
+rows that are behind the last version), then a reconciliation-only builder gives it what it lacks. The catch-up is
+owed from before the abandon is committed, as the line `catch-up` of the projection's pending targets (F363), and
+purges are refused until it ends (F313).
 It binds each instance to its build (`BindSubscriber`), subscribes the instances that take
 deliveries (`ConnectedTo`, answering the bus's `GetSubscriptionRequests`, or `AddSubscriptions`
 once the bus runs), puts the build in progress into `BuildFromStore`, and runs its
@@ -1718,6 +1723,10 @@ every event runs once in the cluster and is registered on every node's bus throu
 - **The supervisor answers every bus** and keeps them all: the build it starts later is added on
   each (`AddSubscriptions`), and the build it replaces at a switch is removed from each; that
   instance stops (`Retire`) only once every bus confirmed (`SubscriberRemoved`), or ended.
+  F364: until every bus confirmed an added build (`SubscriptionsAdded`), or ended, the supervisor sends
+  the add again every `restartAfter` and holds what relies on the build being delivered to: its
+  builder's slot, the removal of the instances it replaces (a stopped one, or the active one under
+  `ServeStale`) and the switch, whose status then says which node has not confirmed.
 - **Acknowledgements and requests** go back to the bus that delivered: each delivery's sender
   (`respondTo`); re-publication requests go to the last bus that delivered, which routes them to
   its command bus and on to the owner, wherever it runs.

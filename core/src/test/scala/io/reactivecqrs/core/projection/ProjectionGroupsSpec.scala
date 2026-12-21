@@ -123,6 +123,26 @@ class ProjectionGroupsSpec extends CommonSpec {
 
   Feature("Groups of batches (D61, F93)") {
 
+    Scenario("a group of existing keys advances in one SQL update per transaction") {
+      val f = new Fixture
+      val ids = newIds(30)
+      ids.foreach(f.note(_, 1))
+      f.answers(ids.size) mustBe ((ids.toSet, Set.empty))
+      val previous = GlobalSettings.queryCompletionListener
+      val statements = new AtomicInteger
+      try {
+        GlobalSettings.queryCompletionListener = (query, params, _) =>
+          if (query.contains("UPDATE subscriptions") && params.exists(p => ids.exists(_.asLong == p))) statements.incrementAndGet()
+        f.slowOn(ids.head)
+        ids.foreach(f.note(_, 2))
+        f.answers(ids.size) mustBe ((ids.toSet, Set.empty))
+      } finally GlobalSettings.queryCompletionListener = previous
+      val changed = f.rows(ids).filter(_._2 == 2)
+      changed.size mustBe ids.size
+      statements.get() mustBe changed.map(_._3).distinct.size
+      statements.get() must be < ids.size
+    }
+
     Scenario("deliveries that arrive while the projection is busy are applied together, in one transaction") {
       val f = new Fixture
       val ids = newIds(30)

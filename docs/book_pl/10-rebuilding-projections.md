@@ -305,7 +305,11 @@ Obie wartości znajdziesz w `io.reactivecqrs.core.rebuild.ProjectionSupervisor`.
 > przed przełączeniem wrócisz do starszego kodu, nowa budowa zostanie porzucona, a aktywna znów obsłuży
 > zdarzenia na żywo. Sama nadrobi wtedy to, co zatwierdzono w międzyczasie, przez uzgadnianie każdego
 > agregatu swoich typów; dopóki ono trwa, agregat zmieniony w międzyczasie może być jeszcze podawany w
-> starej postaci. Nie musisz niczego wysyłać.
+> starej postaci. Nie musisz niczego wysyłać. Nadrabianie jest zapisane, więc ruszy ponownie, jeśli
+> aplikacja zatrzyma się przed jego końcem, a czyszczenie organizacji jest do tego czasu odrzucane.
+> Agregat usunięty na dobre w międzyczasie znika z modelu odczytu tylko wtedy, gdy projekcja
+> implementuje `clearForRebuild`; w przeciwnym razie log o tym informuje, a jego dokumenty zostają do
+> ponownej budowy projekcji.
 
 > **Wskazówka:** funkcja dostaje budowę, a budowa zna własną wersję (`build.version`). Instancja
 > zrobiona dla aktywnej budowy wersji 1 zachowuje się jak wersja 1, dopóki buduje się wersja 2.
@@ -620,6 +624,19 @@ projections.retire("e10-cart-names")
 
 To usuwa każdą budowę projekcji i zapomina jej nazwę. W klastrze w trakcie aktualizacji kroczącej
 czeka, aż na każdym węźle będzie działać nowa wersja (rozdział 17).
+
+## Dwie kontrole przy ponownym uruchomieniu
+
+Każda budowa projekcji musi mieć własne nazwy tabel i sekwencji. PostgreSQL
+traktuje nazwy `Notes_v1` i `notes_v1` bez cudzysłowów jako tę samą nazwę.
+Jeśli stary rejestr przypisuje ją kilku właścicielom, przy starcie zobaczysz ostrzeżenie.
+Błąd konfliktu wskazuje obie budowy. Sprawdź właścicieli przed naprawą rejestru.
+Przy następnym starcie biblioteka ponowi próbę utworzenia unikalnego indeksu.
+
+Jeżeli podczas przerwy w budowie zmieniła się wersja kontekstu, projekcja korzystająca
+z jego stanu rozpocznie budowę od nowa. Sam odbiór zdarzeń tego nie wymaga. Jeżeli
+rejestr uniemożliwi rozpoczęcie nowej budowy, aktywna budowa nadal obsługuje
+zapytania. Po usunięciu przyczyny opisanej w logu uruchom aplikację ponownie.
 
 ## Ile to trwa
 

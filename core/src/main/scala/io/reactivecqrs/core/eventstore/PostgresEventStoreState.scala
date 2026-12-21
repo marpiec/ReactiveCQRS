@@ -359,6 +359,11 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
       .map(rs => (AggregateVersion(rs.int(1)), rs.int(2))).single()
   }
 
+  override def missingAggregates(aggregateIds: Seq[AggregateId]): Seq[AggregateId] = if (aggregateIds.isEmpty) Seq.empty else DB.readOnly { implicit session =>
+    sql"""SELECT x.id FROM unnest(ARRAY[${aggregateIds.map(_.asLong)}]::bigint[]) x(id)
+         | WHERE NOT EXISTS (SELECT 1 FROM aggregates a WHERE a.id = x.id AND a.base_id = x.id)""".stripMargin.map(rs => AggregateId(rs.long(1))).list()
+  }
+
   // D30, F119: the snapshots of these aggregates may hold states their history no longer gives: they go, and the
   // aggregates' history generation moves on, so an owner still holding such a state cannot write it as a snapshot again.
   // F237: the rows first, so a snapshot write that read the old generation is waited for, and its snapshot deleted after.
@@ -574,6 +579,7 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
       _ <- detachingAll(duplicates(id, None), detach)
     } yield {
       detach.foreach(detachDuplicate(_, archive)) // F76: they read this aggregate's events, which go now
+      val lastVersion = sql"""SELECT base_version FROM aggregates WHERE id = $id AND base_id = $id""".map(_.int(1)).single().getOrElse(0)
       sql"""DELETE FROM aggregates WHERE id = $id""".update()
       sql"""DELETE FROM events_archive WHERE aggregate_id = $id""".update()
       // noop_events must be deleted BEFORE events: it is resolved via a subquery over events,
@@ -586,7 +592,10 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
       // D76: what was copied from it, or what it copied, has nothing left to follow; the audit of its rewrites stays.
       sql"""DELETE FROM aggregate_lineage WHERE aggregate_id = $id OR copied_from = $id""".update()
       if (tableExists("subscriptions")) {
-        sql"""DELETE FROM subscriptions WHERE aggregate_id = $id""".update()
+        // F311: a subscription behind the last version never applied the delete (a build that served unchanged while
+        // another was built). Its row stays: a catch-up finds the aggregate among those the store no longer has, and
+        // clears what the subscriber derived from it.
+        sql"""DELETE FROM subscriptions WHERE aggregate_id = $id AND aggregate_version >= $lastVersion""".update()
       }
       // F167: the responses' values go; F261: their keys stay, until the responses' retention ends, so a retried keyed
       // command is answered as before (the deleted aggregate's id and version, without info) and creates nothing again.

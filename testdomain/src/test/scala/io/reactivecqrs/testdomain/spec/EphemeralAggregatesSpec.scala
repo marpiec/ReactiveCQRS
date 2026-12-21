@@ -68,14 +68,16 @@ class EphemeralAggregatesSpec extends CommonSpec {
   private def storedEvents(): Long = DB.readOnly(implicit session => sql"SELECT count(*) FROM events".map(_.long(1)).single().get)
 
   // The statements that write, run by anyone in this JVM while `block` runs.
-  private def writesDuring[A](block: => A): (A, Long) = {
-    val writes = new java.util.concurrent.atomic.AtomicLong()
+  private def writesDuring[A](block: => A): (A, List[String]) = {
+    import scala.jdk.CollectionConverters._
+    val writes = new java.util.concurrent.ConcurrentLinkedQueue[String]()
     val previous = GlobalSettings.queryCompletionListener
     GlobalSettings.queryCompletionListener = (sql, params, millis) => {
       previous(sql, params, millis)
-      if (sql.trim.toUpperCase.matches("(?s)(INSERT|UPDATE|DELETE).*")) writes.incrementAndGet()
+      if (sql.trim.toUpperCase(java.util.Locale.ROOT).matches("(?s)(INSERT|UPDATE|DELETE).*"))
+        writes.add(Thread.currentThread().getName + " " + sql.trim.take(100))
     }
-    try (block, writes.get) finally GlobalSettings.queryCompletionListener = previous
+    try (block, writes.iterator().asScala.toList) finally GlobalSettings.queryCompletionListener = previous
   }
 
   Feature("Ephemeral aggregates (D77)") {
@@ -91,7 +93,7 @@ class EphemeralAggregatesSpec extends CommonSpec {
         send(drafts, AddItem(user, id, AggregateVersion(2), "late")) mustBe an[AggregateConcurrentModificationError]
         (id, cart(drafts, id).get)
       }
-      writes mustBe 0L
+      writes mustBe empty
       id.asLong must be < 0L
       math.abs(id.asLong) must be < (1L << 53) // D39: the UI reads ids as JavaScript numbers
       draft.aggregateRoot.get.items.map(_.name) mustBe Vector("apple", "pear")

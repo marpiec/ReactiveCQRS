@@ -240,6 +240,16 @@ class ProjectionDeliverySpec extends CommonSpec {
       f.builder.expectNoMessage(200.millis) // nothing is acknowledged item by item
     }
 
+    Scenario("F313 a chunk item of an aggregate whose organization was purged writes nothing") {
+      val f = new Fixture
+      val (kept, gone) = (newId(), newId())
+      f.bus.send(f.projection, PurgedAggregates(io.reactivecqrs.api.id.SpaceId(7), Seq(gone)))
+      f.bus.expectMsgType[PurgedAggregatesForgotten](3.seconds)
+
+      f.chunk(1, eventsItem(gone, 1), eventsItem(kept, 1)) mustBe ChunkApplied(1, Nil, 0)
+      f.applied("events") mustBe Seq(kept -> Seq(1))
+    }
+
     Scenario("an item after missing versions is reported as a gap, and the rest of its aggregate in the chunk waits") {
       val f = new Fixture
       val (a, b) = (newId(), newId())

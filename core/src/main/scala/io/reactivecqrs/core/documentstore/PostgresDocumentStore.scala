@@ -202,8 +202,8 @@ sealed trait PostgresDocumentStoreTrait[T <: AnyRef] {
     inSession { implicit session =>
 
       // Skipping the JSON write is only safe when the cached copy is still current; the version check proves it.
-      val versionWhenUnchanged = getFromCacheOrDB(key) match {
-        case Some(VersionedDocument(version, cachedDocument)) if cachedDocument == document =>
+      val versionWhenUnchanged = cache.get(key) match {
+        case InCache(VersionedDocument(version, cachedDocument)) if cachedDocument == document =>
           sql"UPDATE ${tableNameSQL} SET version = version + 1 WHERE id = ? AND version = ? RETURNING version"
             .bind(key, version)
             .map(_.int(1)).single()
@@ -211,7 +211,12 @@ sealed trait PostgresDocumentStoreTrait[T <: AnyRef] {
       }
 
       val newVersion = versionWhenUnchanged.getOrElse {
-        sql"UPDATE ${tableNameSQL} SET document = ?::JSONB, version = version + 1 WHERE id = ? RETURNING version"
+        // On a miss, compare in PostgreSQL so unchanged large values retain their TOAST pointer.
+        // The row version still advances, including when a stale cache hit failed the check above.
+        sql"""UPDATE ${tableNameSQL}
+             | SET document = CASE WHEN document = incoming.body THEN document ELSE incoming.body END,
+             |     version = version + 1
+             | FROM (VALUES (?::jsonb)) AS incoming(body) WHERE id = ? RETURNING version""".stripMargin
           .bind(mpjsons.serialize[T](document), key)
           .map(_.int(1)).list() match {
           case List(version) => version

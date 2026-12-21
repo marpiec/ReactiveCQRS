@@ -65,8 +65,8 @@ trait ProjectionRegistry {
 
   /** A table (or a sequence, `sequence = true`) a build created, dropped with the build. F354: with `fresh` (the build
     * has applied nothing yet), a relation of that name that is there when the build first records it was left by a build
-    * the registry forgot, and is dropped in the same transaction, unless another build records it: a build never starts
-    * on what it finds under its name. */
+    * the registry forgot, and is dropped in the same transaction. Another owner's claim is a conflict,
+    * including a different spelling of the same unquoted identifier. */
   def recordObject(name: String, build: Int, objectName: String, sequence: Boolean, fresh: Boolean = false): Unit
 
   /** Drops the build's tables and sequences and forgets it; the caller removes its subscriptions. */
@@ -147,6 +147,15 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
     }
     Ddl.addColumn("projections", "pending_target", "TEXT") // F185: only when it is missing
     Ddl.addColumn("projection_builds", "type_index", "INT NOT NULL DEFAULT 0") // D96: the bulk pass's type
+    // Unquoted ASCII identifiers share one PostgreSQL namespace, including tables and sequences.
+    // F361: old registries may contain conflicting claims. Leave them intact and retry at next startup.
+    try Ddl.createIndex("projection_build_objects_owner_idx",
+      """CREATE UNIQUE INDEX IF NOT EXISTS projection_build_objects_owner_idx ON projection_build_objects (lower(object_name COLLATE "C"))""")
+    catch {
+      case e: java.sql.SQLException if e.getSQLState == "23505" =>
+        log.warn("Multiple builds claim the same relation in projection_build_objects. Resolve duplicate names ignoring case. " +
+          "Ownership checks remain active without the unique index, which will be retried at the next start (F361).")
+    }
     this
   }
 
@@ -205,9 +214,9 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
   }
 
   override def abandon(name: String, build: Int): Unit = DB.autoCommit { implicit session =>
-    sql"""UPDATE projections SET building_build = NULL WHERE name = $name AND building_build = $build""".update()
-    // A first build was active too, with nothing else to serve.
-    sql"""UPDATE projections SET active_build = NULL WHERE name = $name AND active_build = $build""".update()
+    // A first build is also active. Clear both pointers atomically, only while still building.
+    sql"""UPDATE projections SET building_build = NULL, active_build = NULLIF(active_build, $build)
+         | WHERE name = $name AND building_build = $build""".stripMargin.update()
   }
 
   override def savePosition(name: String, build: Int, position: BuildPosition): Unit = DB.autoCommit { implicit session =>
@@ -220,15 +229,23 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
 
   override def recordObject(name: String, build: Int, objectName: String, sequence: Boolean, fresh: Boolean): Unit = {
     val leftover = DB.localTx { implicit session =>
-      val added = sql"""INSERT INTO projection_build_objects (name, build, object_name, is_sequence) VALUES ($name, $build, $objectName, $sequence)
-                       | ON CONFLICT DO NOTHING""".stripMargin.update() == 1
+      val physical = objectName.toLowerCase(java.util.Locale.ROOT)
+      // Serialize even the first claim for an absent name when the optional index could not be installed.
+      sql"""SELECT pg_advisory_xact_lock(hashtext(current_schema() || '.projection_build_objects'), hashtext($physical))""".map(_ => ()).single()
+      val owners = sql"""SELECT name, build, is_sequence FROM projection_build_objects WHERE lower(object_name COLLATE "C") = $physical
+                        | FOR UPDATE""".stripMargin.map(rs => (rs.string(1), rs.int(2), rs.boolean(3))).list()
+      owners.foreach { case (owner, number, kind) =>
+        if (owner != name || number != build || kind != sequence)
+          throw new IllegalStateException(physical + " belongs to " + owner + " build " + number + ", conflicting claim by " + name + " build " + build)
+      }
+      val added = owners.isEmpty
+      if (added) sql"""INSERT INTO projection_build_objects (name, build, object_name, is_sequence)
+                      | VALUES ($name, $build, $physical, $sequence)""".stripMargin.update()
       // F354: what is there under a new build's name before the build made it is a forgotten build's.
-      val found = added && fresh && build > 0 && objectName.matches("[a-zA-Z0-9_]+") && Ddl.has(objectName) &&
-        !sql"""SELECT EXISTS (SELECT 1 FROM projection_build_objects WHERE object_name = $objectName AND (name <> $name OR build <> $build))"""
-          .map(_.boolean(1)).single().get
+      val found = added && fresh && build > 0 && objectName.matches("[a-zA-Z0-9_]+") && Ddl.has(physical)
       if (found) {
         SQL("SET LOCAL lock_timeout = '" + Ddl.LockTimeout.toMillis + "ms'").execute.apply()
-        SQL((if (sequence) "DROP SEQUENCE IF EXISTS " else "DROP TABLE IF EXISTS ") + objectName).execute.apply()
+        SQL((if (sequence) "DROP SEQUENCE IF EXISTS " else "DROP TABLE IF EXISTS ") + physical).execute.apply()
       }
       found
     }
@@ -241,7 +258,11 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
     sql"""SELECT object_name, is_sequence FROM projection_build_objects WHERE name = $name AND build = $build""".map(rs => (rs.string(1), rs.boolean(2))).list()
       .foreach { case (objectName, sequence) =>
         require(objectName.matches("[a-zA-Z0-9_]+"), "Invalid table or sequence name of build " + build + " of " + name + ": " + objectName)
-        SQL((if (sequence) "DROP SEQUENCE IF EXISTS " else "DROP TABLE IF EXISTS ") + objectName).execute.apply()
+        // A legacy registry may have several owners. Retire only this claim while another still owns the object.
+        val shared = sql"""SELECT EXISTS (SELECT 1 FROM projection_build_objects
+                          | WHERE lower(object_name COLLATE "C") = ${objectName.toLowerCase(java.util.Locale.ROOT)}
+                          | AND (name <> $name OR build <> $build))""".stripMargin.map(_.boolean(1)).single().get
+        if (!shared) SQL((if (sequence) "DROP SEQUENCE IF EXISTS " else "DROP TABLE IF EXISTS ") + objectName).execute.apply()
       }
     sql"""DELETE FROM projection_build_objects WHERE name = $name AND build = $build""".update()
     sql"""DELETE FROM projection_builds WHERE name = $name AND build = $build""".update()
@@ -269,9 +290,12 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
 
   override def dropOrphan(orphan: Orphan): Boolean = DB.localTx { implicit session =>
     require(orphan.objectName.matches("[a-z0-9_]+"), "Invalid table or sequence name: " + orphan.objectName)
-    val recorded = sql"""SELECT EXISTS (SELECT 1 FROM projection_build_objects WHERE lower(object_name) = ${orphan.objectName})""".map(_.boolean(1)).single().get
+    // An unclaimed name has no row to lock. Exclude new claims between the check and the DROP.
+    // This blocks all builds recording objects while the DROP waits for its lock (up to Ddl.LockTimeout).
+    SQL("SET LOCAL lock_timeout = '" + Ddl.LockTimeout.toMillis + "ms'").execute.apply()
+    sql"LOCK TABLE projection_build_objects IN SHARE ROW EXCLUSIVE MODE".execute()
+    val recorded = sql"""SELECT EXISTS (SELECT 1 FROM projection_build_objects WHERE lower(object_name COLLATE "C") = ${orphan.objectName})""".map(_.boolean(1)).single().get
     if (!recorded) {
-      SQL("SET LOCAL lock_timeout = '" + Ddl.LockTimeout.toMillis + "ms'").execute.apply()
       SQL((if (orphan.sequence) "DROP SEQUENCE IF EXISTS " else "DROP TABLE IF EXISTS ") + orphan.objectName).execute.apply()
     }
     !recorded
@@ -347,7 +371,7 @@ class MemoryProjectionRegistry extends ProjectionRegistry {
   }
 
   override def abandon(name: String, build: Int): Unit = synchronized {
-    rows.get(name).foreach(row => rows(name) = row.copy(building = row.building.filterNot(_ == build), active = row.active.filterNot(_ == build)))
+    rows.get(name).filter(_.building.contains(build)).foreach(row => rows(name) = row.copy(building = None, active = row.active.filterNot(_ == build)))
   }
 
   override def savePosition(name: String, build: Int, position: BuildPosition): Unit = synchronized {
@@ -355,7 +379,12 @@ class MemoryProjectionRegistry extends ProjectionRegistry {
   }
 
   override def recordObject(name: String, build: Int, objectName: String, sequence: Boolean, fresh: Boolean): Unit = synchronized {
-    objects((name, build)) = objectsOf(name, build) + (objectName -> sequence)
+    val physical = objectName.toLowerCase(java.util.Locale.ROOT)
+    objects.foreach { case ((owner, number), names) =>
+      if (names.exists { case (obj, kind) => obj == physical && (owner != name || number != build || kind != sequence) })
+        throw new IllegalStateException(physical + " belongs to " + owner + " build " + number + ", conflicting claim by " + name + " build " + build)
+    }
+    objects((name, build)) = objectsOf(name, build) + (physical -> sequence)
   }
 
   override def drop(name: String, build: Int): Unit = synchronized {

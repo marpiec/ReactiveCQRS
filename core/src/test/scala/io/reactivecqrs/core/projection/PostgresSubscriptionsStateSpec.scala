@@ -31,6 +31,45 @@ class PostgresSubscriptionsStateSpec extends AnyFeatureSpec with GivenWhenThen w
 
   Feature("The version cache") {
 
+    Scenario("a stale member of a group rolls back listener writes and evicts the stale version") {
+      val state = newState()
+      val other = newState()
+      val ids = Vector.fill(3)(newAggregateId())
+      val kind = SubscriptionType.EVENTS
+      ids.foreach(id => advance(state, projection, id, 0, 1))
+      state.lastVersions(projection, kind, ids, cache = true)
+      advance(other, projection, ids(1), 1, 3)
+      DB.autoCommit { implicit s => sql"CREATE TABLE IF NOT EXISTS grouped_listener_test (id bigint)".execute() }
+      intercept[OptimisticLockingFailed] {
+        state.localTx { implicit session =>
+          state.advanceGroup(projection, ids.reverse) { id =>
+            sql"INSERT INTO grouped_listener_test VALUES (${id.asLong})".update()
+            VersionChange(kind, id, AggregateVersion(1), AggregateVersion(2))
+          }
+        }
+      }
+      DB.readOnly { implicit s => sql"SELECT count(*) FROM grouped_listener_test".map(_.long(1)).single().get } mustBe 0L
+      Seq(state, newState()).foreach { reader =>
+        ids.map(id => reader.lastVersion(projection, kind, id).asInt) mustBe Seq(1, 3, 1)
+      }
+    }
+
+    Scenario("a grouped move is visible to the next move in the transaction and to the cache only after commit") {
+      val state = newState()
+      val id = newAggregateId()
+      val kinds = Seq(SubscriptionType.EVENTS, SubscriptionType.AGGREGATES)
+      state.localTx { implicit session =>
+        kinds.foreach(k => state.newVersion(projection, k, id, AggregateVersion.ZERO, AggregateVersion(1)))
+      }
+      state.lastVersion(projection, kinds.head, id) mustBe AggregateVersion(1)
+      state.localTx { implicit session =>
+        state.advanceGroup(projection, kinds)(k => VersionChange(k, id, AggregateVersion(1), AggregateVersion(2)))
+        state.newVersion(projection, kinds.head, id, AggregateVersion(2), AggregateVersion(3))
+        state.lastVersion(projection, kinds.head, id) mustBe AggregateVersion(1)
+      }
+      kinds.map(k => state.lastVersion(projection, k, id).asInt) mustBe Seq(3, 2)
+    }
+
     Scenario("keeps at most the configured number of aggregates (F29)") {
       val state = newState(maxCachedAggregates = 3)
       (1 to 5).foreach { _ =>

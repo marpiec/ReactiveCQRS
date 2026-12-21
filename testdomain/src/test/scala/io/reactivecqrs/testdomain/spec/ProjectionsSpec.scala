@@ -2,7 +2,7 @@ package io.reactivecqrs.testdomain.spec
 
 import io.mpjsons.MPJsons
 import io.reactivecqrs.api._
-import io.reactivecqrs.api.id.{AggregateId, UserId}
+import io.reactivecqrs.api.id.{AggregateId, SpaceId, UserId}
 import io.reactivecqrs.core.cluster.Singletons
 import io.reactivecqrs.core.commandhandler.{AggregateCommandBusActor, PostgresCommandResponseState}
 import io.reactivecqrs.core.documentstore.{Document, DocumentStore, NoopDocumentStoreCache, PostgresDocumentStore, UniqueTextIndex}
@@ -207,6 +207,28 @@ class ProjectionsSpec extends CommonSpec {
       val now = builds(supervisor)
       (now.active.map(_.number), now.building) mustBe ((Some(build), None))
     }, 60.seconds, 100.millis)
+
+  /** Version 1 live with a note of one line; then version 2 in its place, serving stale while it is built and `meanwhile`
+    * runs; then stopped, with build 2 in progress. */
+  private def staleBuildOf(name: String, table: String)(meanwhile: (Node, AggregateId) => Unit): AggregateId = {
+    var v1: ActorRef = null
+    val first = new Node()(projections => { v1 = notesProjection(projections, name, 1, table); Seq(v1) })
+    val note = first.create("note", "one")
+    switchedTo(v1, 1)
+    awaitAssert(linesOf(v1, note) mustBe Some(NoteLines("note", Vector("one"))), 10.seconds)
+    (1 to 100).foreach(i => first.create("filler " + i))
+    first.stop()
+    var v2: ActorRef = null
+    val second = new Node(settings = BuilderSettings(pageSize = 1, chunkEvents = 1))(projections => {
+      v2 = notesProjection(projections, name, 2, table, whileBuilding = ServeStale, buildDelayMillis = 30); Seq(v2)
+    })
+    awaitAssert(builds(v2).building.map(_.number) mustBe Some(2), 10.seconds)
+    meanwhile(second, note)
+    Thread.sleep(500)
+    linesOf(v2, note) mustBe Some(NoteLines("note", Vector("one"))) // served unchanged
+    second.stop()
+    note
+  }
 
   private def linesOf(supervisor: ActorRef, id: AggregateId): Option[NoteLines] = supervisor.askFor[Option[NoteLines]](GetNoteLines(id), 5.seconds)
 
@@ -624,6 +646,61 @@ class ProjectionsSpec extends CommonSpec {
       third.stop()
     }
 
+    Scenario("C4 a catch-up that a stop interrupted runs at the next start, and its mark leaves the registry") {
+      Given("a note changed while version 1 served unchanged for the build of version 2")
+      val note = staleBuildOf("m4p-owed", "m4p_owed")((node, note) => node.send(AddBuildNoteLine(userId, note, AggregateVersion(2), "two")))
+      And("a rollback that stopped after it abandoned the build, before the active build caught up")
+      registry.setPendingTarget("m4p-owed", Some("catch-up"))
+      registry.abandon("m4p-owed", 2)
+
+      When("version 1 starts again")
+      var back: ActorRef = null
+      val third = new Node()(projections => { back = notesProjection(projections, "m4p-owed", 1, "m4p_owed"); Seq(back) })
+
+      Then("it catches up, and owes nothing more")
+      awaitAssert(linesOf(back, note) mustBe Some(NoteLines("note", Vector("one", "two"))), 20.seconds)
+      awaitAssert(registry.projection("m4p-owed").flatMap(_.pendingTarget) mustBe None, 10.seconds)
+      third.stop()
+    }
+
+    Scenario("F311 after a rollback, a note deleted for good while the active build served unchanged leaves it") {
+      Given("a note erased while version 1 served unchanged for the build of version 2")
+      var kept: AggregateId = null
+      val note = staleBuildOf("m4p-erased", "m4p_erased") { (node, note) =>
+        kept = node.create("kept", "stays")
+        node.send(EraseBuildNote(userId, note, AggregateVersion(2)))
+        awaitAssert(eventStore.storedVersion(note) mustBe None, 20.seconds)
+      }
+
+      When("the code goes back to version 1")
+      var back: ActorRef = null
+      val third = new Node()(projections => { back = notesProjection(projections, "m4p-erased", 1, "m4p_erased"); Seq(back) })
+
+      Then("version 1 no longer has the note, and has the one made meanwhile")
+      awaitAssert(linesOf(back, kept) mustBe Some(NoteLines("kept", Vector("stays"))), 20.seconds)
+      awaitAssert(linesOf(back, note) mustBe None, 20.seconds)
+      third.stop()
+    }
+
+    Scenario("F313 a purge is refused while the active build catches up") {
+      Given("a catch-up owed after a rollback")
+      staleBuildOf("m4p-purge-wait", "m4p_purge_wait")((node, note) => node.send(AddBuildNoteLine(userId, note, AggregateVersion(2), "two")))
+      registry.setPendingTarget("m4p-purge-wait", Some("catch-up"))
+      registry.abandon("m4p-purge-wait", 2)
+
+      When("a purge asks the projection while it catches up")
+      var back: ActorRef = null
+      val third = new Node(settings = BuilderSettings(pageSize = 1, chunkEvents = 1))(projections => {
+        back = notesProjection(projections, "m4p-purge-wait", 1, "m4p_purge_wait"); Seq(back)
+      })
+      val answer = back.askFor[PurgeCheckAnswer](PurgeCheck(SpaceId(0)), 10.seconds)
+
+      Then("it is refused, and allowed once the catch-up ended")
+      answer.refusal.getOrElse("") must include("catching up")
+      awaitAssert(back.askFor[PurgeCheckAnswer](PurgeCheck(SpaceId(0)), 5.seconds).refusal mustBe None, 20.seconds)
+      third.stop()
+    }
+
     Scenario("a projection 0.12 built is adopted with its tables and subscription rows, not built again (D81)") {
       Given("a projection run unmanaged, as by 0.12, with its version recorded by the 0.12 rebuild")
       val legacyStore = new PostgresDocumentStore[NoteLines]("m4p_legacy", mpjsons, new NoopDocumentStoreCache)
@@ -831,8 +908,21 @@ class ProjectionsSpec extends CommonSpec {
       }
       switchedTo(supervisor, 1)
 
-      When("it is built again and switches: both buses are told to remove the build it replaces")
+      When("it is built again, and one bus does not confirm the new build's subscriptions")
       supervisor.askFor[RebuildStarted](RebuildProjection, 5.seconds) mustBe RebuildStarted(2)
+      def added(bus: TestProbe): Seq[ActorRef] =
+        bus.fishForSpecificMessage(10.seconds) { case EventsBusActor.AddSubscriptions(requests, _) => requests.map(_.subscriber).distinct }
+      val fresh = added(busA)
+      busA.reply(EventsBusActor.SubscriptionsAdded(fresh))
+      added(busB) mustBe fresh
+
+      Then("C3: the add is sent to that bus again, and the build neither starts nor replaces the active one meanwhile")
+      added(busB) mustBe fresh
+      builds(supervisor).building.map(_.number) mustBe Some(2)
+      busA.expectNoMessage(1500.millis) // no switch: the active build is not removed
+
+      When("it confirms, the build runs and switches: both buses are told to remove the build it replaces")
+      busB.reply(EventsBusActor.SubscriptionsAdded(fresh))
       val old = busA.fishForSpecificMessage(60.seconds) { case EventsBusActor.RemoveSubscriber(subscriber, false) => subscriber }
       busB.fishForSpecificMessage(10.seconds) { case EventsBusActor.RemoveSubscriber(subscriber, false) => subscriber } mustBe old
       val watcher = TestProbe()
@@ -844,6 +934,70 @@ class ProjectionsSpec extends CommonSpec {
       busB.send(supervisor, EventsBusActor.SubscriberRemoved(old))
       watcher.expectTerminated(old, 10.seconds)
       Singletons.stop(system, supervisor)
+    }
+
+    Scenario("a fresh build cannot take another build's table even with different case") {
+      val first = registry.startBuild("m4p-owner", 1, Map.empty)
+      registry.recordObject(first.name, first.number, "M4P_Owned_v1", sequence = false, fresh = true)
+      DB.localTx { implicit session =>
+        sql"CREATE TABLE M4P_Owned_v1 (id int)".execute()
+        sql"INSERT INTO M4P_Owned_v1 VALUES (1)".update()
+      }
+      val second = registry.startBuild("m4p-other", 1, Map.empty)
+      val claims = Seq("m4p_owned_v1", "M4P_Owned_v1").map { table =>
+        scala.util.Try(registry.recordObject(second.name, second.number, table, sequence = false, fresh = true))
+      }
+      registry.drop(second.name, second.number)
+      DB.readOnly { implicit session =>
+        sql"SELECT id FROM m4p_owned_v1".map(_.int(1)).single().get
+      } mustBe 1
+      claims.forall(_.failed.toOption.exists(_.isInstanceOf[IllegalStateException])) mustBe true
+    }
+
+    Scenario("a registry failure during a context rebuild keeps the active build serving") {
+      val name = "m4p-context-offline"
+      def start(p: Projections) = Seq(notesProjection(p, name, 1, "m4p_context_offline"))
+      val first = new Node()(start)
+      switchedTo(first.supervisors.head, 1)
+      val id = first.create("existing")
+      awaitAssert(linesOf(first.supervisors.head, id).map(_.title) mustBe Some("existing"), 5.seconds, 100.millis)
+      first.stop()
+      val unavailable = new PostgresProjectionRegistry {
+        override def nextBuild(name: String, version: Int): (Int, String) = throw new java.sql.SQLException("unavailable")
+      }
+      val second = new Node(new BuildNoteContextV2, registryOf = unavailable)(start)
+      try {
+        linesOf(second.supervisors.head, id).map(_.title) mustBe Some("existing")
+        val another = second.create("live")
+        awaitAssert(linesOf(second.supervisors.head, another).map(_.title) mustBe Some("live"), 5.seconds, 100.millis)
+      } finally second.stop()
+    }
+
+    Scenario("a resumed build cannot switch in documents from an older aggregate context") {
+      val name = "m4p-resume-context"
+      def start(p: Projections) = Seq(notesProjection(p, name, 1, "m4p_resume_context"))
+      val first = new Node()(start)
+      switchedTo(first.supervisors.head, 1)
+      val id = first.create("old")
+      awaitAssert(linesOf(first.supervisors.head, id).map(_.title) mustBe Some("old"), 5.seconds, 100.millis)
+      first.stop()
+      // Recreate the durable state after bulk completion but before a first build switches.
+      DB.localTx { implicit session =>
+        sql"UPDATE projections SET building_build = active_build WHERE name = $name".update()
+      }
+      val changed = new BuildNoteContext {
+        override val version: Int = 2
+        override def eventHandlers = (_, _, note) => {
+          case e: BuildNoteCreated => BuildNote("new", Vector(), e.space)
+          case _ => note
+        }
+      }
+      val node = new Node(changed)(start)
+      try {
+        awaitAssert(registry.projection(name).get.building mustBe None, 15.seconds, 100.millis)
+        linesOf(node.supervisors.head, id).map(_.title) mustBe Some("new")
+        switchedTo(node.supervisors.head, 2)
+      } finally node.stop()
     }
 
     Scenario("a context version bump rebuilds the projections that receive its states, and only them (D63)") {

@@ -300,7 +300,10 @@ Both live in `io.reactivecqrs.core.rebuild.ProjectionSupervisor`.
 > roll back to the older code before the switch, the new build is abandoned and the active build
 > serves live again. It then catches up with what was committed meanwhile by itself, through a
 > reconciliation of every aggregate of its types; until that ends, an aggregate changed meanwhile may
-> still be served as it was. You do not need to send anything.
+> still be served as it was. You do not need to send anything. The catch-up is recorded, so it runs
+> again if the application stops before it ends, and a purge of an organization is refused until then.
+> An aggregate deleted for good meanwhile leaves the read model only if the projection implements
+> `clearForRebuild`; otherwise the log says so, and its documents stay until the projection is built again.
 
 > **Tip:** the function is given the build, and the build knows its own version (`build.version`).
 > An instance made for the active build of version 1 keeps version 1's behaviour while version 2
@@ -606,6 +609,18 @@ projections.retire("e10-cart-names")
 
 It drops every build of the projection and forgets the name. In a cluster in the middle of a rolling
 upgrade, it waits until every node runs the new version (chapter 17).
+
+## Two checks on restart
+
+Give each build exclusive table and sequence names. PostgreSQL treats unquoted
+`Notes_v1` and `notes_v1` as the same name. When an older registry has duplicate
+claims, startup logs a warning. A conflicting claim names both builds. Check the
+actual owners before repairing the registry. The next startup retries the unique index.
+
+If a context version changed while a build was interrupted, a projection using its
+state starts a fresh build. An events-only listener does not trigger this. If the
+registry prevents a replacement, a separate active build keeps serving. Check the
+error log and restart after correcting the cause.
 
 ## How long it takes
 

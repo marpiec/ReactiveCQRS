@@ -4,6 +4,23 @@ Notable changes of ReactiveCQRS, newest first. Dates are DD/MM/YYYY.
 
 ## Unreleased
 
+- **F361.** Managed projections now reject conflicting table and sequence claims, including
+  names that differ only by case. Legacy duplicates log a warning during schema initialization.
+  Retiring one claimant leaves a shared relation in place.
+- **F362.** A state projection resumes an interrupted build only if the relevant recorded context
+  versions still match. If starting the replacement fails, a separate active build keeps serving.
+- **F363, F311, F313.** After a rollback, the active build's catch-up is recorded in the registry and
+  runs again after a stop. It first clears the aggregates deleted for good while the build served
+  unchanged (the projection must implement `clearForRebuild`). A purge is refused until the catch-up
+  ends, and a chunk writes nothing for a purged aggregate. A permanent delete now leaves the
+  subscription rows that are behind the aggregate's last version.
+- **F364.** An event bus confirms the subscriptions a managed projection adds (`SubscriptionsAdded`).
+  The supervisor sends an add again until every bus confirmed it, and until then does not build,
+  switch or remove the build being replaced. Nodes must all run this version: the message is new.
+- **D100.** Full document replacement skips the preliminary read on cache misses. PostgreSQL
+  advances groups of existing subscriptions in one checked update per group of up to 1,000 keys.
+  See [the benchmark results](docs/perf/projection-updates-1.0.9.md).
+
 - **Fixed: tables named after a managed projection's stores that no build records are dropped** (F353, chapter 21).
   Such tables were left forever: 0.12's, where the projection was built from the store instead of adopted, and those of
   builds a reset or restored registry forgot (`<store>_v<n>`, `<store>_v<n>_b<m>`). The supervisor drops them at its

@@ -107,6 +107,9 @@ abstract class EventStoreState {
     * any more). An owner that may share its aggregate with another node's owner compares it with its own (F131). */
   def storedVersion(aggregateId: AggregateId): Option[(AggregateVersion, Int)]
 
+  /** Those of `aggregateIds` the store has no aggregate of: never written, deleted for good or purged (F311). */
+  def missingAggregates(aggregateIds: Seq[AggregateId]): Seq[AggregateId] = aggregateIds.filter(storedVersion(_).isEmpty)
+
   // ************** Rebuild (D58, D96)
 
   /** Up to `limit` aggregates of `types` with ids above `after`, in id order: their own rows (a duplicate's, not its

@@ -937,9 +937,16 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
     runTogether(Seq(work))
   }
 
-  // Many batches in one transaction (D61): each listener, then its subscription's new version.
+  // D61, D100: keep sequential advancement for creates, repeated keys and nontransactional listeners.
   private def runTogether(works: Seq[Work]): Unit = committing(subscriptionsState.localTx { session =>
-    works.foreach { work =>
+    // At low arrival rates the plan and lock overhead of a VALUES join can exceed a few point updates.
+    if (works.size >= 8 && works.forall(w => !w.noTransaction && w.batch.applied != AggregateVersion.ZERO) &&
+      works.distinctBy(_.key).size == works.size) {
+      subscriptionsState.advanceGroup(subscriberName, works) { work =>
+        asHistory(work.batch.fromBuilder)(work.apply(session))
+        VersionChange(work.key.subscriptionType, work.key.aggregateId, work.batch.applied, work.batch.to)
+      }(session)
+    } else works.foreach { work =>
       asHistory(work.batch.fromBuilder)(work.apply(if (work.noTransaction) null else session))
       advance(work.key, work.batch.applied, work.batch.to)(session)
     }
@@ -1062,6 +1069,8 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
       val key = Key(item.subscriptionType, item.aggregateId)
       if (failed.contains(key) || stopped.contains(key)) {
         () // a failure is repaired by a retry; a gap is read again by the builder
+      } else if (purged.contains(key.aggregateId, System.nanoTime())) {
+        () // F313: read before its organization was purged; it writes nothing, as a delivery still on its way (R17)
       } else if (queues.contains(key) && item.unreadable.isEmpty) {
         toQueues :+= key -> item
       } else {

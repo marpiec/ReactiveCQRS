@@ -168,6 +168,10 @@ object ProjectionSupervisor {
   private case object CheckSwitch
   private case object RunTargetedBuilder
   private case object CatchUp
+  private case object ConfirmSubscriptions
+  private val NotConfirmed = "caught up, but the event bus"
+  /** C4: the line of a projection's pending targets that says its active build owes a catch-up. */
+  private[rebuild] val CatchUpMark = "catch-up"
   private case object RestartBuild
 
   private[rebuild] def encode(target: RebuildTarget): String = target match {
@@ -182,6 +186,50 @@ object ProjectionSupervisor {
     case Array("space", id) => Some(RebuildTarget.OneSpace(SpaceId(id.toLong)))
     case _ => None
   }
+}
+
+/** F311: the first part of a catch-up. The active build forgets the aggregates it has versions of that the store no
+  * longer has: they were deleted for good while it served unchanged, and only the abandoned build saw that. Each is
+  * cleared as a targeted rebuild clears one aggregate (`clearForRebuild`), with nothing to build after. */
+private[rebuild] class DeletedSweep(instance: ActorRef, subscriber: String, eventStore: EventStoreState, subscriptions: SubscriptionsState,
+                                    supervisor: ActorRef) extends Actor {
+  import DeletedSweep._
+  private var after = AggregateId(Long.MinValue)
+  private var waiting = Vector[AggregateId]()
+  private var removed = 0
+
+  override def preStart(): Unit = self ! Next
+
+  override def receive: Receive = {
+    case Next => waiting.headOption match {
+      case Some(id) => instance ! ResetForRebuild(RebuildTarget.OneAggregate(id), () => Seq(id))
+      case None =>
+        val page = subscriptions.subscribedAggregates(subscriber, after, PageSize)
+        if (page.isEmpty) finish(Swept(removed, None)) else {
+          after = page.last
+          waiting = eventStore.missingAggregates(page).toVector
+          self ! Next
+        }
+    }
+    case ResetForRebuildDone(_) =>
+      waiting = waiting.drop(1)
+      removed += 1
+      self ! Next
+    case Status.Failure(e: UnsupportedOperationException) => finish(Swept(removed, Some(Errors.message(e))))
+    case Status.Failure(e) => throw e // the supervisor runs the catch-up again
+  }
+
+  private def finish(result: Swept): Unit = {
+    supervisor ! result
+    context.stop(self)
+  }
+}
+
+private[rebuild] object DeletedSweep {
+  val PageSize = 1000
+  private case object Next
+  /** `refused`: why the projection cleared none (it does not implement `clearForRebuild`). */
+  case class Swept(removed: Int, refused: Option[String])
 }
 
 /** F202: a catch-up builder starts at the reconciliation: what the build lacks, aggregate by aggregate. */
@@ -344,6 +392,13 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
   // F110: instances that stopped, kept in the bus as stopped subscribers (their events stay in the outbox) until their
   // replacements are subscribed; then they leave it, and their outbox rows go to the replacements.
   private var replaced = Vector[ActorRef]()
+  // C3: per instance, the buses that have not confirmed its subscriptions (`SubscriptionsAdded`). A message between nodes
+  // may be lost; a bus without the subscriptions would acknowledge events the instance never gets. Until every bus
+  // confirmed, the add is sent again, and what relies on the instance being delivered to waits (`covered`): its build
+  // from the store, the removal of the instances it replaces, the switch.
+  private var unconfirmed = Map[ActorRef, Set[ActorRef]]()
+  private var whenCovered = Vector[() => Unit]()
+  private var confirmDue = false
   private var children = 0 // names each child once, so a new one never meets the name of one still stopping
   // D98: why the build does not move while no builder runs (its builder or its instance stopped and starts again), since
   // when; and what the child that stopped last failed with, if it failed.
@@ -397,40 +452,52 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
   // ************** Start
 
   private def starting: Receive = {
-    case Start =>
-      try decideBuilds() catch {
-        case NonFatal(e) =>
-          log.error(e, "Projection " + spec.name + " could not read its builds; trying again in " + settings.restartAfter)
-          trouble = Some(("its builds could not be read (" + Errors.describe(e) + "); it tries again in " + settings.restartAfter,
-            trouble.fold(java.time.Instant.now)(_._2)))
-          (active ++ building).foreach(i => context.stop(i.ref)) // made before the failure; the next try makes its own
-          active = None
-          building = None
-          context.system.scheduler.scheduleOnce(settings.restartAfter, self, Start)(context.dispatcher)
-      }
-    case Listeners(subscriptions) if serving.isDefined =>
+    case Start => try decideBuilds() catch {
+      case NonFatal(e) => retryStart("its builds could not be read", e)
+    }
+    case Listeners(subscriptions) if serving.exists(_.ref == sender()) =>
       listeners = subscriptions
       trouble = None
-      logged("could not check the versions of its contexts; it checks them at the next start")(rebuildForChangedContexts())
-      connect()
-      dropOrphans()
-      context.become(guarded(running))
-      unstashAll()
-      // The targeted rebuilds a stop interrupted run again; those of a build that is no longer in progress are not needed:
-      // a later build reads the store as it is now.
-      logged("could not read its pending targeted rebuilds; they run at the next start") {
-        jobs = registry.projection(spec.name).flatMap(_.pendingTarget).toVector.flatMap(_.split("\n")).flatMap(decodeJob)
-          .filter(_.build.forall(n => building.exists(_.record.number == n)))
-        saveJobs()
-        runNextJob()
+      try rebuildForChangedContexts() catch {
+        case NonFatal(e) if active.isDefined =>
+          log.error(e, "Projection " + spec.name + " could not rebuild for changed contexts. The active build serves until the next start")
+        case NonFatal(e) => retryStart("its first build could not be replaced after a context change", e)
       }
-      catchUp()
+      if (serving.isDefined) startServing()
     case GetSubscriptionRequests(registered) => asked(sender(), registered) // answered once the instances are known
     case Terminated(ref) => terminated(ref)
-    // F356: while it starts (or starts again after an instance stopped) it says so, with what keeps it; the other
-    // messages wait. `GetBuilds` waits too: an answer would say no build is in progress before that is known.
+    // F356: GetBuilds waits until the registry is known, but startup status is available immediately.
     case GetBuildStatus => sender() ! BuildStatus("Starting", 0, 0, 0, 0, 0, retrying = trouble.map(_._1), retryingSince = trouble.map(_._2))
     case _ => stash()
+  }
+
+  private def startServing(): Unit = {
+    connect()
+    dropOrphans()
+    context.become(guarded(running))
+    unstashAll()
+    // The targeted rebuilds a stop interrupted run again; those of a build that is no longer in progress are not needed:
+    // a later build reads the store as it is now.
+    logged("could not read its pending targeted rebuilds; they run at the next start") {
+      jobs = registry.projection(spec.name).flatMap(_.pendingTarget).toVector.flatMap(_.split("\n")).flatMap(decodeJob)
+        .filter(_.build.forall(n => building.exists(_.record.number == n)))
+      saveJobs()
+      runNextJob()
+    }
+    catchUp()
+  }
+
+  private def retryStart(reason: String, e: Throwable): Unit = {
+    log.error(e, "Projection " + spec.name + ": " + reason + "; trying again in " + settings.restartAfter)
+    trouble = Some((reason + " (" + Errors.describe(e) + "); it tries again in " + settings.restartAfter,
+      trouble.fold(java.time.Instant.now)(_._2)))
+    (active ++ building).foreach(i => context.stop(i.ref))
+    active = None
+    building = None
+    unconfirmed = Map.empty
+    whenCovered = Vector.empty
+    context.become(guarded(starting))
+    context.system.scheduler.scheduleOnce(settings.restartAfter, self, Start)(context.dispatcher)
   }
 
   private def asked(bus: ActorRef, registered: ActorRef): Unit = {
@@ -443,13 +510,17 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     // A build of a version the code no longer has is superseded.
     registered.building.filter(_.version != spec.version).foreach { stale =>
       log.info("Projection " + spec.name + " abandons build " + stale.number + " of version " + stale.version + ": the code is at version " + spec.version)
+      // C4: the catch-up is owed from before the abandon is committed, so a stop at any point after leaves it recorded.
+      if (registered.active.isDefined) registry.setPendingTarget(spec.name,
+        Some((CatchUpMark +: registered.pendingTarget.toVector.flatMap(_.split("\n")).filterNot(_ == CatchUpMark)).mkString("\n")))
       registry.abandon(spec.name, stale.number)
-      // F282: whether the active build served unchanged was the abandoned version's choice, which this code does not
-      // know, so it catches up after any abandoned build; where it missed nothing, the reconciliation applies nothing.
-      catchUpDue = registered.active.isDefined
       drop(stale)
       registered = registry.projection(spec.name).get
     }
+    // F282: whether the active build served unchanged was the abandoned version's choice, which this code does not
+    // know, so it catches up after any abandoned build; where it missed nothing, the reconciliation applies nothing.
+    // The mark stays in the registry until the catch-up ended or another build replaced the active one.
+    catchUpDue = registered.active.isDefined && registered.pendingTarget.exists(_.split("\n").contains(CatchUpMark))
     if (registered.building.isEmpty && registered.active.forall(_.version != spec.version)) {
       startBuild()
       registered = registry.projection(spec.name).get
@@ -509,12 +580,23 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
 
   // D63: a build records the context versions it was built with; the projection is built again when a context whose
   // states it receives changed.
-  private def rebuildForChangedContexts(): Unit = if (building.isEmpty) active.foreach { a =>
+  private def rebuildForChangedContexts(): Unit = building.orElse(active).foreach { candidate =>
     val stateTypes = listeners.collect { case (t, kind) if kind != SubscriptionType.EVENTS => t.typeName }.toSet
-    val changed = stateTypes.filter(t => runtime.contextVersions.get(t).exists(v => a.record.contexts.get(t).exists(_ != v)))
+    val changed = stateTypes.filter(t => runtime.contextVersions.get(t).exists(v => candidate.record.contexts.get(t).exists(_ != v)))
     if (changed.nonEmpty) {
       log.info("Projection " + spec.name + " is built again: the version of " + changed.mkString(", ") + " changed (D63)")
+      // Reconciliation compares event versions only. It cannot repair the prefix of a resumed build
+      // made with different handlers. Keep the old objects reserved until their instance has stopped.
+      building.foreach { stale =>
+        // Never subscribe this instance if the registry is unavailable. A separate active build can still serve.
+        context.stop(stale.ref)
+        active = active.filterNot(_.ref == stale.ref)
+        building = None
+        registry.abandon(spec.name, stale.record.number)
+        retiring += stale.ref -> stale.record
+      }
       building = Some(instanceOf(startBuild()))
+      if (active.isEmpty) active = building
     }
   }
 
@@ -523,7 +605,43 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
   private def connect(): Unit = {
     runningBuild.foreach(_.ref ! BuildFromStore(self))
     subscribeTakers()
-    runningBuild.foreach(_ => runtime.slots ! RequestBuildSlot(spec.priority))
+    // C3: the builder reads the store only once every bus delivers to the build, so its reconciliation misses nothing.
+    runningBuild.foreach(_ => covered(() => if (runningBuild.isDefined) runtime.slots ! RequestBuildSlot(spec.priority)))
+  }
+
+  private def covered(action: () => Unit): Unit = if (unconfirmed.isEmpty) action() else whenCovered :+= action
+
+  private def runCovered(): Unit = if (unconfirmed.isEmpty) {
+    val waiting = whenCovered
+    whenCovered = Vector.empty
+    waiting.foreach(_())
+    if (blocked.exists(_.startsWith(NotConfirmed))) blocked = None
+    trySwitch()
+  }
+
+  private def confirmedBy(bus: ActorRef, subscribers: Seq[ActorRef]): Unit = {
+    unconfirmed = unconfirmed.map { case (instance, waiting) => instance -> (if (subscribers.contains(instance)) waiting - bus else waiting) }
+      .filter(_._2.nonEmpty)
+    runCovered()
+  }
+
+  private def confirmLater(): Unit = if (!confirmDue && unconfirmed.nonEmpty) {
+    confirmDue = true
+    context.system.scheduler.scheduleOnce(settings.restartAfter, self, ConfirmSubscriptions)(context.dispatcher)
+  }
+
+  // Sent again to the buses that did not answer; an instance that is gone, or a bus that ended, is waited for no more.
+  private def confirmAgain(): Unit = {
+    confirmDue = false
+    val instances = (active ++ building).map(i => i.ref -> i).toMap
+    unconfirmed = unconfirmed.collect { case (ref, waiting) if instances.contains(ref) => ref -> waiting.intersect(buses.keySet) }.filter(_._2.nonEmpty)
+    unconfirmed.foreach { case (ref, waiting) =>
+      log.warning("Projection " + spec.name + ": " + waiting.map(_.path.address).mkString(", ") + " did not confirm the subscriptions of build " +
+        instances(ref).record.number + "; they are sent again")
+      waiting.foreach(bus => bus ! AddSubscriptions(requestsOf(instances(ref)), Some(buses(bus))))
+    }
+    runCovered()
+    confirmLater()
   }
 
   // Buses answered before get the new takers' subscriptions; buses that asked get every subscription. Until a bus has
@@ -534,13 +652,19 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     takers.foreach(_.ref ! ConnectedTo(anyBus)) // where it asks for re-publications until a delivery names its bus
     markSubscribed(takers)
     val added = takers.flatMap(requestsOf)
-    if (added.nonEmpty) buses.foreach { case (bus, registered) => bus ! AddSubscriptions(added, Some(registered)) }
+    if (added.nonEmpty && buses.nonEmpty) {
+      buses.foreach { case (bus, registered) => bus ! AddSubscriptions(added, Some(registered)) }
+      takers.foreach(taker => unconfirmed += taker.ref -> buses.keySet)
+      confirmLater()
+    }
     val all = (active ++ building).toSeq.distinct.filter(_.subscribed).flatMap(requestsOf)
     unanswered.foreach { case (bus, registered) => bus ! SubscriptionRequests(all, registered) }
     buses ++= unanswered
     unanswered = Map.empty
-    for (bus <- buses.keys; old <- replaced) bus ! RemoveSubscriber(old, keepOutbox = true)
+    // C3: the stopped instances keep their outbox rows in a bus until it confirmed their replacements.
+    val leaving = replaced
     replaced = Vector.empty
+    if (leaving.nonEmpty) covered(() => for (bus <- buses.keys; old <- leaving) bus ! RemoveSubscriber(old, keepOutbox = true))
   }
 
   private def markSubscribed(instances: Seq[Instance]): Unit = {
@@ -562,6 +686,8 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     case GetSubscriptionRequests(registered) =>
       asked(sender(), registered)
       subscribeTakers()
+    case SubscriptionsAdded(subscribers) => confirmedBy(sender(), subscribers)
+    case ConfirmSubscriptions => confirmAgain()
     case BuildSlotHeld(reason) => heldBy = reason
     case BuildSlotGranted =>
       heldBy = None
@@ -572,9 +698,17 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       building = Some(instanceOf(stopped.record))
       connect()
     }
+    case DeletedSweep.Swept(removed, refused) if catchingUp.contains(sender()) =>
+      if (removed > 0) log.warning("Projection " + spec.name + ": the active build forgot " + removed + " aggregates that the store no longer has (F311)")
+      refused.foreach(why => log.warning("Projection " + spec.name + " has versions of aggregates that the store no longer has and cannot clear what " +
+        "it derived from them (" + why + "). Those deleted for good while it served unchanged keep their documents until it is built again"))
+      catchingUp = None
+      reconcile()
+      if (catchingUp.isEmpty) catchUpDue = true // a build began meanwhile: still owed unless that build switches in
     case BuildCaughtUp if catchingUp.contains(sender()) =>
       log.info("Projection " + spec.name + ": the active build caught up with what it missed while the abandoned build was built")
       catchingUp = None
+      saveJobs() // without the catch-up's mark
     case CatchUp => catchUp()
     case BuildCaughtUp if targeted.exists(_.builder.contains(sender())) => targetRebuilt()
     case BuildCaughtUp =>
@@ -586,6 +720,9 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     // R17: a purge waits for builds; its other messages go to the active build.
     case check: PurgeCheck => (building, targeted.map(_.job).orElse(jobs.headOption), active) match {
       case (Some(b), _, _) => sender() ! PurgeCheckAnswer(spec.name, Some("build " + b.record.number + " of projection " + spec.name + " is in progress"))
+      // F313: a catch-up reads aggregates that the purge deletes; what it read before could be written after.
+      case _ if catchUpDue || catchingUp.isDefined =>
+        sender() ! PurgeCheckAnswer(spec.name, Some("projection " + spec.name + " is catching up after an abandoned build"))
       case (_, Some(j), _) => sender() ! PurgeCheckAnswer(spec.name, Some("the rebuild of " + j.target + " by projection " + spec.name + " is in progress"))
       case (_, _, Some(a)) => a.ref.forward(check)
       case _ => sender() ! PurgeCheckAnswer(spec.name, Some("projection " + spec.name + " has no active build"))
@@ -699,7 +836,11 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
 
   // A build with failed subscriptions does not replace the active one until they are repaired, nor one with targeted
   // rebuilds still to do (F192).
-  private def trySwitch(): Unit = if (caughtUp && !buildJobsWaiting) building.foreach(_.ref ! GetProjectionStatus)
+  private def trySwitch(): Unit = if (caughtUp && !buildJobsWaiting) {
+    if (unconfirmed.isEmpty) building.foreach(_.ref ! GetProjectionStatus)
+    else blocked = Some(NotConfirmed + " of " + unconfirmed.values.flatten.map(_.path.address).toSeq.distinct.mkString(", ") +
+      " has not confirmed its subscriptions, so it does not switch; they are sent again every " + settings.restartAfter)
+  }
 
   private def buildJobsWaiting: Boolean = (targeted.map(_.job) ++ jobs).exists(_.build.isDefined)
 
@@ -722,6 +863,13 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       builder = None
       blocked = None
       failedLogged = -1
+      // C4: the build that owed a catch-up is replaced by one built from the store.
+      if (catchUpDue || catchingUp.isDefined) {
+        catchingUp.foreach(context.stop)
+        catchingUp = None
+        catchUpDue = false
+        saveJobs()
+      }
       old.foreach { o =>
         retiring += o.ref -> o.record
         if (o.subscribed && buses.nonEmpty) {
@@ -751,6 +899,8 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     buses -= bus
     unanswered -= bus
     removing.keys.toSeq.foreach(old => removedFrom(old, bus))
+    unconfirmed = unconfirmed.map { case (instance, waiting) => instance -> (waiting - bus) }.filter(_._2.nonEmpty)
+    runCovered()
   }
 
   // ************** Targeted rebuild (D63, R14)
@@ -816,8 +966,9 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
 
   // The jobs, the running one first, as lines: "aggregate:12", or "build 3 aggregate:12" for a build's.
   private def saveJobs(): Unit = logged("could not save its targeted rebuilds in the registry; one a stop interrupts is lost") {
-    val all = targeted.map(_.job).toVector ++ jobs
-    registry.setPendingTarget(spec.name, if (all.isEmpty) None else Some(all.map(j => j.build.fold("")(n => "build " + n + " ") + encode(j.target)).mkString("\n")))
+    val all = (if (catchUpDue || catchingUp.isDefined) Vector(CatchUpMark) else Vector.empty) ++
+      (targeted.map(_.job).toVector ++ jobs).map(j => j.build.fold("")(n => "build " + n + " ") + encode(j.target))
+    registry.setPendingTarget(spec.name, if (all.isEmpty) None else Some(all.mkString("\n")))
   }
 
   private def decodeJob(line: String): Option[Job] =
@@ -833,11 +984,17 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
   }
 
   // F202: the active build takes what was committed while it served unchanged, by a reconciliation of every aggregate of
-  // its types: the deliveries it acknowledged then were never applied. Not recorded: a stop meanwhile leaves it to the
-  // aggregates' next events, as before.
-  private def catchUp(): Unit = if (catchUpDue && building.isEmpty) active.foreach { a =>
+  // its types: the deliveries it acknowledged then were never applied. C4: recorded in the registry (the first line of
+  // the pending targets), so a stop meanwhile has it run again at the next start. F311: first it forgets the aggregates
+  // deleted for good meanwhile, which no reconciliation of the store's aggregates finds.
+  private def catchUp(): Unit = if (catchUpDue && building.isEmpty && catchingUp.isEmpty) active.foreach { a =>
     catchUpDue = false
     log.warning("Projection " + spec.name + ": the active build served unchanged while an abandoned build was built; it catches up")
+    catchingUp = Some(context.watch(context.actorOf(Props(new DeletedSweep(a.ref, a.record.subscriber, settings.eventStore, settings.subscriptionsState,
+      self)).withDispatcher(BlockingDispatcher.id), childName("catch-up-deleted", a.record.number))))
+  }
+
+  private def reconcile(): Unit = if (building.isEmpty) active.foreach { a =>
     catchingUp = Some(context.watch(context.actorOf(Props(new ProjectionBuilder(a.ref, a.record.subscriber, BuildPlan(listeners), settings.eventStore,
       settings.subscriptionsState, runtime.sources, ReconcileOnly, self, settings.builder, Some(AggregateScope.All), Some(failuresOf(a.record)))).withDispatcher(BlockingDispatcher.id),
       childName("catch-up", a.record.number))))
@@ -873,7 +1030,8 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       building = Some(b)
       log.info("Projection " + spec.name + " is built again on request (build " + b.record.number + ")")
       connect()
-      if (spec.whileBuilding == ServeStale) serveUnchanged()
+      // C3: the active build leaves the buses only once each of them delivers to the new one.
+      if (spec.whileBuilding == ServeStale) covered(() => if (building.exists(n => !active.exists(_.ref == n.ref))) serveUnchanged())
       sender() ! RebuildStarted(b.record.number)
   }
 
@@ -948,6 +1106,8 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
         builder = None
         caughtUp = false
         buildStopped = false
+        unconfirmed = Map.empty
+        whenCovered = Vector.empty
         context.become(guarded(starting))
         context.system.scheduler.scheduleOnce(settings.restartAfter, self, Start)(context.dispatcher)
       case None => ()

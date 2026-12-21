@@ -585,6 +585,18 @@ waits anyway. `withEventsLogger` takes an SLF4J `Logger`.
 > extend `AggregateListenerActor` instead of `ProjectionActor`: it is the same thing with a
 > `receiveQuery` that ignores every message. Chapter 9 uses one.
 
+## What gets written in a group
+
+When you already have the complete new document, use `overwriteDocument`. On a cache
+miss PostgreSQL compares the incoming JSONB in the update itself. Even an identical
+replacement advances the row version. For a change that depends on the previous value,
+keep using `updateDocument` or `updateExistingDocument`.
+
+With at least eight distinct existing subscription keys in a transaction, PostgreSQL can
+advance their versions together after the listeners run. A version conflict rolls back
+the whole transaction, including document writes. Do not query another listener's
+intermediate version in the same transaction. Use `afterCommit` for external effects.
+
 ## What you learned
 
 - A **projection** is a `ProjectionActor` with listeners, a read model and queries; its notebook,

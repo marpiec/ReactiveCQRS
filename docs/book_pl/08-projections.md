@@ -597,6 +597,18 @@ nic nie czeka. `withEventsLogger` przyjmuje `Logger` z SLF4J.
 > rozszerzaj `AggregateListenerActor` zamiast `ProjectionActor`: to to samo, tylko z `receiveQuery`,
 > które ignoruje każdą wiadomość. Rozdział 9 korzysta z takiej projekcji.
 
+## Co zapisuje się w grupie
+
+Jeżeli masz już cały nowy dokument, użyj `overwriteDocument`. Gdy dokumentu nie ma
+w pamięci podręcznej, PostgreSQL porównuje JSONB w trakcie aktualizacji. Nawet zapis
+identycznej treści zwiększa wersję wiersza. Jeśli zmiana zależy od poprzedniej wartości,
+nadal używaj `updateDocument` lub `updateExistingDocument`.
+
+Jeżeli w transakcji jest co najmniej osiem różnych kluczy istniejących subskrypcji,
+PostgreSQL może zapisać ich wersje razem po wykonaniu funkcji obsługi. Konflikt wersji
+wycofuje całą transakcję wraz z zapisami dokumentów. Nie odczytuj pośredniej wersji
+innej subskrypcji w tej samej transakcji. Efekty zewnętrzne wykonuj w `afterCommit`.
+
 ## Co już umiesz
 
 - **Projekcja** to `ProjectionActor` z listenerami, modelem odczytu i zapytaniami; jej notatnik,

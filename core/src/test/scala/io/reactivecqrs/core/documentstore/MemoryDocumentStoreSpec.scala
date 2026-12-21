@@ -15,6 +15,16 @@ case class OptionIntType(option: Option[Int])
 
 class MemoryDocumentStoreSpec extends AnyFeatureSpecLike with GivenWhenThen with BeforeAndAfter {
 
+  Feature("Full replacement") {
+    Scenario("overwriting an existing document replaces its contents") {
+      implicit val session = NoSession
+      val store = new MemoryDocumentStore[SimpleType]()
+      store.insertDocument(0, 1, SimpleType(1))
+      store.overwriteDocument(1, SimpleType(2))
+      store.getDocument(1).map(_.document) mustBe Some(SimpleType(2))
+    }
+  }
+
   Feature("can find documents by path with one array") {
     Scenario("value exists") {
       Given("document store with some values")

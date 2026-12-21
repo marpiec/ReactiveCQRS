@@ -36,6 +36,7 @@ case class BuildNoteLineAdded(line: String) extends Event[BuildNote]
 case class BuildNoteUndone(eventsCount: Int) extends UndoEvent[BuildNote]
 case class BuildNoteDuplicated(spaceId: SpaceId, baseAggregateId: AggregateId, baseAggregateVersion: AggregateVersion) extends DuplicationEvent[BuildNote]
 case class BuildNoteDeleted() extends Event[BuildNote]
+case class BuildNoteErased() extends PermanentDeleteEvent[BuildNote]
 case class BuildNoteSquashed(spaceId: SpaceId, title: String, lines: Vector[String]) extends FirstEvent[BuildNote]
 
 case class CreateBuildNote(userId: UserId, title: String, space: Long = 0) extends FirstCommand[BuildNote, CustomCommandResponse[_]]
@@ -46,6 +47,8 @@ case class UndoBuildNote(userId: UserId, aggregateId: AggregateId, expectedVersi
 case class DuplicateBuildNote(userId: UserId, baseId: AggregateId, baseVersion: AggregateVersion) extends FirstCommand[BuildNote, CustomCommandResponse[_]]
 case class DeleteBuildNote(userId: UserId, aggregateId: AggregateId, expectedVersion: AggregateVersion) extends Command[BuildNote, CustomCommandResponse[_]]
 
+case class EraseBuildNote(userId: UserId, aggregateId: AggregateId, expectedVersion: AggregateVersion) extends Command[BuildNote, CustomCommandResponse[_]]
+
 class BuildNoteContext extends AggregateContext[BuildNote] {
   override val version: Int = 1
   override def initialAggregateRoot: BuildNote = BuildNote("", Vector())
@@ -55,6 +58,7 @@ class BuildNoteContext extends AggregateContext[BuildNote] {
     case c: UndoBuildNote => CommandSuccess(BuildNoteUndone(c.count))
     case c: DuplicateBuildNote => CommandSuccess(BuildNoteDuplicated(SpaceId(0), c.baseId, c.baseVersion))
     case _: DeleteBuildNote => CommandSuccess(BuildNoteDeleted())
+    case _: EraseBuildNote => CommandSuccess(BuildNoteErased())
   }
   override def eventHandlers = (_, _, note) => {
     case e: BuildNoteCreated => BuildNote(e.title, Vector(), e.space)
@@ -62,6 +66,7 @@ class BuildNoteContext extends AggregateContext[BuildNote] {
     case _: BuildNoteUndone => note
     case _: BuildNoteDuplicated => note
     case _: BuildNoteDeleted => null
+    case _: BuildNoteErased => note
     case e: BuildNoteSquashed => BuildNote(e.title, e.lines, e.spaceId.asLong)
   }
   override val squash: Option[SquashPolicy[BuildNote]] = Some(SquashPolicy(note => BuildNoteSquashed(SpaceId(note.space), note.title, note.lines)))
