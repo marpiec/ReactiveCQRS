@@ -446,7 +446,13 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   override def receive: Receive = {
     case message if handlers.isDefinedAt(message) =>
       try {
-        if (!takenWhileGrouping(message)) flushGroup()
+        if (!takenWhileGrouping(message)) {
+          message match {
+            case trace: LocalQueryTrace => trace.dequeuedAt = System.nanoTime()
+            case _ =>
+          }
+          flushGroup()
+        }
         handlers(message)
       } catch {
         // A targeted rebuild this projection does not support is refused, not failed: its requester hears why (RebuildRefused)

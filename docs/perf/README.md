@@ -16,6 +16,9 @@ and `rebuild-check-M7.md` and `rebuild-check-M6.md` repeat the pair to check the
 
 ## Running it
 
+For matched control and rebuild runs with per-query timestamps, see
+[Query latency during rebuilds](query-latency-1.0.12.md).
+
 ```bash
 sbt "bench/run baseline-M5 soakAggregates=100000 scenarios=commands,contended,serial,rebuild,restore,soak,deliverySoak"
 ```
