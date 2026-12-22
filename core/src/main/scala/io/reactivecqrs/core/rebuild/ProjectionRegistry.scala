@@ -10,9 +10,14 @@ import io.reactivecqrs.core.util.SqlLogging.withoutValues
 
 /** One build of a projection (D57): its number, the projection version it builds, the suffix of its tables, the name
   * its subscriptions are stored under, the context versions of the types whose states it receives (D63), and how far
-  * it got while building (D61). Build 0 is a projection adopted from 0.12: no suffix, its class name as subscriber. */
+  * it got while building (D61). Build 0 is a projection adopted from 0.12: no suffix, its class name as subscriber.
+  * `types` (O4): the aggregate types it receives, `true` for those whose states it receives; empty until its projection
+  * said them. */
 case class BuildRecord(name: String, number: Int, version: Int, suffix: String, subscriber: String, contexts: Map[String, Int],
-                       position: BuildPosition)
+                       position: BuildPosition, types: Map[String, Boolean] = Map.empty) {
+  /** The types whose states it receives. */
+  def states: Set[String] = types.collect { case (typeName, true) => typeName }.toSet
+}
 
 /** F353: a table or a sequence named after one of a projection's stores that no build records. `suffix`: what follows the
   * store's name, a build's (`_v<n>`, `_v<n>_b<m>`) or none for the name 0.12 used; `empty`: a table without rows (a
@@ -57,8 +62,20 @@ trait ProjectionRegistry {
   /** Forgets the build in progress (a newer version of the code supersedes it); its tables go with `drop`. */
   def abandon(name: String, build: Int): Unit
 
-  /** Keeps how far the build got (D61). */
-  def savePosition(name: String, build: Int, position: BuildPosition): Unit
+  /** Keeps how far the build got (D61), and adds the time it was built since the last save (O4). */
+  def savePosition(name: String, build: Int, position: BuildPosition, workedMillis: Long = 0L): Unit
+
+  /** Keeps the types the build receives, `true` for those whose states it does (O4). */
+  def saveTypes(name: String, build: Int, types: Map[String, Boolean]): Unit = ()
+
+  /** An operator skipped a record in the build (O4). */
+  def countSkipped(name: String, build: Int): Unit = ()
+
+  /** Adds the build, which replaced one of `fromVersion` and read `records` aggregates, to the projection's history. */
+  def finished(name: String, build: Int, fromVersion: Option[Int], records: Long): Unit = ()
+
+  /** The builds of the projection that finished, the last one first (O4); kept until the projection is removed. */
+  def history(name: String): Seq[FinishedBuild] = Seq.empty
 
   /** A targeted rebuild of the active build begins (`Some`) or ends (`None`); one begun and not ended runs again at start. */
   def setPendingTarget(name: String, target: Option[String]): Unit
@@ -69,8 +86,18 @@ trait ProjectionRegistry {
     * including a different spelling of the same unquoted identifier. */
   def recordObject(name: String, build: Int, objectName: String, sequence: Boolean, fresh: Boolean = false): Unit
 
-  /** Drops the build's tables and sequences and forgets it; the caller removes its subscriptions. */
+  /** Drops the build's tables and sequences and forgets it; the caller removes its subscriptions. Refused, by an
+    * exception, for the build that serves or is being built; its locks wait at most `Ddl.LockTimeout` each (B5). */
   def drop(name: String, build: Int): Unit
+
+  /** No build of the projection serves or is being built any more: it is removed from the code, and all can be dropped. */
+  def deactivate(name: String): Unit
+
+  /** The tables and sequences the build records. */
+  def objectNames(name: String, build: Int): Seq[String] = Seq.empty
+
+  /** The disk space these tables take with their indexes, in bytes; 0 for those that are gone. */
+  def sizeOf(objects: Seq[String]): Long = 0L
 
   /** F353: the tables and sequences, in the current schema, named after the projection's own stores (the names its
     * builds record, less their suffixes) that no build of any projection records: a store's name followed by a build's
@@ -99,7 +126,7 @@ object ProjectionRegistry {
   /** The library's own tables and sequences, which are never an orphan of a projection whatever it names its tables. */
   val Reserved: Set[String] = Set("events", "noop_events", "events_to_publish", "aggregates", "snapshots", "schema_steps", "events_archive",
     "aggregate_lineage", "history_rewrites", "restore_failures", "online_jobs", "subscriptions", "subscription_failures", "sagas",
-    "commands_responses", "types_names", "projections", "projection_builds", "projection_build_objects", "components_versions", "event_bus",
+    "commands_responses", "types_names", "projections", "projection_builds", "projection_build_objects", "projection_history", "components_versions", "event_bus",
     "events_to_route", "events_seq", "subscriptions_seq", "commands_responses_seq", "types_names_seq", "event_bus_seq", "events_to_route_seq",
     "aggregates_uids_seq", "commands_uids_seq", "sagas_uids_seq")
 
@@ -111,7 +138,8 @@ object ProjectionRegistry {
     text.split(';').filter(_.nonEmpty).map(entry => entry.takeWhile(_ != '=') -> entry.dropWhile(_ != '=').drop(1).toInt).toMap
 }
 
-/** The registry in PostgreSQL: the tables `projections`, `projection_builds` and `projection_build_objects`. */
+/** The registry in PostgreSQL: the tables `projections`, `projection_builds`, `projection_build_objects` and
+  * `projection_history`. */
 class PostgresProjectionRegistry extends ProjectionRegistry {
 
   import ProjectionRegistry._
@@ -137,6 +165,21 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
            |  position BIGINT NOT NULL DEFAULT 0,
            |  type_index INT NOT NULL DEFAULT 0,
            |  created TIMESTAMP NOT NULL,
+           |  types TEXT,
+           |  worked_ms BIGINT NOT NULL DEFAULT 0,
+           |  skipped INT NOT NULL DEFAULT 0,
+           |  PRIMARY KEY (name, build))""".stripMargin.execute()
+      sql"""CREATE TABLE IF NOT EXISTS projection_history (
+           |  name VARCHAR(255) NOT NULL,
+           |  build INT NOT NULL,
+           |  from_version INT,
+           |  version INT NOT NULL,
+           |  records BIGINT NOT NULL,
+           |  worked_ms BIGINT NOT NULL,
+           |  skipped INT NOT NULL,
+           |  bytes BIGINT NOT NULL,
+           |  started TIMESTAMP NOT NULL,
+           |  finished TIMESTAMP NOT NULL,
            |  PRIMARY KEY (name, build))""".stripMargin.execute()
       sql"""CREATE TABLE IF NOT EXISTS projection_build_objects (
            |  name VARCHAR(255) NOT NULL,
@@ -147,6 +190,9 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
     }
     Ddl.addColumn("projections", "pending_target", "TEXT") // F185: only when it is missing
     Ddl.addColumn("projection_builds", "type_index", "INT NOT NULL DEFAULT 0") // D96: the bulk pass's type
+    Ddl.addColumn("projection_builds", "types", "TEXT") // O4
+    Ddl.addColumn("projection_builds", "worked_ms", "BIGINT NOT NULL DEFAULT 0")
+    Ddl.addColumn("projection_builds", "skipped", "INT NOT NULL DEFAULT 0")
     // Unquoted ASCII identifiers share one PostgreSQL namespace, including tables and sequences.
     // F361: old registries may contain conflicting claims. Leave them intact and retry at next startup.
     try Ddl.createIndex("projection_build_objects_owner_idx",
@@ -159,8 +205,13 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
     this
   }
 
-  private def build(rs: WrappedResultSet): BuildRecord = BuildRecord(rs.string("name"), rs.int("build"), rs.int("version"), rs.string("suffix"),
-    rs.string("subscriber"), contextsOf(rs.string("contexts")), BuildPosition(rs.boolean("bulk_done"), rs.long("position"), rs.int("type_index")))
+  // O4: a plan reads what a version before this one left, which may not have the later columns.
+  private def build(rs: WrappedResultSet): BuildRecord = {
+    val columns = (1 to rs.metaData.getColumnCount).map(rs.metaData.getColumnName).toSet
+    BuildRecord(rs.string("name"), rs.int("build"), rs.int("version"), rs.string("suffix"), rs.string("subscriber"), contextsOf(rs.string("contexts")),
+      BuildPosition(rs.boolean("bulk_done"), rs.long("position"), if (columns("type_index")) rs.int("type_index") else 0),
+      if (columns("types")) rs.stringOpt("types").fold(Map.empty[String, Boolean])(contextsOf(_).map { case (t, state) => t -> (state == 1) }) else Map.empty)
+  }
 
   private def buildOf(name: String, number: Int)(implicit session: DBSession): Option[BuildRecord] =
     sql"""SELECT * FROM projection_builds WHERE name = $name AND build = $number""".map(build).single()
@@ -219,8 +270,37 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
          | WHERE name = $name AND building_build = $build""".stripMargin.update()
   }
 
-  override def savePosition(name: String, build: Int, position: BuildPosition): Unit = DB.autoCommit { implicit session =>
-    sql"""UPDATE projection_builds SET bulk_done = ${position.bulkDone}, position = ${position.position}, type_index = ${position.typeIndex} WHERE name = $name AND build = $build""".update()
+  override def savePosition(name: String, build: Int, position: BuildPosition, workedMillis: Long): Unit = DB.autoCommit { implicit session =>
+    sql"""UPDATE projection_builds SET bulk_done = ${position.bulkDone}, position = ${position.position}, type_index = ${position.typeIndex},
+         |   worked_ms = worked_ms + $workedMillis WHERE name = $name AND build = $build""".stripMargin.update()
+  }
+
+  override def saveTypes(name: String, build: Int, types: Map[String, Boolean]): Unit = DB.autoCommit { implicit session =>
+    val text = contextsText(types.map { case (t, state) => t -> (if (state) 1 else 0) })
+    sql"""UPDATE projection_builds SET types = $text WHERE name = $name AND build = $build""".update()
+  }
+
+  override def countSkipped(name: String, build: Int): Unit = DB.autoCommit { implicit session =>
+    sql"""UPDATE projection_builds SET skipped = skipped + 1 WHERE name = $name AND build = $build""".update()
+  }
+
+  override def finished(name: String, build: Int, fromVersion: Option[Int], records: Long): Unit = {
+    val bytes = sizeOf(objectNames(name, build))
+    DB.autoCommit { implicit session =>
+      sql"""INSERT INTO projection_history (name, build, from_version, version, records, worked_ms, skipped, bytes, started, finished)
+           | SELECT name, build, cast($fromVersion AS INT), version, cast($records AS BIGINT), worked_ms, skipped, cast($bytes AS BIGINT), created, current_timestamp
+           |   FROM projection_builds WHERE name = $name AND build = $build
+           | ON CONFLICT (name, build) DO UPDATE SET from_version = excluded.from_version, version = excluded.version, records = excluded.records,
+           |   worked_ms = excluded.worked_ms, skipped = excluded.skipped, bytes = excluded.bytes, started = excluded.started,
+           |   finished = excluded.finished""".stripMargin.update()
+    }
+  }
+
+  override def history(name: String): Seq[FinishedBuild] = DB.readOnly { implicit session =>
+    if (!Ddl.has("projection_history")) Nil
+    else sql"""SELECT * FROM projection_history WHERE name = $name ORDER BY finished DESC, build DESC"""
+      .map(rs => FinishedBuild(rs.string("name"), rs.int("build"), rs.intOpt("from_version"), rs.int("version"), rs.long("records"), rs.long("worked_ms"),
+        rs.int("skipped"), rs.long("bytes"), rs.timestamp("started").toInstant, rs.timestamp("finished").toInstant)).list()
   }
 
   override def setPendingTarget(name: String, target: Option[String]): Unit = DB.autoCommit { implicit session =>
@@ -253,8 +333,14 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
       " made it (left by a build the registry does not have); it was dropped, so the build starts empty (F354)")
   }
 
-  // The names were checked when the stores were made (identifiers of letters, digits and underscores).
+  // The names were checked when the stores were made (identifiers of letters, digits and underscores). B5: a build that
+  // serves or is being built is never dropped; one that does neither never does again, so the row needs no lock, which the
+  // supervisor would wait for as long as a DROP waits for its table's (F374). The owners of each table are read right before it goes.
   override def drop(name: String, build: Int): Unit = DB.localTx { implicit session =>
+    SQL("SET LOCAL lock_timeout = '" + Ddl.LockTimeout.toMillis + "ms'").execute.apply()
+    val pointers = sql"""SELECT active_build, building_build FROM projections WHERE name = $name"""
+      .map(rs => rs.intOpt(1).toSeq ++ rs.intOpt(2)).single().getOrElse(Nil)
+    if (pointers.contains(build)) throw new IllegalStateException("Build " + build + " of " + name + " serves or is being built; it is not dropped")
     sql"""SELECT object_name, is_sequence FROM projection_build_objects WHERE name = $name AND build = $build""".map(rs => (rs.string(1), rs.boolean(2))).list()
       .foreach { case (objectName, sequence) =>
         require(objectName.matches("[a-zA-Z0-9_]+"), "Invalid table or sequence name of build " + build + " of " + name + ": " + objectName)
@@ -266,6 +352,22 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
       }
     sql"""DELETE FROM projection_build_objects WHERE name = $name AND build = $build""".update()
     sql"""DELETE FROM projection_builds WHERE name = $name AND build = $build""".update()
+  }
+
+  override def deactivate(name: String): Unit = DB.autoCommit { implicit session =>
+    sql"""UPDATE projections SET active_build = NULL, building_build = NULL WHERE name = $name""".update()
+  }
+
+  // Asked before the first start on a database of 0.12 too, which has no such table (F372).
+  override def objectNames(name: String, build: Int): Seq[String] = DB.readOnly { implicit session =>
+    if (!Ddl.has("projection_build_objects")) Nil
+    else sql"""SELECT object_name FROM projection_build_objects WHERE name = $name AND build = $build ORDER BY is_sequence, object_name""".map(_.string(1)).list()
+  }
+
+  override def sizeOf(objects: Seq[String]): Long = if (objects.isEmpty) 0L else DB.readOnly { implicit session =>
+    sql"""SELECT coalesce(sum(pg_total_relation_size(c.oid)), 0) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+         | WHERE n.nspname = current_schema() AND c.relname::text IN (${objects.map(_.toLowerCase(java.util.Locale.ROOT))})""".stripMargin
+      .map(_.long(1)).single().getOrElse(0L)
   }
 
   // PostgreSQL keeps unquoted names in lower case, so the names are compared in lower case.
@@ -302,6 +404,7 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
   }
 
   override def remove(name: String): Unit = DB.autoCommit { implicit session =>
+    sql"""DELETE FROM projection_history WHERE name = $name""".update()
     sql"""DELETE FROM projections WHERE name = $name""".update()
   }
 
@@ -314,7 +417,6 @@ class PostgresProjectionRegistry extends ProjectionRegistry {
   }
 }
 
-/** The registry in memory, for tests; dropping only forgets. */
 /** The registry in memory, for tests; `legacy` stands for what 0.12 recorded. */
 class MemoryProjectionRegistry extends ProjectionRegistry {
 
@@ -322,6 +424,10 @@ class MemoryProjectionRegistry extends ProjectionRegistry {
   private val rows = mutable.Map[String, Row]()
   private val records = mutable.Map[(String, Int), BuildRecord]()
   private val objects = mutable.Map[(String, Int), Set[(String, Boolean)]]()
+  private val worked = mutable.Map[(String, Int), Long]().withDefaultValue(0L)
+  private val skipped = mutable.Map[(String, Int), Int]().withDefaultValue(0)
+  private val started = mutable.Map[(String, Int), java.time.Instant]()
+  private var finishedBuilds = Vector[FinishedBuild]()
   @volatile var legacy: LegacyVersions = LegacyVersions(Map.empty, Map.empty)
 
   /** The tables and sequences the build recorded (`true`: a sequence). */
@@ -360,6 +466,7 @@ class MemoryProjectionRegistry extends ProjectionRegistry {
       .getOrElse(Row(Some(number), Some(number), number))
     val record = BuildRecord(name, number, version, suffix, ProjectionRegistry.subscriber(name, suffix), contexts, BuildPosition.Start)
     records((name, number)) = record
+    started((name, number)) = java.time.Instant.now
     record
   }
 
@@ -374,9 +481,24 @@ class MemoryProjectionRegistry extends ProjectionRegistry {
     rows.get(name).filter(_.building.contains(build)).foreach(row => rows(name) = row.copy(building = None, active = row.active.filterNot(_ == build)))
   }
 
-  override def savePosition(name: String, build: Int, position: BuildPosition): Unit = synchronized {
+  override def savePosition(name: String, build: Int, position: BuildPosition, workedMillis: Long): Unit = synchronized {
     records.get((name, build)).foreach(b => records((name, build)) = b.copy(position = position))
+    worked((name, build)) += workedMillis
   }
+
+  override def saveTypes(name: String, build: Int, types: Map[String, Boolean]): Unit = synchronized {
+    records.get((name, build)).foreach(b => records((name, build)) = b.copy(types = types))
+  }
+
+  override def countSkipped(name: String, build: Int): Unit = synchronized(skipped((name, build)) += 1)
+
+  override def finished(name: String, build: Int, fromVersion: Option[Int], read: Long): Unit = synchronized {
+    val now = java.time.Instant.now
+    records.get((name, build)).foreach(b => finishedBuilds +:= FinishedBuild(name, build, fromVersion, b.version, read, worked((name, build)),
+      skipped((name, build)), 0L, started.getOrElse((name, build), now), now))
+  }
+
+  override def history(name: String): Seq[FinishedBuild] = synchronized(finishedBuilds.filter(_.name == name))
 
   override def recordObject(name: String, build: Int, objectName: String, sequence: Boolean, fresh: Boolean): Unit = synchronized {
     val physical = objectName.toLowerCase(java.util.Locale.ROOT)
@@ -388,15 +510,26 @@ class MemoryProjectionRegistry extends ProjectionRegistry {
   }
 
   override def drop(name: String, build: Int): Unit = synchronized {
+    if (rows.get(name).exists(row => row.active.contains(build) || row.building.contains(build)))
+      throw new IllegalStateException("Build " + build + " of " + name + " serves or is being built; it is not dropped")
     objects -= ((name, build))
     records -= ((name, build))
   }
+
+  override def deactivate(name: String): Unit = synchronized {
+    rows.get(name).foreach(row => rows(name) = row.copy(active = None, building = None))
+  }
+
+  override def objectNames(name: String, build: Int): Seq[String] = objectsOf(name, build).toSeq.map(_._1).sorted
 
   override def orphans(name: String): Seq[Orphan] = Nil
 
   override def dropOrphan(orphan: Orphan): Boolean = false
 
-  override def remove(name: String): Unit = synchronized(rows -= name)
+  override def remove(name: String): Unit = synchronized {
+    rows -= name
+    finishedBuilds = finishedBuilds.filterNot(_.name == name)
+  }
 
   override def legacyVersions(): LegacyVersions = legacy
 }

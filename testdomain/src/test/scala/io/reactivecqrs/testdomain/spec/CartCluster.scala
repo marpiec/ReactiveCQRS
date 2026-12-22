@@ -16,7 +16,7 @@ import org.apache.pekko.cluster.Cluster
 import scala.concurrent.{ExecutionContext, Future, blocking}
 
 /** Shopping carts with one owner each in the cluster (D43). An item whose name starts with "slow " takes twelve seconds
-  * to add, for hand-overs that must wait for the command at work (D72). */
+  * to add, for hand-overs that must wait for the command at work (D72); one named "huge n" gives an event of n characters. */
 class ShardedCartContext extends ShoppingCartAggregateContext {
   override val placement: Placement = Placement.Sharded(numberOfShards = 10)
 
@@ -26,6 +26,7 @@ class ShardedCartContext extends ShoppingCartAggregateContext {
         blocking(Thread.sleep(12000))
         CommandSuccess(ItemAdded(c.name))
       }(ExecutionContext.global))
+    case c: AddItemConcurrently if c.name.startsWith("huge ") => CommandSuccess(ItemAdded("x" * c.name.drop(5).toInt))
     case other => super.commandHandlers(cart)(other)
   }
 }
@@ -52,14 +53,15 @@ class ShardedCartContextV2 extends ShardedCartContext {
 /** One node of a cluster in this JVM (M5): an actor system with what the host starts on every node, over the test
   * database, with stores of its own as a process would have. `subscribers` starts what the node registers on its event
   * bus (projections' proxies, singletons); it runs once the node's buses exist. */
-class TestNode(val system: ActorSystem, subscribers: TestNode => Seq[ActorRef] = _ => Nil, cartContext: ShoppingCartAggregateContext = new ShardedCartContext) {
+class TestNode(val system: ActorSystem, subscribers: TestNode => Seq[ActorRef] = _ => Nil, cartContext: ShoppingCartAggregateContext = new ShardedCartContext,
+               bus: ActorSystem => Props = CartCluster.eventsBus) {
   val mpjsons = new MPJsons
   val typesNames: PostgresTypesNamesState = new PostgresTypesNamesState().initSchema()
-  val eventStore: PostgresEventStoreState = new PostgresEventStoreState(mpjsons, typesNames).initSchema()
+  val eventStore: PostgresEventStoreState = new PostgresEventStoreState(mpjsons, typesNames, eventSizeLimit = 1000000).initSchema()
   private val responses = new PostgresCommandResponseState(mpjsons, typesNames).initSchema()
 
   val uidGenerator: ActorRef = system.actorOf(UidGeneratorActor.postgres(system), "uidGenerator")
-  val eventBus: ActorRef = system.actorOf(Props(new EventsBusActor()), "eventBus")
+  val eventBus: ActorRef = system.actorOf(bus(system), "eventBus")
   val carts: ActorRef = system.actorOf(AggregateCommandBusActor(cartContext, uidGenerator, eventStore, responses, eventBus), "carts")
   eventBus ! EventsBusActor.RegisterSubscribers(subscribers(this))
 
@@ -73,18 +75,20 @@ class TestNode(val system: ActorSystem, subscribers: TestNode => Seq[ActorRef] =
   * and each gets a `TestNode` over the test database. */
 object CartCluster {
 
+  val eventsBus: ActorSystem => Props = _ => Props(new EventsBusActor())
+
   /** `count` nodes joined into one cluster, every one up; the first is the oldest. `appVersion` and `carts` give a node its
     * `pekko.cluster.app-version` (none: Pekko's 0.0.0) and its carts' context. */
   def start(count: Int, extra: String = "", subscribers: TestNode => Seq[ActorRef] = _ => Nil, appVersion: Int => String = _ => "",
-            carts: Int => ShoppingCartAggregateContext = _ => new ShardedCartContext): Vector[TestNode] = {
+            carts: Int => ShoppingCartAggregateContext = _ => new ShardedCartContext, bus: ActorSystem => Props = eventsBus): Vector[TestNode] = {
     TestDatabase.init()
-    TestCluster.start(count, extra, appVersion).zipWithIndex.map { case (system, i) => new TestNode(system, subscribers, carts(i)) }
+    TestCluster.start(count, extra, appVersion).zipWithIndex.map { case (system, i) => new TestNode(system, subscribers, carts(i), bus) }
   }
 
   /** `count` more nodes joined to the cluster of `to`, once every one is up. */
   def join(to: TestNode, count: Int, extra: String = "", subscribers: TestNode => Seq[ActorRef] = _ => Nil, appVersion: Int => String = _ => "",
-           carts: Int => ShoppingCartAggregateContext = _ => new ShardedCartContext): Vector[TestNode] =
-    TestCluster.join(to.system, count, extra, appVersion).zipWithIndex.map { case (system, i) => new TestNode(system, subscribers, carts(i)) }
+           carts: Int => ShoppingCartAggregateContext = _ => new ShardedCartContext, bus: ActorSystem => Props = eventsBus): Vector[TestNode] =
+    TestCluster.join(to.system, count, extra, appVersion).zipWithIndex.map { case (system, i) => new TestNode(system, subscribers, carts(i), bus) }
 
   def stop(nodes: Seq[TestNode]): Unit = TestCluster.stop(nodes.map(_.system))
 }

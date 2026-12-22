@@ -56,6 +56,30 @@ class OutboxPollerActorSpec extends CommonSpec {
     }
   }
 
+  Feature("A read that fails") {
+
+    Scenario("F383 is in the status, since the first one, until a read gives a result") {
+      val failing = new java.util.concurrent.atomic.AtomicBoolean(true)
+      val outbox = new MemoryEventStoreState {
+        override def readWaitingInOutbox(limit: Int): Seq[WaitingInOutbox] =
+          if (failing.get()) throw new java.sql.SQLException("no space left on device", "53100") else Nil
+      }
+      val poller = system.actorOf(Props(new OutboxPollerActor(outbox, TestProbe().ref, OutboxPollerOptions(firstPollAfter = 1.hour, pollInterval = 1.hour))))
+      def unread = poller.askFor[OutboxStatus](GetOutboxStatus, 3.seconds).unread
+      unread mustBe None
+      poller ! Poll
+      awaitAssert(unread.map(_.kind) mustBe Some(Some("NO_SPACE")), 3.seconds, 20.millis)
+      val first = unread.get
+      first.error must include("53100")
+      poller ! Poll
+      Thread.sleep(100)
+      unread.get.since mustBe first.since
+      failing.set(false)
+      poller ! Poll
+      awaitAssert(unread mustBe None, 3.seconds, 20.millis)
+    }
+  }
+
   Feature("A read that does not end") {
 
     Scenario("F186 is given up after the read timeout: the poller logs it and reads again, and a late result is ignored") {
@@ -78,6 +102,7 @@ class OutboxPollerActorSpec extends CommonSpec {
         Thread.sleep(400)
         poller ! Poll
         awaitAssert(reads.get mustBe 2, 3.seconds, 20.millis)
+        awaitAssert(poller.askFor[OutboxStatus](GetOutboxStatus, 3.seconds).unread mustBe None, 3.seconds, 20.millis) // the second read ended
         awaitAssert(capture.containing("did not end in") must not be empty, 3.seconds, 50.millis)
       } finally {
         hanging.countDown()

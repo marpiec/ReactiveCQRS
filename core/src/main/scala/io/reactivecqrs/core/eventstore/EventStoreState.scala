@@ -6,6 +6,7 @@ import io.reactivecqrs.api._
 import io.reactivecqrs.api.id.{AggregateId, SpaceId, UserId}
 import scalikejdbc.DBSession
 
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Try
 
 /** The events of one command, stored after `expectedVersion` with one user and one timestamp (D10) and the
@@ -198,6 +199,17 @@ abstract class EventStoreState {
 
   /** F260: as `readWaitingInOutbox`, those waiting the shortest first. */
   def readNewestWaitingInOutbox(limit: Int): Seq[WaitingInOutbox]
+
+  /** The outbox poller's read (F122, F260): the `limit` aggregates waiting the longest and, when there are more, `newest`
+    * of the newest too, each aggregate once. The PostgreSQL store reads a bounded number of rows at each end, whatever
+    * the outbox holds, and the database ends the read by `timeout` (F300). */
+  def readOutbox(limit: Int, newest: Int, timeout: FiniteDuration): Seq[WaitingInOutbox] = {
+    val oldest = readWaitingInOutbox(limit)
+    if (oldest.size < limit) oldest else {
+      val known = oldest.map(_.aggregateId).toSet
+      oldest ++ readNewestWaitingInOutbox(newest).filterNot(w => known.contains(w.aggregateId))
+    }
+  }
 
   /** The aggregate's own events with versions `from` to `to`, in order, undone ones included, as live delivery sent
     * them (D60), each with its stored size, and no more than `maxBytes` of them, but at least one: a re-publication's

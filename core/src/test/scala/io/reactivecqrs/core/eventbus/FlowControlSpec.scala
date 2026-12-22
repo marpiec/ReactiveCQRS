@@ -162,6 +162,24 @@ class FlowControlSpec extends AnyFeatureSpec with Matchers {
       f.admits("s", id(2), 1, 1) mustBe true
     }
 
+    Scenario("F298 lost messages do not keep what is held behind them: one aggregate is pulled a deadline, until an answer opens the window") {
+      val f = flow
+      f.sent("s", key(1, 1), 4, 100, 0) // lost
+      f.hold("s", cart, id(2), 1, 1, 10, 0)
+      f.hold("s", cart, id(3), 1, 1, 10, 0)
+      f.expire(599 * second)
+      f.pulls("s", 1000, 1000000, 599 * second) mustBe empty
+      Seq(2, 3).foreach(n => f.hold("s", cart, id(n), 2, 2, 10, 599 * second)) // both keep changing
+      f.expire(600 * second)
+      f.pulls("s", 1000, 1000000, 600 * second) mustBe Seq(Pull(cart, id(2), 1)) // one, whatever the lost ones weigh
+      f.pulls("s", 1000, 1000000, 600 * second) mustBe empty
+      f.sent("s", key(2, 1), 2, 20, 601 * second)
+      f.republished("s", id(2), 2)
+      f.pulls("s", 1000, 1000000, 602 * second) mustBe empty // it is not answered yet
+      f.answered("s", key(2, 1))
+      f.pulls("s", 1000, 1000000, 603 * second) mustBe Seq(Pull(cart, id(3), 1))
+    }
+
     Scenario("F221 a message past the deadline still counts, until the subscriber answers one sent after it") {
       val f = flow
       f.sent("s", key(1, 1), 4, 100, 0)

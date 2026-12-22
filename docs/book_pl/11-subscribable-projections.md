@@ -140,7 +140,7 @@ co połączyliśmy w rozdziale 4. Kod leży w `examples/src/test/scala/io/reacti
    val liveCarts = system.actorOf(
      Props(new LiveCartsProjection(subscriptionsState,
        new PostgresDocumentStore[CartSummary]("live_carts", mpjsons, new NoopDocumentStoreCache)))
-       .withDispatcher(BlockingDispatcher.id),
+       .withDispatcher(BlockingDispatcher.projections),
      "LiveCarts")
 
    eventBus ! EventsBusActor.RegisterSubscribers(List(cartsList, liveCarts))
@@ -297,7 +297,7 @@ val cachingLiveCarts = system.actorOf(
   Props(new LiveCartsProjection(subscriptionsState,
     new PostgresDocumentStore[CartSummary]("cached_live_carts", mpjsons, new NoopDocumentStoreCache),
     updatesCacheTTL = java.time.Duration.ofSeconds(30)))
-    .withDispatcher(BlockingDispatcher.id),
+    .withDispatcher(BlockingDispatcher.projections),
   "CachingLiveCarts")
 ```
 

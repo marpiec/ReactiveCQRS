@@ -1,12 +1,13 @@
 package io.reactivecqrs.core.delivery
 
-import java.time.Clock
+import java.time.{Clock, Instant}
 
 import io.reactivecqrs.api.id.AggregateId
+import io.reactivecqrs.core.cluster.Members
 import io.reactivecqrs.core.eventbus.EventsBusActor.Republish
 import io.reactivecqrs.core.eventstore.{EventStoreState, WaitingInOutbox}
 import io.reactivecqrs.core.metrics.ReactiveMetrics
-import io.reactivecqrs.core.util.{BlockingDispatcher, MyActorLogging, ReadWatch}
+import io.reactivecqrs.core.util.{BlockingDispatcher, DatabaseFailure, Errors, MyActorLogging, ReadWatch}
 import org.apache.pekko.actor.{Actor, ActorRef}
 
 import scala.concurrent.Future
@@ -21,8 +22,10 @@ object OutboxPollerActor {
   case object GetOutboxStatus
   /** `waiting`: aggregates with rows in the outbox at the last poll (at most `maxTracked`, and half as many newest);
     * `gaveUp`: the first 100 of those reported as undelivered, the longest waiting first, and `gaveUpTotal` all of
-    * them: an answer stays small enough for another node (F228). */
-  case class OutboxStatus(waiting: Int, gaveUp: Seq[WaitingInOutbox], gaveUpTotal: Int = 0)
+    * them: an answer stays small enough for another node (F228). `unread`: while the outbox cannot be read, why. */
+  case class OutboxStatus(waiting: Int, gaveUp: Seq[WaitingInOutbox], gaveUpTotal: Int = 0, unread: Option[OutboxUnread] = None)
+  /** The outbox cannot be read `since`: what waits in it is not published again. `kind`: the code of a `DatabaseFailure`. */
+  case class OutboxUnread(error: String, since: Instant, kind: Option[String])
   private case class Read(number: Int, result: Try[Seq[WaitingInOutbox]], restoreFailures: Option[Long])
 }
 
@@ -34,7 +37,8 @@ object OutboxPollerActor {
   * @param maxTracked how many waiting aggregates a poll reads and keeps track of at most, the oldest first; when there
   *                   are more, it reads half as many of the newest too, so aggregates waiting for a subscriber that
   *                   stays away cannot keep a newer lost delivery from being re-published (F260)
-  * @param readTimeout how long a read may run before a poll gives it up, logs it and reads again (F186)
+  * @param readTimeout how long a read may run: the database ends it by then (F300), and a poll gives one up that did not
+  *                    end, its connection lost, logs it and reads again (F186)
   */
 case class OutboxPollerOptions(firstPollAfter: FiniteDuration = 10.seconds,
                                pollInterval: FiniteDuration = 30.seconds,
@@ -57,6 +61,7 @@ class OutboxPollerActor(eventStore: EventStoreState, eventBus: ActorRef, options
   private val maxLinesPerPoll = 10
   private val StatusItems = 100
   private var memory = Map[AggregateId, RedeliveryPolicy.Tracked]()
+  private var unread = Option.empty[OutboxUnread] // since the last read that gave a result
   private var lastWaiting = 0 // F169: the memory leaves out new aggregates postponed beyond a poll's re-publications
   private val reads = new ReadWatch(options.readTimeout)
 
@@ -67,7 +72,9 @@ class OutboxPollerActor(eventStore: EventStoreState, eventBus: ActorRef, options
   override def receive: Receive = {
     case Poll => reads.start().foreach { case (number, gaveUp) =>
       if (gaveUp) {
-        log.error(reads.givenUp("Reading the outbox"))
+        val why = reads.givenUp("Reading the outbox")
+        log.error(why)
+        notRead(why, Some(DatabaseFailure.Timeout.code))
         ReactiveMetrics(context.system).metrics.count("reactivecqrs.outbox.read.abandoned", Map.empty, 1)
       }
       read(number)
@@ -79,24 +86,23 @@ class OutboxPollerActor(eventStore: EventStoreState, eventBus: ActorRef, options
     }
     case GetOutboxStatus =>
       val gaveUp = memory.values.filter(_.gaveUp).map(_.waiting).toSeq
-      sender() ! OutboxStatus(lastWaiting, gaveUp.sortBy(w => (w.since, w.aggregateId.asLong)).take(StatusItems), gaveUp.size)
+      sender() ! OutboxStatus(lastWaiting, gaveUp.sortBy(w => (w.since, w.aggregateId.asLong)).take(StatusItems), gaveUp.size, unread)
   }
+
+  private def notRead(error: String, kind: Option[String]): Unit =
+    unread = Some(OutboxUnread(error, unread.fold(clock.instant())(_.since), kind))
 
   // F27: the read runs on the blocking dispatcher; its result comes back as a message.
   private def read(number: Int): Unit =
     Future {
-      val oldest = eventStore.readWaitingInOutbox(options.maxTracked)
-      val waiting = if (oldest.size < options.maxTracked) oldest else {
-        val known = oldest.map(_.aggregateId).toSet
-        oldest ++ eventStore.readNewestWaitingInOutbox(options.maxTracked / 2).filterNot(w => known.contains(w.aggregateId))
-      }
+      val waiting = eventStore.readOutbox(options.maxTracked, options.maxTracked / 2, options.readTimeout)
       (waiting, Try(eventStore.restoreFailuresCount()).toOption)
     }(BlockingDispatcher(context.system)).onComplete(result => self ! Read(number, result.map(_._1), result.toOption.flatMap(_._2)))
 
   // A failed read is logged and retried at the next poll (AR7: a throw would restart the poller and forget the attempts).
   private def poll(result: Try[Seq[WaitingInOutbox]]): Unit = result match {
     case Success(waiting) =>
-      val decision = RedeliveryPolicy.decide(waiting, memory, startedAt, clock.instant(), options.redelivery)
+      val decision = RedeliveryPolicy.decide(waiting, memory, startedAt, clock.instant(), options.redelivery, Members(context.system).lastLost)
       decision.republish.foreach(w => eventBus ! Republish(w.aggregateType, w.aggregateId))
       // A few lines per poll; under overload the count says the rest (GetOutboxStatus lists them all).
       decision.gaveUp.take(maxLinesPerPoll).foreach(w => log.error("Undelivered: " + w.aggregateType.simpleName + " " + w.aggregateId.asLong +
@@ -105,6 +111,7 @@ class OutboxPollerActor(eventStore: EventStoreState, eventBus: ActorRef, options
         log.error(s"${decision.gaveUp.size - maxLinesPerPoll} more aggregates are undelivered after ${options.redelivery.giveUpAfter}")
       }
       memory = decision.memory
+      unread = None
       lastWaiting = waiting.size
       // R19: the outbox's levels at each poll.
       val metrics = ReactiveMetrics(context.system).metrics
@@ -112,6 +119,7 @@ class OutboxPollerActor(eventStore: EventStoreState, eventBus: ActorRef, options
       metrics.gauge("reactivecqrs.outbox.given.up", Map.empty, memory.valuesIterator.count(_.gaveUp))
       metrics.count("reactivecqrs.outbox.republished", Map.empty, decision.republish.size)
     case Failure(e) =>
+      notRead(Errors.describe(e), DatabaseFailure.of(e).map(_.code))
       log.error(e, "Reading the outbox failed; the next poll tries again in " + options.pollInterval)
   }
 }

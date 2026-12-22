@@ -41,7 +41,7 @@ object MetadataSetup {
     val eventBus = system.actorOf(Props(new EventsBusActor()), "eventBus")
     val tickets = system.actorOf(AggregateCommandBusActor(new TicketContext, uidGenerator, eventStore, responses, eventBus), "tickets")
     val audit = system.actorOf(Props(new TicketAuditProjection(subscriptions,
-      new PostgresDocumentStore[AuditTrail]("e7_ticket_audit", mpjsons, new NoopDocumentStoreCache))).withDispatcher(BlockingDispatcher.id), "ticketAudit")
+      new PostgresDocumentStore[AuditTrail]("e7_ticket_audit", mpjsons, new NoopDocumentStoreCache))).withDispatcher(BlockingDispatcher.projections), "ticketAudit")
     eventBus ! EventsBusActor.RegisterSubscribers(List(audit))
     system.actorOf(Props(new OutboxPollerActor(eventStore, eventBus)), "outboxPoller")
     Desk(tickets, audit)

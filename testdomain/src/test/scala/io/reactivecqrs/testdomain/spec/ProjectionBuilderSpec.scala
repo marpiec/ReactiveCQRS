@@ -236,6 +236,25 @@ class ThreadsReplaySource(context: AggregateContext[_], eventStore: EventStoreSt
   }
 }
 
+/** Notes; the state of one titled "deep" overflows the stack, a fatal error. */
+class DeepNoteContext extends BuildNoteContext {
+  override def eventHandlers = (userId, timestamp, note) => {
+    case BuildNoteCreated("deep", _) => throw new StackOverflowError()
+    case event => super.eventHandlers(userId, timestamp, note)(event)
+  }
+}
+
+/** B3: restoring the state of `long` takes until `others` states of other notes were restored, or 20 s. */
+class LongHistoryReplaySource(context: AggregateContext[_], eventStore: EventStoreState, long: AggregateId, others: Int)
+  extends ReplaySource(context.asInstanceOf[AggregateContext[Any]], eventStore) {
+  private val restored = new java.util.concurrent.CountDownLatch(others)
+  val othersCame = new java.util.concurrent.atomic.AtomicBoolean(false)
+  override def stateAt(id: AggregateId, version: Option[AggregateVersion]): Any = {
+    if (id == long) othersCame.set(restored.await(20, java.util.concurrent.TimeUnit.SECONDS)) else restored.countDown()
+    super.stateAt(id, version)
+  }
+}
+
 /** The store, each listing of aggregates taking `pause` ms longer. */
 class SlowListingEventStore(mpjsons: MPJsons, typesNamesState: PostgresTypesNamesState, pause: Long) extends PostgresEventStoreState(mpjsons, typesNamesState) {
   override def aggregatesOf(types: Seq[AggregateType], after: AggregateId, limit: Int, scope: AggregateScope): Seq[StoredAggregate] = {
@@ -632,6 +651,17 @@ class ProjectionBuilderSpec extends CommonSpec {
       DB.autoCommit(implicit s => sql"DELETE FROM aggregates WHERE id = ${broken.asLong}".update())
     }
 
+    Scenario("F375 a fatal error in a thread that restores fails its aggregate, and the build goes on") {
+      val live = new Live(Nil)
+      val (deep, healthy) = (live.create("deep"), live.create("healthy"))
+      val states = lines("m4b_deep")
+      val target = onBlocking(Props(new NoteStates("m4b-deep", subscriptions, states)))
+      build(target, "m4b-deep", settings = BuilderSettings(pageSize = 50, chunkEvents = 20, restoreThreads = 4),
+        replaySources = Map(AggregateType.of[BuildNote] -> ReplaySource.of(Seq(new DeepNoteContext), eventStore)(AggregateType.of[BuildNote])))
+      documents(states, Seq(deep, healthy)).keySet mustBe Set(healthy)
+      target.askFor[ProjectionStatus](GetProjectionStatus, 5.seconds).failures.find(_.aggregateId == deep).get.error must include("StackOverflowError")
+    }
+
     // F312: the reconciliation reads the versions an aggregate lacks as it sends them (F223); a failure there is retried
     // in place, not by a new builder that starts the reconciliation again.
     Scenario("a store that cannot be read for a moment is read again, and fails nothing (F117, F312)") {
@@ -778,6 +808,84 @@ class ProjectionBuilderSpec extends CommonSpec {
 
       And("the views are the live ones")
       documents(rebuilt, all) mustBe documents(liveViews, all)
+    }
+  }
+
+  Feature("What a build reads and holds (B1, B2, B3)") {
+
+    Scenario("B2 a listener of states costs one read of the store per aggregate") {
+      Given("notes, one of them a duplicate and one squashed")
+      val live = new Live(Nil)
+      val plain = live.create("read once")
+      live.add(plain, 1, "x")
+      val copy = live.send(DuplicateBuildNote(userId, plain, AggregateVersion(2))).aggregateId
+      val squashed = live.create("read once, squashed")
+      live.add(squashed, 1, "y")
+      live.delivered(Seq(plain, copy, squashed))
+      live.notes.askFor[SquashResponse](SquashAggregate(squashed, AggregateVersion(2))) mustBe AggregateSquashed(squashed, AggregateVersion(2))
+
+      When("their states are built")
+      val reads = new ConcurrentLinkedQueue[(String, Seq[Any])]()
+      val previous = GlobalSettings.queryCompletionListener
+      val store = lines("m4b_read_once")
+      val target = onBlocking(Props(new NoteStates("m4b-read-once", subscriptions, store)))
+      try {
+        GlobalSettings.queryCompletionListener = (sql, params, _) => if (sql.contains("FROM events") || sql.contains("FROM aggregates")) reads.add(sql -> params.toSeq)
+        build(target, "m4b-read-once")
+      } finally GlobalSettings.queryCompletionListener = previous
+
+      Then("the store was asked for each of them once")
+      import scala.jdk.CollectionConverters._
+      val asked = reads.asScala.toSeq.filterNot(_._1.contains("LIMIT"))
+      Seq(plain, copy, squashed).foreach(id => withClue(asked.filter(_._2.contains(id.asLong)).map(_._1).mkString("\n")) {
+        asked.count(_._2.contains(id.asLong)) mustBe 1
+      })
+      documents(store, Seq(plain, copy, squashed)) mustBe Map(plain -> NoteLines("read once", Vector("x")), copy -> NoteLines("read once", Vector("x")),
+        squashed -> NoteLines("read once, squashed", Vector("y")))
+    }
+
+    Scenario("B1 states count in the size of a chunk and of a page, as events do") {
+      Given("notes whose states take about 60 KB each")
+      val live = new Live(Nil)
+      val large = (1 to 9).map(n => live.create(s"$n " + "x" * 60000))
+      live.delivered(large)
+
+      When("their states are built in chunks of 150 KB and pages of 200 KB")
+      val chunks = new ConcurrentLinkedQueue[Seq[Long]]()
+      val store = lines("m4b_large_states")
+      val target = onBlocking(Props(new NoteStates("m4b-large-states", subscriptions, store)))
+      val recorder = system.actorOf(Props(new Actor {
+        override def receive: Receive = {
+          case chunk: ApplyChunk =>
+            chunks.add(chunk.items.map(_.aggregateId.asLong))
+            target.forward(chunk)
+          case other => target.forward(other)
+        }
+      }))
+      build(recorder, "m4b-large-states", settings = BuilderSettings(pageSize = 1000, chunkBytes = 150000, pageBytes = 200000))
+
+      Then("no chunk holds more than two of them, and none is missing")
+      import scala.jdk.CollectionConverters._
+      val ids = large.map(_.asLong).toSet
+      chunks.asScala.map(_.count(ids.contains)).max mustBe 2
+      documents(store, large).keySet mustBe large.toSet
+    }
+
+    Scenario("B3 a long history holds up its own thread only: the others read on past it, and the order stays") {
+      val live = new Live(Nil)
+      val notes = (1 to 30).map(n => live.create("window " + n))
+      live.delivered(notes)
+      val source = new LongHistoryReplaySource(noteContext, eventStore, long = notes.head, others = 20)
+      val (store, ids) = (lines("m4b_window"), new ConcurrentLinkedQueue[Long]())
+      val target = onBlocking(Props(new NoteStates("m4b-window", subscriptions, store)))
+
+      build(system.actorOf(Props(new ChunkIdsRecorder(target, ids))), "m4b-window", settings = BuilderSettings(pageSize = 1000, restoreThreads = 4),
+        replaySources = Map(AggregateType.of[BuildNote] -> source))
+
+      source.othersCame.get mustBe true
+      val order = ids.toArray.map(_.asInstanceOf[Long]).toSeq
+      order mustBe order.sorted
+      documents(store, notes).size mustBe notes.size
     }
   }
 

@@ -5,12 +5,21 @@ problems and the architecture reviews; the closed problems are in [`KNOWN-ISSUES
 `docs/ARCHITECTURE.md` describes how the library works; `docs/IMPLEMENTATION-PLAN.md` orders the work
 into milestones.
 
-The [1.0.9 improvement plan](IMPROVEMENT-PLAN.md) tracks the follow-up work. Fixed in this
-update are [F361 and F362](KNOWN-ISSUES-ARCHIVE.md#managed-projections-in-109), covering
-physical object ownership and context changes during interrupted builds, F364 (subscription adds
-are confirmed by every bus), and F363, F311 and F313
-(same section): the catch-up after a rollback is recorded, clears aggregates deleted for good, and
-holds purges until it ends.
+The [1.0.9 improvement plan](IMPROVEMENT-PLAN.md) tracks the follow-up work. Fixed in 1.0.9 (not
+released yet; each in the [archive](KNOWN-ISSUES-ARCHIVE.md)):
+
+- [managed projections](KNOWN-ISSUES-ARCHIVE.md#managed-projections-in-109): F361 and F362 (who owns a
+  table, contexts that change while a build is interrupted), F363, F311 and F313 (the catch-up after a
+  rollback), F364 (every bus confirms a build's subscriptions), F281 and F283 (targeted rebuilds during a
+  build), F305 (the drop of a replaced build), F367 to F375, F388 to F394, F399 and F400 (found by the reviews of this work);
+- [delivery and subscriptions](KNOWN-ISSUES-ARCHIVE.md#delivery-and-subscriptions): F298, F299, F300 and F330
+  (the bus and the outbox), F301, F302 and F303 (a database that refuses work, history and live events),
+  F331, F335, and F365 (what is too large for a message between nodes), F376, F377, F379 and F385 (the review), F387 (a listener's stack overflow), F397 and F398 (the second review), F401 and F402 (skipping a failure while it is retried, found by the live test);
+- [commands and aggregates](KNOWN-ISSUES-ARCHIVE.md#commands-and-aggregates): F290 and F329, F378, F381 and F382 (the review), F395 and F396 (values nested too deep).
+- without an entry of their own, as the parts are new in 1.0.9: F380 (a lost node whose replacement joined before
+  it was removed stayed listed as `NODE_LOST`, `MembersSpec`), F383 (an outbox that cannot be read is now a problem,
+  `OutboxPollerActorSpec`, `OperationsSpec`), F384 (who keeps a table is asked beside the other questions,
+  `OperationsSpec`) and F386 (a rebuild under `ServeStale` only clears the active build, `ProjectionsSpec`).
 
 | | |
 |---|---|
@@ -211,7 +220,7 @@ Changes must keep these true (from `ARCHITECTURE.md` §10, extended by the decis
 
 ## 3. Issues in the library
 
-The issues still open. The 279 closed ones (fixed, accepted, decided or found not to be a problem) are in
+The issues still open. The 350 closed ones (fixed, accepted, decided or found not to be a problem) are in
 [`KNOWN-ISSUES-ARCHIVE.md`](KNOWN-ISSUES-ARCHIVE.md), by area, as they were recorded; a number named in the code or in
 the other documents (`F99`) is found there. F185–F274 were found by the risk assessment of 1.0.0 (18/10/2026), and F275–F335 by
 the second one, of 1.0.1-SNAPSHOT ([RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md)), at the end of this section.
@@ -254,8 +263,8 @@ on a dependency's behaviour, timing or configuration; "scenario" says how probab
 #### F215 — Operations on a base with many copies replay the base once per copy and hold every copy's row lock throughout
 - **Medium**, suspected · scenario possible · Open; examined 18/10/2026 and left: caching the base's state once per base version must still apply each copy's own duplication event, and locking the copies `FOR KEY SHARE` needs the SQL procedures changed; both are more than step 4 should carry · details under F215 in [RISK-ASSESSMENT.md](RISK-ASSESSMENT.md)
 
-#### F217 — A large targeted rebuild, a purge's last step, or a retired build's drop each runs as one long operation on the projection's thread
-- **Medium**, likely · scenario possible · Open; partly fixed for 1.0.1 (18/10/2026): a retired build's subscription rows are deleted in transactions of 10 000, and document tables get an index on `space_id` (new ones at once, older ones by `PostgresDocumentStore.buildSpaceIndexesConcurrently()`). Left: the targeted reset still reads its ids and clears in one transaction, and the drop runs on the supervisor's thread · details under F217 in [RISK-ASSESSMENT.md](RISK-ASSESSMENT.md)
+#### F217 — A large targeted rebuild's reset and a purge's last step each run as one long operation on the projection's thread
+- **Medium**, likely · scenario possible · Open; mostly fixed. For 1.0.1 (18/10/2026): document tables get an index on `space_id` (new ones at once, older ones by `PostgresDocumentStore.buildSpaceIndexesConcurrently()`). For 1.0.9 (22/12/2026): a replaced build's drop runs on a child of the supervisor (`Retirement`, B5), its subscription rows in pages (F305). Left: a targeted rebuild's reset lists its aggregates and clears them, with their versions, in one transaction (`ResetForRebuild`), and a purge's last step clears the organization's documents in one (`PurgeSpace`), both on the projection's thread · details under F217 in [RISK-ASSESSMENT.md](RISK-ASSESSMENT.md)
 
 #### F238 — A node's subscription version cache goes stale for subscribers whose writer runs elsewhere
 - **Medium**, likely · scenario unlikely · Open; examined 18/10/2026 and left: it needs per-node subscribers sharing a node's subscription state, which no host does · details under F238 in [RISK-ASSESSMENT.md](RISK-ASSESSMENT.md)
@@ -283,12 +292,6 @@ on a dependency's behaviour, timing or configuration; "scenario" says how probab
 #### F280 — An erasure sent to another type's bus runs with the wrong context and is reported complete
 - **High**, likely · scenario unlikely · Open; continues F197, F245 · details under F280 in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §3 and the notes ([BUS-5](risk-assessment-2/command-bus.md))
 
-#### F281 — A targeted rebuild during a build that started with no active build, under `ServeStale`, makes the only instance acknowledge every live event unapplied
-- **High**, likely · scenario unlikely · Open; continues F192 · details under F281 in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §3 and the notes ([RBLD-1](risk-assessment-2/rebuilds.md))
-
-#### F283 — A build's queued targeted rebuild that fails at its reset is dropped, and the build switches in with the erased values
-- **High**, likely · scenario unlikely · Open; continues F192 · details under F283 in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §3 and the notes ([RBLD-4](risk-assessment-2/rebuilds.md))
-
 #### F284 — A saga's compare-and-set miss after its own write whose acknowledgement was lost stops the saga; its caller is never answered
 - **High**, likely · scenario unlikely · Open; continues F206, F232 · details under F284 in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §3 and the notes ([CLSG-1](risk-assessment-2/cluster-and-sagas.md))
 
@@ -300,9 +303,6 @@ on a dependency's behaviour, timing or configuration; "scenario" says how probab
 
 #### F289 — A plain squash keeps the history generation: stale owners and snapshots below the squash point are carried forward through the squash event
 - **Medium**, likely · scenario possible · Open; continues F214, F237 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([OWN-4](risk-assessment-2/owner.md))
-
-#### F290 — Conflicts with another node and transient failures replay the whole aggregate; a pool timeout doubles the wait
-- **Medium**, likely · scenario possible · Open; continues F214, F253 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([OWN-5](risk-assessment-2/owner.md))
 
 #### F291 — F250's containment covers handlers and restores only: a `StackOverflowError` elsewhere in the owner can end the JVM
 - **Medium**, likely · scenario unlikely · Open; continues F250 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([OWN-6](risk-assessment-2/owner.md))
@@ -324,27 +324,6 @@ on a dependency's behaviour, timing or configuration; "scenario" says how probab
 
 #### F297 — An erasure of an unreadable event rewrites its JSON but not its metadata envelope, and reports it rewritten
 - **Medium**, likely · scenario unlikely · Open; continues F245 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([STORE-5](risk-assessment-2/event-store.md))
-
-#### F298 — Lost messages keep a subscriber's window shut for good when its traffic is on aggregates held behind
-- **Medium**, suspected · scenario unlikely · Open; continues F221 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([DLV-1](risk-assessment-2/delivery.md))
-
-#### F299 — Kept aggregates are re-published at 200 a second per node, outside the poller's budget, when a late singleton answers
-- **Medium**, likely · scenario possible · Open; continues F188 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([DLV-2](risk-assessment-2/delivery.md), [SYS-7](risk-assessment-2/cross-cutting.md))
-
-#### F300 — A slow outbox read is abandoned after `readTimeout` and started again: a large outbox is never polled, and its scans pile up
-- **Medium**, likely · scenario unlikely · Open; continues F186, F260; **examined for 1.0.1-RC2 (21/10/2026): not needed for Neula's upgrade** — it needs an outbox whose read outlasts `readTimeout` (5 minutes: millions of waiting aggregates); the rehearsal on `neula_cloud` found the 0.12 outbox empty, and the runbook drains it before the stop. Revisit if an installation's leftover outbox (`SELECT count(DISTINCT aggregate_id) FROM events_to_publish`) runs into the hundreds of thousands · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([DLV-3](risk-assessment-2/delivery.md))
-
-#### F301 — `Errors.transient` misclassifies: statement timeouts and other repeating errors are retried for ever without a record; a read-only node records failures for healthy listeners
-- **Medium**, suspected · scenario possible · Open; continues F254 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([PROJ-1](risk-assessment-2/projections.md), [DOCS-6](risk-assessment-2/document-store.md), [SYS-9](risk-assessment-2/cross-cutting.md))
-
-#### F302 — F259 applies live events of an aggregate at subscription version 0 as history, so pushes and side effects skip them
-- **Medium**, likely · scenario possible · Open; continues F259 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([PROJ-2](risk-assessment-2/projections.md))
-
-#### F303 — A group that fails on the database is run again one batch at a time, each waiting out the pool on the projection's thread
-- **Medium**, likely · scenario possible · Open; continues F254, D61 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([PROJ-3](risk-assessment-2/projections.md))
-
-#### F305 — The batched delete of a retired build's subscription rows rescans what it deleted: quadratic while vacuum is held back
-- **Medium**, suspected · scenario possible · Open; continues F217 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([PROJ-5](risk-assessment-2/projections.md), [RBLD-7](risk-assessment-2/rebuilds.md))
 
 #### F306 — Offset paging has no stable order on PostgreSQL (no tie-break, none at all unsorted); the memory store's order hides it
 - **Medium**, suspected · scenario likely · Open; continues F211, F273 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([DOCS-2](risk-assessment-2/document-store.md))
@@ -397,15 +376,6 @@ on a dependency's behaviour, timing or configuration; "scenario" says how probab
 #### F328 — A document index built at start is bounded only by `socketTimeout`: a build over 10 minutes is retried at every start
 - **Medium**, suspected · scenario unlikely · Open; continues F186, F185; **examined for 1.0.1-RC2 (21/10/2026): not needed for Neula 2.2** — it needs a new index declared on a large table that already exists; the rehearsal's first 1.0 start on `neula_cloud` dropped and rebuilt no document index (3 633 before, none changed), and MR-11's version bumps build into new tables, whose indexes are made while they are empty. The condition to check in 2.2's rehearsal is the same index diff (`pg_indexes` before and after the first start): any index built on an adopted table there would take this path · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([SYS-4](risk-assessment-2/cross-cutting.md))
 
-#### F329 — Every command of a sharded type is serialized whole on the bus's thread to be measured
-- **Low**, likely · scenario possible · Open; continues F227 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([BUS-8](risk-assessment-2/command-bus.md))
-
-#### F330 — `InFlight` keeps an entry per send for `stallAfter`, also for deliveries answered at once
-- **Low**, likely · scenario likely · Open; continues F212 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([DLV-4](risk-assessment-2/delivery.md))
-
-#### F331 — The state of every publication to a state listener on another node is measured on the bus's only thread
-- **Low**, suspected · scenario possible · Open; continues F222 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([DLV-5](risk-assessment-2/delivery.md))
-
 #### F332 — `Ddl.has` follows the search path and counts an invalid index as present
 - **Low**, likely · scenario unlikely · Open; continues F185 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([DOCS-8](risk-assessment-2/document-store.md))
 
@@ -415,15 +385,19 @@ on a dependency's behaviour, timing or configuration; "scenario" says how probab
 #### F334 — A load can run once more one step of a saga that ended while the load's query ran
 - **Low**, likely · scenario unlikely · Open; continues F232 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([CLSG-7](risk-assessment-2/cluster-and-sagas.md))
 
-#### F335 — The `bus.behind` gauge gets a new series for every managed instance
-- **Low**, likely · scenario likely · Open; continues F258 · details in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §2 and the notes ([SYS-8](risk-assessment-2/cross-cutting.md))
-
 ### Found by Neula's MR-11 (21/10/2026)
 
 #### F346 — A state replay that throws fails the aggregate's `EVENTS` subscriptions of the build too
 - **Low**, likely · Open: **a question for the owner** · `ProjectionBuilder.itemsOf`
 - **Finding:** in the bulk pass, a run whose state cannot be restored becomes an unreadable item for every listener kind of its type, the `EventsListener`s included, which need no state and could apply the run. So a projection that also listens to the type's events fails on the aggregate there too, and its build waits for it.
 - **Proposal:** scope the failure to the state kinds (`AGGREGATES`, `AGGREGATES_WITH_EVENTS`) and deliver the run to the `EVENTS` kind. Not changed unasked (CR-4, review addition 4): it changes what a build applies.
+
+### Found by the review of the improvement plan (21/12/2026)
+
+#### F366 — Neula does not show what keeps a finished build from switching, a catch-up, or tables that could not be dropped
+- **Medium**, confirmed in the code · scenario possible · Open on Neula's side (found 21/12/2026); the library's part is done for 1.0.9 (22/12/2026) · Neula's `UpdateStatus` and `ProjectionBuildsWatch`
+- **Done:** `GetBuilds` names what a build waits for (`waitsFor`, `waitsSince`), what the serving build does beside live events (`activeWork`) and what could not be dropped (`notDropped`); `GetProblems` (`operations/Operations`) lists them with everything else that is wrong. `ProjectionsSpec` "O1 …" and "B5, O1 …", `OperationsSpec`.
+- **Left:** Neula reads neither, so a build that caught up and waits is still shown as "switching in", and an update can be called done while a catch-up runs. Track O of the [improvement plan](IMPROVEMENT-PLAN.md).
 
 ### Found by the Neula migration analysis of 19/10/2026
 
@@ -478,7 +452,7 @@ From §7 of Neula's change requests.
 | M5 | F46 ✔ (sharded types), F48 ✔, F63 ✔, F93 ✔ (flow control), F99 ✔, F119 ✔, F120 ✔, F121 ✔, F122 ✔, F123 ✔, F125 ✔, F126 ✔, F127 ✔, F128 ✔, F129 ✔, F130 ✔, F131 ✔, F132 ✔, F133 ✔, F134 ✔, F135 ✔, F136 (accepted), F137 ✔, F138 ✔, F139 ✔, F140 ✔, F141 ✔, F142 ✔ (F78 between nodes ✔ in M3) |
 | M6 | F8 ✔ (complete), F124 ✔, F143 ✔, F144 ✔, F145 ✔, F146 ✔, F147 ✔, F149 ✔, F150 ✔, F151 ✔, F154 ✔, F158 ✔, F159 ✔, F167 ✔, F168 ✔, F172 ✔, F174 ✔; F155 decided (review 8) |
 | M7 | AR5 ✔ (moved from M5 at review 7; D86); F148 ✔, F152 ✔, F153 ✔, F156 ✔, F157 ✔, F160 ✔, F161 ✔, F162 ✔, F163 ✔, F164 ✔, F165 ✔, F166 ✔, F169 ✔ (found writing the book), F170 ✔, F171 ✔, F173 ✔, F175 (accepted), F176 ✔ (found writing E10), F177 ✔ (found writing E11), F178 ✔ (found running E2 in Docker), F179 (deferred: the owner publishes mpjsons later), F180 ✔ (found running E2 on Kubernetes), F181 ✔ (found writing chapter 6's spec), F182 ✔ (found by E2's fault tests in Docker), F183 ✔ (found writing the Scaladoc), F184 (open, found by review 9's bench) |
-| After 1.0 | F185–F274, found by the risk assessment of 18/10/2026 ([RISK-ASSESSMENT.md](RISK-ASSESSMENT.md) §13 orders them); its step 1, for 1.0.1: F185 ✔, F186 ✔, F187 ✔, F188 ✔, F189 ✔, F190 ✔, F191 ✔, F193 ✔, F200 ✔, F252 (keys ✔), F255 ✔, F272 ✔; D87; step 2: F192 ✔, F194 ✔, F195 ✔, F196 ✔, F197 ✔, F198 ✔, F199 ✔, F225 ✔, F226 ✔, F201 ✔, F237 ✔, F244 ✔, F245 ✔, F248 ✔, F254 ✔, F259 ✔, F261 ✔; step 3: F205 ✔, F206 ✔, F207 ✔, F208 ✔, F209 ✔, F232 ✔, F236 ✔, F256 ✔, F257 ✔; step 4: F210 ✔, F211 ✔, F212 ✔, F221 ✔, F222 ✔, F223 ✔, F228 ✔, F258 ✔, F260 ✔, F264 ✔, F268 ✔, F273 ✔; item 15: F213 ✔, F214 ✔, F216 ✔, F218 ✔, F219 ✔, F220 ✔, F229 ✔, F230 ✔, F231 ✔, F234 ✔, F235 ✔, F217 (part), F215 open; item 16: F203 ✔, F204 ✔, F233 ✔, F240 ✔, F247 (part) ✔, F249 ✔, F250 ✔, F269 ✔, F270 and F271 documented, open; after step 4: F224 ✔, F246 ✔, F251 ✔, F252 ✔, F253 ✔, F263 ✔, F265 ✔, F266 ✔, F267 ✔; quick wins: F202 ✔, F227 ✔, F241 ✔, F242 ✔, F262 ✔, F217 (index) ✔; left open with their reasons: F238, F239, F243, F274; F275–F335, found by the second risk assessment of 18/10/2026 ([RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §6 orders them); its regressions: F275 ✔, F279 ✔, F282 ✔, F304 ✔, F312 ✔, F314 ✔; before the release: F285 ✔, F287 ✔; the library's prerequisites of Neula's migration: F278 ✔, F309 ✔; F336–F341 from that analysis (F339 open); F277 and F316 closed, 1.0.0 never ran in production; for 1.0.1-RC2, Neula's MR-11: F342 ✔ (CR-1), F343 ✔ (CR-2), F344 ✔ and F345 ✔ (CR-4), F347 ✔ (CR-3), F346 open (a question), D88, D89, D90, D91; for 1.0.2: F348 ✔ (CR-6), F349 ✔ (CR-7), D92; for 1.0.3, Neula's CR-8: F350 ✔ (B), F351 ✔ (A.6), D93; for 1.0.9: F352 ✔, F353–F360 ✔ (the review of 21/12/2026), F361 ✔, F362 ✔, D100; the rest open |
+| After 1.0 | F185–F274, found by the risk assessment of 18/10/2026 ([RISK-ASSESSMENT.md](RISK-ASSESSMENT.md) §13 orders them); its step 1, for 1.0.1: F185 ✔, F186 ✔, F187 ✔, F188 ✔, F189 ✔, F190 ✔, F191 ✔, F193 ✔, F200 ✔, F252 (keys ✔), F255 ✔, F272 ✔; D87; step 2: F192 ✔, F194 ✔, F195 ✔, F196 ✔, F197 ✔, F198 ✔, F199 ✔, F225 ✔, F226 ✔, F201 ✔, F237 ✔, F244 ✔, F245 ✔, F248 ✔, F254 ✔, F259 ✔, F261 ✔; step 3: F205 ✔, F206 ✔, F207 ✔, F208 ✔, F209 ✔, F232 ✔, F236 ✔, F256 ✔, F257 ✔; step 4: F210 ✔, F211 ✔, F212 ✔, F221 ✔, F222 ✔, F223 ✔, F228 ✔, F258 ✔, F260 ✔, F264 ✔, F268 ✔, F273 ✔; item 15: F213 ✔, F214 ✔, F216 ✔, F218 ✔, F219 ✔, F220 ✔, F229 ✔, F230 ✔, F231 ✔, F234 ✔, F235 ✔, F217 (part), F215 open; item 16: F203 ✔, F204 ✔, F233 ✔, F240 ✔, F247 (part) ✔, F249 ✔, F250 ✔, F269 ✔, F270 and F271 documented, open; after step 4: F224 ✔, F246 ✔, F251 ✔, F252 ✔, F253 ✔, F263 ✔, F265 ✔, F266 ✔, F267 ✔; quick wins: F202 ✔, F227 ✔, F241 ✔, F242 ✔, F262 ✔, F217 (index) ✔; left open with their reasons: F238, F239, F243, F274; F275–F335, found by the second risk assessment of 18/10/2026 ([RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §6 orders them); its regressions: F275 ✔, F279 ✔, F282 ✔, F304 ✔, F312 ✔, F314 ✔; before the release: F285 ✔, F287 ✔; the library's prerequisites of Neula's migration: F278 ✔, F309 ✔; F336–F341 from that analysis (F339 open); F277 and F316 closed, 1.0.0 never ran in production; for 1.0.1-RC2, Neula's MR-11: F342 ✔ (CR-1), F343 ✔ (CR-2), F344 ✔ and F345 ✔ (CR-4), F347 ✔ (CR-3), F346 open (a question), D88, D89, D90, D91; for 1.0.2: F348 ✔ (CR-6), F349 ✔ (CR-7), D92; for 1.0.3, Neula's CR-8: F350 ✔ (B), F351 ✔ (A.6), D93; for 1.0.9: F352 ✔, F353–F360 ✔ (the review of 21/12/2026), F361–F364 ✔, F311 ✔, F313 ✔, D100, and by the improvement plan F281 ✔, F283 ✔, F290 ✔, F298–F303 ✔, F305 ✔, F329–F331 ✔, F335 ✔, F365 ✔, F217 (drop) ✔, F366 (library) ✔; the rest open |
 
 ---
 

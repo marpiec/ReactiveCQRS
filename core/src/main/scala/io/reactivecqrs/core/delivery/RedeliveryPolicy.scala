@@ -15,7 +15,8 @@ import scala.concurrent.duration._
   * once as undelivered, and re-published
   * again every `retryGivenUpEvery` (30 minutes): its subscriber may be back without a restart (F123). Rows written
   * before this process started get a fresh set of attempts, the first one at once, because nothing delivers them
-  * otherwise.
+  * otherwise. So do rows written before a node was lost (`nodeLostAt`, A5), once: its bus may have been the one that was
+  * delivering them.
   *
   * At most `maxRepublishPerPoll` aggregates are re-published per poll, the longest waiting first, so a large backlog
   * (after an outage) does not start and restore every owner at once; the rest follow at the next polls (1 000 per
@@ -37,10 +38,12 @@ object RedeliveryPolicy {
   /** One aggregate's outcome of a poll: its state before (None if new) and after, and whether it is re-published. */
   private case class Step(waiting: WaitingInOutbox, before: Option[Tracked], after: Tracked, republish: Boolean, gaveUp: Boolean)
 
-  /** Decides a poll: the aggregates waiting now, what was remembered from the poll before, when the poller started, and
-    * the time now. */
-  def decide(waiting: Seq[WaitingInOutbox], memory: Map[AggregateId, Tracked], startedAt: Instant, now: Instant, options: Options): Decision = {
-    val steps = waiting.map(w => step(w, memory.get(w.aggregateId).filter(_.waiting.oldestVersion == w.oldestVersion), startedAt, now, options))
+  /** Decides a poll: the aggregates waiting now, what was remembered from the poll before, when the poller started, the
+    * time now, and when a node was last lost, if one was. */
+  def decide(waiting: Seq[WaitingInOutbox], memory: Map[AggregateId, Tracked], startedAt: Instant, now: Instant, options: Options,
+             nodeLostAt: Option[Instant] = None): Decision = {
+    val undeliveredSince = nodeLostAt.filter(_.isAfter(startedAt)).getOrElse(startedAt)
+    val steps = waiting.map(w => step(w, memory.get(w.aggregateId).filter(_.waiting.oldestVersion == w.oldestVersion), undeliveredSince, now, options))
     // F141: retries of given-up aggregates take at most half the budget while others are due, so a large given-up backlog
     // (a subscriber stopped for long) never keeps the attempts of newer rows waiting; each takes what the other leaves.
     val budget = options.maxRepublishPerPoll
@@ -59,9 +62,14 @@ object RedeliveryPolicy {
   }
 
   // A newer oldest version than the one tracked means the older rows were delivered: these rows get attempts of their own.
-  private def step(w: WaitingInOutbox, before: Option[Tracked], startedAt: Instant, now: Instant, options: Options): Step = before match {
-    case None if w.since.isBefore(startedAt) =>
+  // `undeliveredSince`: the poller's start, or a node's loss after it; nothing delivers rows from before it any more. One
+  // given up already stays so, tried again now.
+  private def step(w: WaitingInOutbox, before: Option[Tracked], undeliveredSince: Instant, now: Instant, options: Options): Step = before match {
+    case None if w.since.isBefore(undeliveredSince) =>
       Step(w, None, Tracked(w, now, attemptsMade = 0, gaveUp = false, lastTry = Some(now)), republish = true, gaveUp = false)
+    case Some(tracked) if w.since.isBefore(undeliveredSince) && tracked.lastTry.getOrElse(tracked.firstAttempt).isBefore(undeliveredSince) =>
+      val again = if (tracked.gaveUp) tracked.copy(lastTry = Some(now)) else Tracked(w, now, attemptsMade = 0, gaveUp = false, lastTry = Some(now))
+      Step(w, before, again, republish = true, gaveUp = false)
     case None =>
       continue(w, None, Tracked(w, w.since, attemptsMade = 0, gaveUp = false), now, options)
     case Some(tracked) =>

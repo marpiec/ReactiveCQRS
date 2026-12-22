@@ -95,7 +95,7 @@ cart (cart 43) breaks the index. Here is what happens next:
    applied" for cart 43. The log gets a warning:
 
    ```
-   Projection CartsList failed on ShoppingCart 43 versions 1-1 (attempt 1), retrying: org.postgresql.util.PSQLException: ERROR: duplicate key value violates unique constraint ...
+   Projection CartsList failed on ShoppingCart 43 versions 1-1 (attempt 1), retrying: org.postgresql.util.PSQLException: SQLState 23505, constraint projection_unique_carts_idx_1, table projection_unique_carts
    ```
 
 2. The projection tries again after 1, 2, 4, 8, 16, 30, 30 and 30 seconds: nine attempts in about
@@ -108,19 +108,23 @@ cart (cart 43) breaks the index. Here is what happens next:
    error:
 
    ```
-   Projection CartsList gave up on ShoppingCart 43 at version 1 (PSQLException: ERROR: duplicate key value ...); deliveries of it fail until it is retried or skipped
+   Projection CartsList gave up on ShoppingCart 43 at version 1 (org.postgresql.util.PSQLException: SQLState 23505, constraint projection_unique_carts_idx_1, table projection_unique_carts); deliveries of it fail until it is retried or skipped
    ```
 
 5. From now on, it answers every delivery of cart 43 with `MessageFailed`, at once, without trying.
    The event bus counts that as an answer (and logs a warning each time), so cart 43's outbox rows
    are deleted as usual. The row in `subscription_failures` is now the reminder of what is left to do.
 
-One more case: if even the failure cannot be written down, because the database itself is down, the
-projection answers nothing and tries the batch again every 30 seconds, until it can either apply it
-or record the failure. And an error that is the database's, not the listener's (a lost or refused
-connection, a transaction the server rolled back, a server short of resources), is not counted as
-an attempt at all: the batch is tried again every 30 seconds for as long as the database is away,
-with one warning a minute, and no failure is recorded for a database restart.
+And when it is not the listener's fault, but the database's? A lost or refused connection, a statement
+that ran into its timeout, a lock somebody else holds, a full disk: none of these counts as an attempt.
+The projection tries the batch again every 30 seconds, logs one warning a minute, and shows at once
+which carts wait and why (`waitingForDatabase` below). So a database restart leaves no failure behind.
+Only when the database has refused the same cart for an hour (`databaseGiveUpAfter`) is that recorded as
+a failure like any other: something is wrong there that waiting does not cure, such as a statement of
+your listener that always takes too long.
+
+If even the failure cannot be written down, because the database is still down, the projection answers
+nothing and goes on trying, until it can either apply the batch or record the failure.
 
 > **Remember:** a failure belongs to one projection, one listener kind and one aggregate. Cart 43 is
 > stuck in `CartsList`; the same cart in other projections, and every other cart in this one, are
@@ -142,21 +146,25 @@ val status = Await.result((cartsList ? GetProjectionStatus).mapTo[ProjectionStat
 status.failures.foreach { f =>
   println(f.aggregateType.simpleName + " " + f.aggregateId.asLong + " stuck at version " + f.version.asInt + ": " + f.error)
 }
-// ShoppingCart 43 stuck at version 1: PSQLException: ERROR: duplicate key value violates unique constraint ...
+// ShoppingCart 43 stuck at version 1: org.postgresql.util.PSQLException: SQLState 23505, constraint projection_unique_carts_idx_1, ...
 ```
 
-The answer is `ProjectionStatus(projectionName, failures, retrying, waitingForGap)`:
+The answer is a `ProjectionStatus`, with the projection's name and:
 
 - **`failures`**: one `SubscriptionFailure` per stuck subscription, with its `subscriptionType`
   (which listener kind), `aggregateType`, `aggregateId`, `version` (the first version not applied),
   `error` and `since`;
 - **`retrying`**: the carts whose listener failed and is being retried right now (step 2 above);
-- **`waitingForGap`**: the carts waiting for missing versions (later in this chapter).
+- **`waitingForGap`**: the carts waiting for missing versions (later in this chapter);
+- **`waitingForDatabase`**: the carts whose deliveries the database refuses for a reason of its own.
+  `databaseFailure` then says why: its `text` in plain words ("it cannot be reached, or has no free
+  connection"), its `kind` for your code (`NO_CONNECTION`), what the database said (`error`), `since` when,
+  and how many carts wait (`aggregates`).
 
-Three empty lists mean all is well. The failures live in the `subscription_failures` table, so they
+Empty lists mean all is well. The failures live in the `subscription_failures` table, so they
 survive restarts: a stuck cart stays stuck until somebody does something about it. So that the answer
 can always reach you, also from another node of a cluster, it lists the oldest 100 failures, each
-error cut to 500 characters, and `failuresTotal` says how many there are; the other two lists hold
+error cut to 500 characters, and `failuresTotal` says how many there are; the other lists hold
 at most 1 000 carts each.
 
 > **Tip:** put `GetProjectionStatus` behind an admin page or a health check, for every projection.
@@ -183,7 +191,9 @@ retry at start did not help, these three messages, sent to the projection, do it
 | `RetryAllFailedSubscriptions` | `FailedSubscriptionsRetried(count)` | the same for every failure of the projection, 20 per second |
 | `SkipFailedVersion(cartId)` | `FailedSubscriptionsHandled(cartId, count)` | marks the failed version as applied without applying it, deletes the record, and asks once for the versions after it; for a "versions missing" failure it marks nothing (those versions may not exist yet) and asks for them again, unless sent as `SkipFailedVersion(cartId, pastMissing = true)`, for versions that exist but cannot arrive (an event larger than a message between nodes may be) |
 
-`count` says how many failed subscriptions were handled; 0 means there was nothing to do.
+`count` says how many failed subscriptions were handled; 0 means there was nothing to do. A failure that is being
+retried can be skipped too. Only while one of the cart's batches is being applied is the answer 0 although the status
+lists the failure: send the message again.
 
 <!-- snippet: cart/FailuresSpec.scala#retry -->
 ```scala
@@ -234,7 +244,9 @@ do about such a cart.
 When a projection has nothing of a cart yet (its targeted rebuild reset it, or it was added late)
 and a live event arrives, the owner gives it the cart's history first. That history is applied as a
 rebuild applies it: `rebuilding` is true, so a subscribable projection pushes nothing for it
-(chapter 11). The live event that came with it is applied the same way; the events after it are live.
+(chapter 11). The live event that started it all is applied as live, with `rebuilding` false, even when
+it comes in one delivery with the history: the projection cuts that delivery in two. For a projection
+added late, history means events stored at least an hour before it started.
 
 ## The failure options
 
@@ -247,6 +259,7 @@ These options of chapter 8's `ProjectionActorOptions` shape everything above:
 | `failureRetryInterval` (50 milliseconds) | the pace of retrying many failures: at start, and for `RetryAllFailedSubscriptions` |
 | `gapRequestRepeat` (10 seconds) | how long a request for missing versions waits before it is sent again, doubling up to 5 minutes |
 | `gapGiveUpAfter` (10 minutes) | how long missing versions are asked for before the gap becomes a recorded failure |
+| `databaseGiveUpAfter` (1 hour) | how long a cart's deliveries that the database refuses for a reason of its own are tried again before that is recorded as a failure |
 
 <!-- snippet: cart/FailuresSpec.scala#retries -->
 ```scala
@@ -315,7 +328,9 @@ have rows waiting, at most 100 000 of them, the longest waiting first, and decid
 | longer ago | asks again every 30 minutes, in case the subscriber is back |
 
 Rows written before the process started are published at the first poll, then 3 and 6 minutes
-later. Subscribers that already have the events simply acknowledge them again. At most 1 000
+later. When a node of a cluster is lost ([chapter 17](17-cluster.md)), so are the rows written before that
+moment: the lost node may have been the one delivering them. Subscribers that already have the events
+simply acknowledge them again. At most 1 000
 aggregates are published again per poll, the longest waiting first, so that a backlog after an
 outage does not wake every owner at once.
 
@@ -439,6 +454,8 @@ that would break that promise wait until the record is gone:
   repeat; other side effects are not, and belong in sagas or idempotent listeners of their own.
 - A listener that throws is **retried for about two minutes**; then the failure is **recorded**,
   that cart is answered as failed in that projection, and everything else keeps flowing.
+- What is the **database's** fault is no attempt: it is tried again for an hour, and shown at once in
+  `waitingForDatabase`.
 - **`GetProjectionStatus`** shows failures, retries and gaps; **`RetryFailedSubscription`**,
   **`RetryAllFailedSubscriptions`** and **`SkipFailedVersion`** repair them, and failures are
   retried at every start.

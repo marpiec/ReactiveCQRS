@@ -29,6 +29,16 @@ class InFlightSpec extends AnyFeatureSpec with Matchers {
       f.lastSentBy(10) mustBe empty
     }
 
+    Scenario("F330 a delivery answered leaves nothing behind") {
+      val f = inFlight()
+      (1 to 1000).foreach { i =>
+        f.put(i, D(i.toLong, i.toLong))
+        if (i % 2 == 0) f.remove(i) else f.put(i, D(i.toLong, i.toLong, watched = false)) // answered, or held for someone else only
+      }
+      f.sendsKept mustBe 0
+      f.size mustBe 500
+    }
+
     Scenario("a delivery sent again stalls from its new send, one first sent anew goes last, and those held are counted") {
       val f = inFlight()
       f.put(1, D(1, 1))

@@ -61,7 +61,7 @@ class DownedNodeSpec extends AnyFeatureSpec with Matchers with Eventually with G
 
         Then("its cluster ends, and the proxy with it, before any coordinated shutdown")
         eventually(Cluster(nodeB).isTerminated mustBe true)
-        eventually(Await.result((bus ? GetDeliveryStatus).mapTo[DeliveryStatus], 5.seconds).stopped mustBe Seq(proxy.path.name))
+        eventually(Await.result((bus ? GetDeliveryStatus).mapTo[DeliveryStatus], 5.seconds).stopped mustBe Seq(Singletons.nameOf(proxy.path)))
         CoordinatedShutdown(nodeB).shutdownReason() mustBe None
 
         And("the bus logged no error about the proxy: it stopped as its node left the cluster")

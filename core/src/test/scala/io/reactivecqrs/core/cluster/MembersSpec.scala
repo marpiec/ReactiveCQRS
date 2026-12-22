@@ -3,6 +3,7 @@ package io.reactivecqrs.core.cluster
 import com.typesafe.config.ConfigFactory
 import io.reactivecqrs.api.{AggregateContext, Event}
 import org.apache.pekko.actor.{ActorSystem, ExtendedActorSystem}
+import org.apache.pekko.cluster.TestMember
 import org.apache.pekko.testkit.TestKit
 import org.apache.pekko.util.Version
 import org.scalatest.BeforeAndAfterAll
@@ -73,6 +74,67 @@ class MembersSpec extends AnyFeatureSpec with Matchers with BeforeAndAfterAll {
         members.membersChanged(Nil) // removed: it knows no member again
         notes.writesV2 mustBe false
       } finally TestKit.shutdownActorSystem(unjoined)
+    }
+  }
+
+  Feature("The nodes that were lost (O2)") {
+
+    val (a, b, c, d) = (TestMember(1), TestMember(2), TestMember(3), TestMember(4))
+
+    Scenario("one that is not replaced is named until another node joins") {
+      val members = new Members(system.asInstanceOf[ExtendedActorSystem])
+      members.nodesChanged(Seq(a, b))
+      members.memberReachable(b.address, reachable = false)
+      members.memberLost(b.address)
+      members.nodesChanged(Seq(a))
+      members.lostNodes.keySet mustBe Set("10.0.0.1:2")
+      members.nodesChanged(Seq(a, c))
+      members.lostNodes mustBe empty
+    }
+
+    Scenario("F380 one whose replacement joined before it was removed is not named; the next one lost is") {
+      val members = new Members(system.asInstanceOf[ExtendedActorSystem])
+      members.nodesChanged(Seq(a, b))
+      members.memberReachable(b.address, reachable = false)
+      Thread.sleep(5)
+      members.nodesChanged(Seq(a, b, c)) // it takes b's place
+      members.memberLost(b.address)
+      members.nodesChanged(Seq(a, c))
+      members.lostNodes mustBe empty
+
+      Thread.sleep(5)
+      members.memberReachable(a.address, reachable = false)
+      members.memberLost(a.address)
+      members.nodesChanged(Seq(c))
+      members.lostNodes.keySet mustBe Set("10.0.0.1:1") // c is b's replacement, not a's
+    }
+
+    Scenario("F397 that a node was out of reach before it left says nothing of the one that comes at its address and is lost") {
+      val members = new Members(system.asInstanceOf[ExtendedActorSystem])
+      members.nodesChanged(Seq(a, b))
+      members.memberReachable(b.address, reachable = false)
+      members.memberLeft(b.address)
+      members.nodesChanged(Seq(a))
+      Thread.sleep(5)
+      members.nodesChanged(Seq(a, b))
+      members.nodesChanged(Seq(a, b, c))
+      Thread.sleep(5)
+      members.memberReachable(b.address, reachable = false)
+      members.memberLost(b.address)
+      members.nodesChanged(Seq(a, c))
+      members.lostNodes.keySet mustBe Set("10.0.0.1:2")
+    }
+
+    Scenario("F380 a node that joined before the lost one was out of reach does not replace it") {
+      val members = new Members(system.asInstanceOf[ExtendedActorSystem])
+      members.nodesChanged(Seq(a, b))
+      Thread.sleep(5)
+      members.nodesChanged(Seq(a, b, d))
+      Thread.sleep(5)
+      members.memberReachable(b.address, reachable = false)
+      members.memberLost(b.address)
+      members.nodesChanged(Seq(a, d))
+      members.lostNodes.keySet mustBe Set("10.0.0.1:2")
     }
   }
 

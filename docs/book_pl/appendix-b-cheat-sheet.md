@@ -150,7 +150,7 @@ zarządzana, do jej nadzorcy: nadzorca przekaże je dalej.
 
 | Wysyłasz | Dostajesz | Warto wiedzieć |
 |---|---|---|
-| `GetProjectionStatus` | `ProjectionStatus(projectionName, failures, retrying, waitingForGap, failuresTotal)` | `failures`: 100 najstarszych awarii, każdą jako `SubscriptionFailure(subscriptionType, aggregateType, aggregateId, version, error, since)` z błędem przyciętym do 500 znaków; `failuresTotal`: wszystkie; `retrying` i `waitingForGap`: najwyżej po 1 000 identyfikatorów agregatów. |
+| `GetProjectionStatus` | `ProjectionStatus(projectionName, failures, retrying, waitingForGap, failuresTotal, waitingForDatabase, databaseFailure)` | `failures`: 100 najstarszych awarii, każdą jako `SubscriptionFailure(subscriptionType, aggregateType, aggregateId, version, error, since)` z błędem przyciętym do 500 znaków; `failuresTotal`: wszystkie; `retrying`, `waitingForGap` i `waitingForDatabase`: najwyżej po 1 000 identyfikatorów agregatów. `databaseFailure`: dlaczego baza danych odmawia tym ostatnim, `DatabaseWait(kind, text, error, since, aggregates)` ([rozdział 9](09-projection-failures.md)). |
 | `RetryFailedSubscription(aggregateId)` | `FailedSubscriptionsHandled(aggregateId, count)` | Prosi właściciela ponownie o nieudane wersje; każda awaria znika, gdy jego wersja zostanie zastosowana. `count`: nieudane subskrypcje tego agregatu (po jednej na rodzaj listenera). |
 | `RetryAllFailedSubscriptions` | `FailedSubscriptionsRetried(count)` | Ponawia wszystkie awarie, 20 na sekundę. |
 | `SkipFailedVersion(aggregateId)` | `FailedSubscriptionsHandled(aggregateId, count)` | Oznacza każdą nieudaną wersję jako zastosowaną, nie stosując jej, i kontynuuje od następnej wersji; brakujące wersje tylko z `pastMissing = true`. |
@@ -201,10 +201,10 @@ z `io.reactivecqrs.core.projection`.
 
 | Wysyłasz | Dostajesz | Warto wiedzieć |
 |---|---|---|
-| `RebuildProjection` | `RebuildStarted(build)` albo `RebuildRefused(reason)` | Rozpoczyna nową budowę bieżącej wersji projekcji; nowa budowa zastępuje aktywną, gdy nadrobi zaległości. Odmowa, gdy trwa inna budowa albo przebudowa celowana. |
-| `RebuildAggregates(target)`, z `RebuildTarget.OneAggregate(id)`, `RebuildTarget.OneType(aggregateType)` albo `RebuildTarget.OneSpace(spaceId)` | `AggregatesRebuilt(target, aggregates)` po zakończeniu albo `RebuildRefused(reason)` | Przebudowuje w miejscu, na aktywnej budowie. Odpowiedź przychodzi dopiero po zakończeniu przebudowy, więc daj wywołaniu ask hojny limit czasu. Odmowa, gdy projekcja nie implementuje `clearForRebuild`, gdy trwa budowa, a dla organizacji także wtedy, gdy część jej agregatów nie ma jeszcze przestrzeni. |
-| `GetBuilds` | `Builds(name, active, building, caughtUp, heldBy)` | `active` i `building` to `Option[BuildRecord]`, każdy jako `BuildRecord(name, number, version, suffix, subscriber, contexts, position)`; `position` budowy w toku to pozycja, którą jej builder zapisał ostatnio. `caughtUp`: budowa w toku ma już wszystkie zdarzenia. `heldBy`: dlaczego `BuildHold` trzyma budowę. |
-| `GetBuildStatus` (z `ProjectionBuilder`) | `BuildStatus(phase, position, eventsSent, gapsFilled, handedOver, unreadable, heldBy, reportedAt, readingMillis, replayingMillis, waitingMillis, typeIndex, types, aggregatesTotal, aggregatesRead, lastProgressAt, retrying, retryingSince)` | Stan działającego buildera: `phase` to `Bulk`, `GoingLive`, `Reconciling` albo `CaughtUp`; gdy żaden builder nie pracuje, `Waiting` albo `NoBuild`. Działa też dla buildera przebudowy celowanej. Trzy czasy: na co poszedł jego czas (czytanie, odtwarzanie, czekanie na projekcję). `typeIndex` z `types`: typ, który czyta główny przebieg, w kolejności listenerów. `aggregatesRead` z `aggregatesTotal`: jak daleko jest bieżący przebieg. `lastProgressAt`: kiedy ostatnio ruszył. `retrying`, `retryingSince`: dlaczego teraz stoi, próbując ponownie, i od kiedy. |
+| `RebuildProjection` | `RebuildStarted(build)` albo `RebuildRefused(reason)` | Rozpoczyna nową budowę bieżącej wersji projekcji; nowa budowa zastępuje aktywną, gdy nadrobi zaległości. Odmowa, gdy trwa inna budowa albo przebudowa celowana, ale nie wtedy, gdy ta druga wciąż się nie udaje. |
+| `RebuildAggregates(target)`, z `RebuildTarget.OneAggregate(id)`, `RebuildTarget.OneType(aggregateType)` albo `RebuildTarget.OneSpace(spaceId)` | `AggregatesRebuilt(target, aggregates)` po zakończeniu albo `RebuildRefused(reason)` | Przebudowuje w miejscu, na aktywnej budowie. Odpowiedź przychodzi dopiero po zakończeniu przebudowy, więc daj wywołaniu ask hojny limit czasu. Typ albo organizacja może czekać na swoją kolej (`repairsAtOnce`); gdy trwa budowa, naprawiane są obie budowy. Odmowa, gdy projekcja nie implementuje `clearForRebuild` albo jej `clearForRebuild` rzuca wyjątek, gdy projekcja nie odbiera tego typu, a dla organizacji także wtedy, gdy część agregatów nie ma jeszcze przestrzeni. |
+| `GetBuilds` | `Builds(name, active, building, caughtUp, heldBy, waitsFor, waitsSince, activeWork, notDropped)` | `active` i `building` to `Option[BuildRecord]`, każdy jako `BuildRecord(name, number, version, suffix, subscriber, contexts, position)`; `position` budowy w toku to pozycja, którą jej builder zapisał ostatnio. `caughtUp`: budowa w toku ma już wszystkie zdarzenia. `heldBy`: dlaczego `BuildHold` trzyma budowę. `waitsFor`, `waitsSince`: na co i od kiedy budowa czeka, jeden z przypadków `BuildWait`. `activeWork`: co aktywna budowa robi jeszcze we własnych tabelach (`CatchingUp`, `RebuildingPart`). `notDropped`: tabele, których nie udało się usunąć albo co do których nic nie pokazuje, że należą do projekcji ([rozdział 10](10-rebuilding-projections.md)). |
+| `GetBuildStatus` (z `ProjectionBuilder`) | `BuildStatus(phase, position, eventsSent, gapsFilled, handedOver, unreadable, heldBy, reportedAt, readingMillis, replayingMillis, waitingMillis, typeIndex, types, aggregatesTotal, aggregatesRead, lastProgressAt, retrying, retryingSince, retryingKind)` | Stan działającego buildera: `phase` to `Bulk`, `GoingLive`, `Reconciling` albo `CaughtUp`; gdy żaden builder nie pracuje, `Waiting` albo `NoBuild`. Działa też dla buildera przebudowy celowanej. Trzy czasy: na co poszedł jego czas (czytanie, odtwarzanie, czekanie na projekcję). `typeIndex` z `types`: typ, który czyta główny przebieg, w kolejności listenerów. `aggregatesRead` z `aggregatesTotal`: jak daleko jest bieżący przebieg. `lastProgressAt`: kiedy ostatnio ruszył. `retrying`, `retryingSince`: dlaczego teraz stoi, próbując ponownie, i od kiedy; `retryingKind`: powód podany przez bazę danych, gdy to ona zawodzi. |
 | `SkipAggregate(aggregateId)`, samo albo w `ToBuildInProgress` | `AggregateSkipped(aggregateId, upTo, subscriptions)` albo `RebuildRefused(reason)` | Pomija każdą wersję agregatu w tej budowie, w dowolnej fazie; jego zapis nieudanego odtworzenia mówi „skipped” ([rozdział 10](10-rebuilding-projections.md)). |
 | `ToBuildInProgress(message)` | To, co odpowie budowa w toku, albo `RebuildRefused("no build is running")` | Na przykład `ToBuildInProgress(RetryAllFailedSubscriptions)`: budowa z nieudanymi subskrypcjami nie zastąpi aktywnej. |
 | Cokolwiek innego (twoje zapytania, `GetProjectionStatus`, komunikaty ponawiania) | Odpowiedź instancji, która obsługuje zapytania | Nadzorca przekazuje komunikat dalej, zostawiając ciebie jako nadawcę. |
@@ -223,6 +223,15 @@ Jeden na system. Komunikaty z `io.reactivecqrs.core.aggregate.SquashScheduler._`
 | `Run` | Nic | Uruchamia przebieg od razu, chyba że poprzedni jeszcze trwa. Timer schedulera wysyła ten komunikat co godzinę, pierwszy raz minutę po starcie. |
 
 ---
+
+## Cały system (`Operations`)
+
+Po jednym na węzeł, wszystkie pod tą samą nazwą; każdy odpowiada za cały klaster. Z pakietu
+`io.reactivecqrs.core.operations`.
+
+| Wysyłasz | Odpowiada | Uwagi |
+|---|---|---|
+| `Operations.GetProblems` | `Problems(at, answeredBy, nodes, problems)` | Wszystko, co jest teraz nie tak, od najpilniejszych; pusta lista znaczy, że każde źródło odpowiedziało i żadne nie zgłosiło problemu. Każdy `Problem(code, subject, cause, since, affects, record, node)` ma też `severity` (`NeedsOperator`, `RetriesItself`, `Information`) i `actions`. Kody wymienia `ProblemCode.all` ([rozdział 18](18-production.md)). |
 
 ## Runnery sag (`SagaRunner`)
 
@@ -254,6 +263,10 @@ jednorazowe zadania.
 | `eventStore.restoreFailures(filter)` | `Seq[RestoreFailure]` | Agregaty, których nie dało się odtworzyć, według typu, przestrzeni albo projekcji ([rozdział 18](18-production.md)). |
 | `RestoreCheck.run(eventStore, contexts)` | `RestoreCheck.Report` | Przed aktualizacją: odtwarza każdy agregat tym kodem i zapisuje te, których się nie udało. |
 | `OnlineJobs.start(system, OnlineJobsSettings(eventStore, spaceOf))` | `ActorRef` wykonawcy (`GetOnlineJobsStatus`, `RetryOnlineJobs`) | Wykonuje zadania online w tle ([rozdział 18](18-production.md)); `eventStore.releaseBuildHold()` zwalnia wstrzymane budowy na stałe. |
+| `UpdatePlan.read(code, contexts, recorded)` | `Seq[PlannedBuild]` | Przed aktualizacją, z nowym kodem: które projekcje zbuduje, dlaczego i ile mniej więcej to potrwa (`estimate`). Tylko czyta ([rozdział 21](21-rebuilds-and-repairs.md)). |
+| `registry.history(name)` | `Seq[FinishedBuild]` | Ukończone budowy projekcji, od najnowszej: przeczytane agregaty, czas pracy, rozmiar. |
+| `Operations.start(system, OperationsSources(...))` | `ActorRef`, który pytasz o `GetProblems` | Na każdym węźle, na starcie ([rozdział 18](18-production.md)). |
+| `DatabaseSessions.blocking(atLeast)` | `Seq[BlockingSession]` | Gdy wszystko czeka: sesje bazy danych, które trzymają blokadę, na którą inni czekają co najmniej tyle czasu. |
 | `StoredDataCheck.usersOf(className)` | `StoredDataCheck.ClassUsers(className, events, archived, aggregates)` | Przed usunięciem klasy zdarzenia z kodu: gdy `events` i `archived` wynoszą 0, nic jej nie używa. |
 | `projections.retire(name)` | `Unit` | Na starcie, dla każdej projekcji zarządzanej usuniętej z kodu; usuwa jej tabele, wersje i zapisane awarie. |
 | `subscriptionsState.clearSubscriptionsInfo(subscriberName)` | `Unit` | Dla projekcji niezarządzanej usuniętej z kodu: zapomina wersje i awarie zapisane pod nazwą jej klasy. |
@@ -286,15 +299,21 @@ To wartości zapisane w kodzie; ostatnia kolumna mówi, gdzie je zmienić.
 | Przechowywanie odpowiedzi idempotentnych | 30 dni | `PostgresCommandResponseState(mpjsons, typesNames, retention)` |
 | Termin dostarczenia | 10 minut | `DeliveryOptions(deadline)` |
 | Okno na subskrybenta | 10 000 zdarzeń i 64 MB | `DeliveryOptions(window, windowBytes)` |
-| Poller outboxu | przegląd co 30 s; ponowna publikacja po 3 i 6 minutach; „niedostarczone” po 10; potem co 30 minut; najwyżej 1 000 agregatów na przegląd | `OutboxPollerOptions`, `RedeliveryPolicy.Options` |
+| Poller outboxu | przegląd co 30 s; ponowna publikacja po 3 i 6 minutach; „niedostarczone” po 10; potem co 30 minut; najwyżej 1 000 agregatów na przegląd; po utracie węzła to, co zapisano wcześniej, wychodzi przy najbliższym przeglądzie | `OutboxPollerOptions`, `RedeliveryPolicy.Options` |
 | Ponawianie nieudanego listenera w projekcji | około 2 minut (od 1 s, podwajane do 30 s, 9 prób) | `ProjectionActorOptions(retries)` |
 | Rezygnacja z luki | po 10 minutach | `ProjectionActorOptions(gapGiveUpAfter)` |
+| Rezygnacja, gdy baza danych odmawia przyjęcia dostarczeń agregatu | po 1 godzinie prób co 30 sekund | `ProjectionActorOptions(databaseGiveUpAfter)` |
 | Agregaty na transakcję projekcji | do 100 | `ProjectionActorOptions(maxBatchesPerTransaction)` |
 | Budowy jednocześnie | 2 | `ProjectionsSettings(buildsAtOnce)` |
+| Projekcje, które jednocześnie przebudowują w miejscu typ albo organizację | 2 | `ProjectionsSettings(repairsAtOnce)` |
+| Nieudane usunięcie wycofanej budowy jest ponawiane | co 10 minut | `ProjectionsSettings(dropRetryAfter)` |
 | Scheduler squasha | pierwszy przebieg po 1 minucie, potem co godzinę, do 100 agregatów na typ w jednym przebiegu | `SquashSchedulerOptions` |
 | Subskrypcje push | wygasają po 10 minutach bez odnowienia | `SubscribableProjectionActor(subscriptionTTL)` |
-| Wątki dla właścicieli i pracy z bazą danych | 32 | `reactivecqrs.blocking-dispatcher` |
+| Wątki dla właścicieli i krótkich operacji na bazie danych | 32 | `reactivecqrs.blocking-dispatcher` |
+| Wątki dla projekcji | 16 | `reactivecqrs.projection-dispatcher` |
+| Wątki dla budów, usuwania wycofanych budów i zadań online | 8 | `reactivecqrs.build-dispatcher` |
 | Wątki dla handlerów poleceń | 32 | `reactivecqrs.handler-dispatcher` |
+| Połączenia w puli JDBC | 64 przy tych wartościach: po jednym na wątek trzech pierwszych pul oraz `buildsAtOnce` × `restoreThreads` (8) | twoje `ConnectionPoolSettings(maxSize)` |
 | Przekazanie właścicieli typów shardowanych | 90 s | `pekko.cluster.sharding.handoff-timeout` |
 | Komunikat między węzłami | 248 KiB (ramka Pekko 256 KiB minus 8 KiB) | `pekko.remote.artery.advanced.maximum-frame-size` |
 

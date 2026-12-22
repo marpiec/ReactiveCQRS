@@ -9,17 +9,19 @@ import io.reactivecqrs.core.documentstore.{Document, DocumentStore, NoopDocument
 import io.reactivecqrs.core.eventbus.EventsBusActor
 import io.reactivecqrs.core.eventbus.EventsBusActor.RegisterSubscribers
 import io.reactivecqrs.core.eventstore.{AggregateScope, EventStoreState, PostgresEventStoreState, StoredAggregate}
+import io.reactivecqrs.core.metrics.{Metrics, ReactiveMetrics, RecordingMetrics}
 import io.reactivecqrs.core.projection.SubscribableProjectionActor.{SubscribedForProjectionUpdates, SubscriptionUpdated}
 import io.reactivecqrs.core.projection._
-import io.reactivecqrs.core.rebuild.ProjectionBuilder.{BuildStatus, BuilderSettings, GetBuildStatus}
+import io.reactivecqrs.core.rebuild.ProjectionBuilder.{BuildCaughtUp, BuildStatus, BuilderSettings, GetBuildStatus}
 import io.reactivecqrs.core.rebuild.ProjectionSupervisor._
 import io.reactivecqrs.core.rebuild._
 import io.reactivecqrs.core.types.PostgresTypesNamesState
 import io.reactivecqrs.core.uid.{PostgresUidGenerator, UidGeneratorActor}
 import io.reactivecqrs.core.util.BlockingDispatcher
-import io.reactivecqrs.testkit.{CommonSpec, TestDatabase, TestIds}
-import org.apache.pekko.actor.{ActorRef, Props}
-import org.apache.pekko.testkit.TestProbe
+import io.reactivecqrs.testkit.{CommonSpec, TestDatabase, TestIds, TestSystems}
+import com.typesafe.config.ConfigFactory
+import org.apache.pekko.actor.{ActorRef, ActorSystem, Props}
+import org.apache.pekko.testkit.{TestKit, TestProbe}
 import scalikejdbc._
 
 import scala.concurrent.duration._
@@ -32,12 +34,16 @@ case class SubscribeToNotes(subscriptionId: String, listener: ActorRef)
 /** The lines of each note, from its state; `shout` (a later version's code) keeps them in capitals. Pushes each update to
   * its subscribers, unless it is being rebuilt. */
 // `buildDelayMillis`: each note takes that long while the projection is built, so a build can be watched at work.
-class ManagedNotes(val subscriptionsState: SubscriptionsState, store: DocumentStore[NoteLines], shout: Boolean, buildDelayMillis: Long = 0)
+// `resetFailure`: what a targeted rebuild's reset for a target fails with, if anything.
+// `building`: called with each note applied while the projection is built.
+class ManagedNotes(val subscriptionsState: SubscriptionsState, store: DocumentStore[NoteLines], shout: Boolean, buildDelayMillis: Long = 0,
+                   resetFailure: RebuildTarget => Option[Throwable] = _ => None, building: BuildNote => Unit = _ => ())
   extends SubscribableProjectionActor {
   protected val listeners = List(AggregateListener[BuildNote] { (id, _, created, note) => implicit session =>
     note match {
       case Some(n) =>
         if (rebuilding && buildDelayMillis > 0) Thread.sleep(buildDelayMillis)
+        if (rebuilding) building(n)
         val lines = NoteLines(n.title, if (shout) n.lines.map(_.toUpperCase) else n.lines)
         if (created) store.insertDocument(n.space, id.asLong, lines) else store.overwriteDocument(id.asLong, lines)
         if (!rebuilding) sendUpdate[NoteLines](lines)
@@ -46,10 +52,13 @@ class ManagedNotes(val subscriptionsState: SubscriptionsState, store: DocumentSt
   })
 
   // D63: what a targeted rebuild clears before the events come again.
-  override protected def clearForRebuild(target: RebuildTarget)(implicit session: DBSession): Unit = target match {
-    case RebuildTarget.OneAggregate(id) => store.removeDocument(id.asLong)
-    case RebuildTarget.OneSpace(space) => store.clearSpace(space.asLong)
-    case RebuildTarget.OneType(_) => store.clearAllData()
+  override protected def clearForRebuild(target: RebuildTarget)(implicit session: DBSession): Unit = {
+    resetFailure(target).foreach(throw _)
+    target match {
+      case RebuildTarget.OneAggregate(id) => store.removeDocument(id.asLong)
+      case RebuildTarget.OneSpace(space) => store.clearSpace(space.asLong)
+      case RebuildTarget.OneType(_) => store.clearAllData()
+    }
   }
   override protected def receiveQuery: Receive = {
     case GetNoteLines(id) => sender() ! store.getDocument(id.asLong).map(_.document)
@@ -91,6 +100,50 @@ class PausingListing(mpjsons: MPJsons, typesNamesState: PostgresTypesNamesState)
       resume.await(10, java.util.concurrent.TimeUnit.SECONDS)
     }
     page
+  }
+}
+
+/** The store, but the builder of a targeted rebuild of one aggregate lists it only once `stale` came, or after 10 s. */
+class WaitingForStale(mpjsons: MPJsons, typesNamesState: PostgresTypesNamesState, stale: java.util.concurrent.CountDownLatch)
+  extends PostgresEventStoreState(mpjsons, typesNamesState) {
+  override def aggregatesOf(types: Seq[AggregateType], after: AggregateId, limit: Int, scope: AggregateScope): Seq[StoredAggregate] = {
+    if (scope.isInstanceOf[AggregateScope.Only] && limit != 1000) stale.await(10, java.util.concurrent.TimeUnit.SECONDS) // 1 000: the reset's
+    super.aggregatesOf(types, after, limit, scope)
+  }
+}
+
+/** The registry, whose `failing`th read of a projection fails as a lost connection does. */
+class FailingReadRegistry(failing: Int) extends PostgresProjectionRegistry {
+  val reads = new java.util.concurrent.atomic.AtomicInteger()
+  override def projection(name: String): Option[RegisteredProjection] =
+    if (reads.incrementAndGet() == failing) throw new java.sql.SQLException("connection reset", "08006") else super.projection(name)
+}
+
+/** The registry, whose reads of a projection fail after the first one, while `unreadable`. */
+class UnreadableRegistry extends PostgresProjectionRegistry {
+  @volatile var unreadable = true
+  private val reads = new java.util.concurrent.atomic.AtomicInteger()
+  override def projection(name: String): Option[RegisteredProjection] =
+    if (reads.incrementAndGet() > 1 && unreadable) throw new java.sql.SQLException("connection reset", "08006") else super.projection(name)
+}
+
+/** The registry, where a build's start commits and then fails, once `lose` is set: its answer is lost on the way back. */
+class StartAnswerLostRegistry extends PostgresProjectionRegistry {
+  val lose = new java.util.concurrent.atomic.AtomicBoolean()
+  override def startBuild(name: String, version: Int, contexts: Map[String, Int]): BuildRecord = {
+    val started = super.startBuild(name, version, contexts)
+    if (lose.getAndSet(false)) throw new java.sql.SQLException("connection reset", "08006") else started
+  }
+}
+
+/** The store, whose look for the aggregates deleted for good, which a catch-up begins with, waits for `goOn`. */
+class HeldSweep(mpjsons: MPJsons, typesNamesState: PostgresTypesNamesState) extends PostgresEventStoreState(mpjsons, typesNamesState) {
+  val sweeping = new java.util.concurrent.CountDownLatch(1)
+  val goOn = new java.util.concurrent.CountDownLatch(1)
+  override def missingAggregates(aggregateIds: Seq[AggregateId]): Seq[AggregateId] = {
+    sweeping.countDown()
+    goOn.await(60, java.util.concurrent.TimeUnit.SECONDS)
+    super.missingAggregates(aggregateIds)
   }
 }
 
@@ -163,13 +216,14 @@ class ProjectionsSpec extends CommonSpec {
 
   /** One system on a node: an event bus, a command bus of notes and the managed projections `start` makes. */
   private class Node(context: AggregateContext[BuildNote] = new BuildNoteContext, settings: BuilderSettings = BuilderSettings(pageSize = 20, chunkEvents = 10),
-                     registryOf: ProjectionRegistry = registry, storeOf: EventStoreState = eventStore, dropOrphans: Boolean = true)
+                     registryOf: ProjectionRegistry = registry, storeOf: EventStoreState = eventStore, dropOrphans: Boolean = true,
+                     buildsAtOnce: Int = 2, contexts: Option[Seq[AggregateContext[_]]] = None, repairsAtOnce: Int = 2, on: ActorSystem = system)
                     (start: Projections => Seq[ActorRef]) {
     systems += 1
-    val bus: ActorRef = system.actorOf(Props(new EventsBusActor()), "m4p-bus-" + systems)
-    val notes: ActorRef = system.actorOf(AggregateCommandBusActor(context, uidGenerator, eventStore, responses, bus))
-    val projections = new ProjectionsOf(new Projections(system, ProjectionsSettings(storeOf, subscriptions, registryOf, Seq(context), settings,
-      restartAfter = 1.second, dropOrphans = dropOrphans)), systems)
+    val bus: ActorRef = on.actorOf(Props(new EventsBusActor()), "m4p-bus-" + systems)
+    val notes: ActorRef = on.actorOf(AggregateCommandBusActor(context, uidGenerator, eventStore, responses, bus))
+    val projections = new ProjectionsOf(new Projections(on, ProjectionsSettings(storeOf, subscriptions, registryOf, contexts.getOrElse(Seq(context)), settings,
+      buildsAtOnce = buildsAtOnce, restartAfter = 1.second, dropOrphans = dropOrphans, dropRetryAfter = 1.second, repairsAtOnce = repairsAtOnce)), systems)
     val supervisors: Seq[ActorRef] = start(projections.runtime)
     bus ! RegisterSubscribers(supervisors)
 
@@ -185,8 +239,8 @@ class ProjectionsSpec extends CommonSpec {
     }
 
     def stop(): Unit = {
-      supervisors.foreach(Singletons.stop(system, _)) // in a cluster, the singleton too
-      Seq(bus, notes).foreach(system.stop)
+      supervisors.foreach(Singletons.stop(on, _)) // in a cluster, the singleton too
+      Seq(bus, notes).foreach(on.stop)
     }
   }
 
@@ -230,6 +284,81 @@ class ProjectionsSpec extends CommonSpec {
     note
   }
 
+  /** Version 1 live with a note of the line "secret", then version 2 in its place, building; once build 2 has the note, its
+    * line becomes "erased" in the store, as an erasure's rewrite does, and the note is rebuilt. Build 2's reset for it
+    * fails while `failure`, given its instance, gives something. */
+  private def erasedDuringBuild(name: String, table: String, failure: ActorRef => Option[Throwable]): (Node, ActorRef, AggregateId) = {
+    var v1: ActorRef = null
+    val first = new Node()(projections => { v1 = notesProjection(projections, name, 1, table); Seq(v1) })
+    val note = first.create("note", "secret")
+    switchedTo(v1, 1)
+    (1 to 60).foreach(i => first.create("filler " + i))
+    first.stop()
+    var v2: ActorRef = null
+    val second = new Node(settings = BuilderSettings(pageSize = 1, chunkEvents = 1))(projections => {
+      v2 = projections.start[ManagedNotes](name, 2, name + "-" + systems) { build =>
+        lazy val notes: ManagedNotes = new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](build.documentStore(table), mpjsons,
+          new NoopDocumentStoreCache), shout = false,
+          buildDelayMillis = 10, resetFailure = _ => if (build.number == 2) failure(notes.self) else None) // every note of the spec's store takes it
+        notes
+      }
+      Seq(v2)
+    })
+    awaitAssert(registry.projection(name).get.building.exists(b => b.number == 2 && b.position.position >= note.asLong) mustBe true, 60.seconds, 20.millis)
+    DB.autoCommit(implicit s => sql"UPDATE events SET event = replace(event, 'secret', 'erased') WHERE aggregate_id = ${note.asLong}".update()) must be > 0
+    v2.askFor[AggregatesRebuilt](RebuildAggregates(RebuildTarget.OneAggregate(note)), 30.seconds)
+    builds(v2).building.map(_.number) mustBe Some(2) // its own rebuild of the note waits until it caught up
+    (second, v2, note)
+  }
+
+  /** Version 1 of a projection live with two notes, whose documents were damaged while it was stopped, started again with a
+    * rebuild of the first one that the stop interrupted; `failure`: of its resets. */
+  private def damagedWithPending(name: String, table: String, registryOf: ProjectionRegistry, failure: (ActorRef, RebuildTarget) => Option[Throwable]): (Node, ActorRef, AggregateId, AggregateId) = {
+    var before: ActorRef = null
+    val first = new Node()(projections => { before = notesProjection(projections, name, 1, table); Seq(before) })
+    val (note, other) = (first.create("note", "one"), first.create("other", "two"))
+    switchedTo(before, 1)
+    Seq(note, other).foreach(id => awaitAssert(linesOf(before, id).isDefined mustBe true, 10.seconds))
+    first.stop()
+    DB.autoCommit(implicit s => SQL(s"""UPDATE projection_${table}_v1 SET document = '{"title":"damaged","lines":[]}'""").update.apply())
+    registry.setPendingTarget(name, Some("aggregate:" + note.asLong))
+    var after: ActorRef = null
+    val second = new Node(registryOf = registryOf)(projections => {
+      after = projections.start[ManagedNotes](name, 1, name + "-" + systems) { build =>
+        lazy val notes: ManagedNotes = new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](build.documentStore(table), mpjsons,
+          new NoopDocumentStoreCache), shout = false, resetFailure = target => failure(notes.self, target))
+        notes
+      }
+      Seq(after)
+    })
+    (second, after, note, other)
+  }
+
+  /** Version 1 of a projection live with a note, which owes a catch-up, whose sweep waits in `held`; then built again, its
+    * build 2 waiting for `build` in its first note, and the note asked to be rebuilt by `asker`. `also` starts others. */
+  private def builtDuringCatchUp(name: String, table: String, held: HeldSweep, build: java.util.concurrent.CountDownLatch, asker: TestProbe, repairsAtOnce: Int = 2)
+                                (also: Projections => Seq[ActorRef] = _ => Nil): (Node, ActorRef, AggregateId) = {
+    var before: ActorRef = null
+    val first = new Node()(projections => { before = notesProjection(projections, name, 1, table); Seq(before) })
+    val note = first.createIn(91, "note", "one")
+    switchedTo(before, 1)
+    awaitAssert(linesOf(before, note).isDefined mustBe true, 10.seconds)
+    first.stop()
+    registry.setPendingTarget(name, Some("catch-up"))
+    var after: ActorRef = null
+    val second = new Node(storeOf = held, repairsAtOnce = repairsAtOnce)(projections => {
+      after = projections.start[ManagedNotes](name, 1, name + "-" + systems) { made =>
+        new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](made.documentStore(table), mpjsons, new NoopDocumentStoreCache), shout = false,
+          building = _ => if (made.number == 2) build.await(60, java.util.concurrent.TimeUnit.SECONDS): Unit)
+      }
+      after +: also(projections)
+    })
+    held.sweeping.await(20, java.util.concurrent.TimeUnit.SECONDS) mustBe true
+    after.askFor[RebuildStarted](RebuildProjection, 5.seconds) mustBe RebuildStarted(2)
+    asker.send(after, RebuildAggregates(RebuildTarget.OneAggregate(note)))
+    (second, after, note)
+  }
+
   private def linesOf(supervisor: ActorRef, id: AggregateId): Option[NoteLines] = supervisor.askFor[Option[NoteLines]](GetNoteLines(id), 5.seconds)
 
   /** As 0.12's rebuild recorded the version of a projection it built. */
@@ -260,6 +389,40 @@ class ProjectionsSpec extends CommonSpec {
   }
 
   private def tableExists(table: String): Boolean = DB.readOnly(implicit s => sql"SELECT to_regclass($table) IS NOT NULL".map(_.boolean(1)).single().get)
+
+  Feature("Threads of their own (A6)") {
+
+    Scenario("projections that all wait for their locked tables leave the commands their threads") {
+      val names = (1 to 4).map(i => "m4p_threads_" + i)
+      val few = TestSystems.newSystem("few-threads", ConfigFactory.parseString("reactivecqrs { blocking-dispatcher.thread-pool-executor.fixed-pool-size = 3\n" +
+        "projection-dispatcher.thread-pool-executor.fixed-pool-size = 3 }"))
+      try {
+        var projections = Seq.empty[ActorRef]
+        val node = new Node(on = few)(runtime => {
+          projections = names.map(name => runtime.start[ManagedNoteEvents](name, 1, name + "-" + systems) { build =>
+            new ManagedNoteEvents(subscriptions, new PostgresDocumentStore[NoteLog](build.documentStore(name), mpjsons, new NoopDocumentStoreCache))
+          })
+          projections
+        })
+        node.create("first")
+        projections.foreach(switchedTo(_, 1))
+
+        val holder = ConnectionPool.borrow()
+        holder.setAutoCommit(false)
+        try {
+          names.foreach(name => holder.createStatement().execute(s"LOCK TABLE projection_${name}_v1 IN ACCESS EXCLUSIVE MODE"))
+          val ids = (1 to 30).map(i => node.create("note " + i)) // each answered within the ask's 5 seconds
+          holder.rollback()
+          def entriesOf(name: String): Long = DB.readOnly(implicit s => SQL(s"SELECT count(*) FROM projection_${name}_v1").map(_.long(1)).single().get)
+          names.foreach(name => awaitAssert(entriesOf(name) must be >= (ids.size + 1).toLong, 20.seconds))
+        } finally {
+          holder.rollback()
+          holder.close()
+        }
+        node.stop()
+      } finally TestKit.shutdownActorSystem(few)
+    }
+  }
 
   Feature("A managed projection (D57, D70)") {
 
@@ -604,6 +767,11 @@ class ProjectionsSpec extends CommonSpec {
 
       When("a rebuild starts at run time, and the note changes meanwhile")
       supervisor.askFor[RebuildStarted](RebuildProjection, 5.seconds).build mustBe 2
+      awaitAssert({ // the active build leaves the bus once the new one is confirmed there (C3)
+        val probe = node.create("does the active build take it?")
+        Thread.sleep(200)
+        linesOf(supervisor, probe) mustBe None
+      }, 10.seconds)
       node.send(AddBuildNoteLine(userId, note, AggregateVersion(2), "two"))
 
       Then("the active build does not take the change while the new one builds")
@@ -682,6 +850,34 @@ class ProjectionsSpec extends CommonSpec {
       third.stop()
     }
 
+    Scenario("F369 a catch-up whose projection starts again meanwhile runs again") {
+      Given("two notes erased while version 1 served unchanged for the build of version 2, and a rollback")
+      val note = staleBuildOf("m4p-sweep-stops", "m4p_sweep_stops") { (node, note) =>
+        val second = node.create("second", "x")
+        Seq(note, second).foreach(id => node.send(EraseBuildNote(userId, id, AggregateVersion(2))))
+        Seq(note, second).foreach(id => awaitAssert(eventStore.storedVersion(id) mustBe None, 20.seconds))
+      }
+
+      When("version 1's instance stops as its catch-up forgets the first of the aggregates that are gone")
+      val stops = new java.util.concurrent.atomic.AtomicInteger(1)
+      storeVersion("projection:m4p-sweep-stops_v1", note.asLong + 1000000000L, 1) // one more that the store does not have
+      var back: ActorRef = null
+      val third = new Node()(projections => {
+        back = projections.start[ManagedNotes]("m4p-sweep-stops", 1, "m4p-sweep-stops-" + systems) { build =>
+          lazy val notes: ManagedNotes = new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](build.documentStore("m4p_sweep_stops"), mpjsons,
+            new NoopDocumentStoreCache), shout = false, resetFailure = _ => { if (stops.getAndDecrement() > 0) system.stop(notes.self); None })
+          notes
+        }
+        Seq(back)
+      })
+
+      Then("the catch-up runs again, and ends")
+      awaitAssert(stops.get must be <= 0, 20.seconds)
+      awaitAssert(registry.projection("m4p-sweep-stops").flatMap(_.pendingTarget) mustBe None, 20.seconds)
+      awaitAssert(linesOf(back, note) mustBe None, 10.seconds)
+      third.stop()
+    }
+
     Scenario("F313 a purge is refused while the active build catches up") {
       Given("a catch-up owed after a rollback")
       staleBuildOf("m4p-purge-wait", "m4p_purge_wait")((node, note) => node.send(AddBuildNoteLine(userId, note, AggregateVersion(2), "two")))
@@ -697,6 +893,8 @@ class ProjectionsSpec extends CommonSpec {
 
       Then("it is refused, and allowed once the catch-up ended")
       answer.refusal.getOrElse("") must include("catching up")
+      builds(back).activeWork mustBe Some(ActiveWork.CatchingUp(None)) // O1: up to date only once it ended
+      awaitAssert(builds(back).activeWork mustBe None, 20.seconds)
       awaitAssert(back.askFor[PurgeCheckAnswer](PurgeCheck(SpaceId(0)), 5.seconds).refusal mustBe None, 20.seconds)
       third.stop()
     }
@@ -704,7 +902,7 @@ class ProjectionsSpec extends CommonSpec {
     Scenario("a projection 0.12 built is adopted with its tables and subscription rows, not built again (D81)") {
       Given("a projection run unmanaged, as by 0.12, with its version recorded by the 0.12 rebuild")
       val legacyStore = new PostgresDocumentStore[NoteLines]("m4p_legacy", mpjsons, new NoopDocumentStoreCache)
-      val unmanaged = system.actorOf(Props(new LegacyNotes(subscriptions, legacyStore)).withDispatcher(BlockingDispatcher.id))
+      val unmanaged = system.actorOf(Props(new LegacyNotes(subscriptions, legacyStore)).withDispatcher(BlockingDispatcher.projections))
       val old = new Node()(_ => Seq(unmanaged))
       val note = old.create("legacy", "kept")
       awaitAssert(legacyStore.getDocument(note.asLong).map(_.document) mustBe Some(NoteLines("legacy", Vector("kept"))), 10.seconds)
@@ -714,6 +912,11 @@ class ProjectionsSpec extends CommonSpec {
         sql"CREATE TABLE IF NOT EXISTS components_versions (component_name VARCHAR(255) NOT NULL, component_type SMALLINT NOT NULL, component_version INT NOT NULL)".execute()
         sql"INSERT INTO components_versions VALUES ('m4p-legacy', 2, 1)".update()
       }
+
+      Then("a plan builds it only for another version (O4)")
+      def plan(version: Int) = UpdatePlan.read(Seq(ProjectionCode("m4p-legacy", version, classOf[LegacyNotes].getName)), Map.empty).map(_.reason)
+      plan(1) mustBe empty
+      plan(2) mustBe Seq(BuildReason.OtherVersion(1))
 
       When("it starts managed, at the same version")
       var adopted: ActorRef = null
@@ -765,6 +968,10 @@ class ProjectionsSpec extends CommonSpec {
       Seq("projection_m4p_orphans_v8", "projection_m4p_orphans_v1", "projection_m4p_orphans_extra", "projection_m4p_orphansx")
         .foreach(t => (t, tableExists(t)) mustBe ((t, true)))
       registry.orphans("m4p-orphans").map(_.objectName).toSet mustBe Set("projection_m4p_orphans_v8", "projection_m4p_orphans", "sequence_m4p_orphans")
+      And("what stays is said, with its size and why (O1)")
+      awaitAssert(builds(supervisor).notDropped.map(n => (n.build, n.objects.toSet, n.why.isInstanceOf[StaysBecause.NotKnownAsIts])).toSet mustBe
+        Set((None, Set("projection_m4p_orphans_v8"), true), (None, Set("projection_m4p_orphans", "sequence_m4p_orphans"), true)), 10.seconds)
+      builds(supervisor).notDropped.map(_.bytes).max must be > 0L
       And("0.12's names stay, as 0.12 left no trace of the projection: they may be another's")
       tableExists("projection_m4p_orphans") mustBe true
       tableExists("sequence_m4p_orphans") mustBe true
@@ -919,6 +1126,10 @@ class ProjectionsSpec extends CommonSpec {
       Then("C3: the add is sent to that bus again, and the build neither starts nor replaces the active one meanwhile")
       added(busB) mustBe fresh
       builds(supervisor).building.map(_.number) mustBe Some(2)
+      def waitsForBus() = builds(supervisor).waitsFor mustBe Some(BuildWait.BusConfirmation(Seq(io.reactivecqrs.core.cluster.Members(system).self))) // O1
+      waitsForBus()
+      supervisor ! RebuildMessages.slotGranted // F391: one asked for before a restart, which came after it
+      waitsForBus()
       busA.expectNoMessage(1500.millis) // no switch: the active build is not removed
 
       When("it confirms, the build runs and switches: both buses are told to remove the build it replaces")
@@ -931,8 +1142,14 @@ class ProjectionsSpec extends CommonSpec {
       Then("it keeps running while one bus still delivers to it, and stops once the other let it go too")
       busA.send(supervisor, EventsBusActor.SubscriberRemoved(old))
       watcher.expectNoMessage(1.second)
+      And("F400: its tables stay as long, though the projection starts again meanwhile")
+      system.stop(fresh.head)
+      awaitAssert(builds(supervisor).active.map(_.number) mustBe Some(2), 10.seconds)
+      Thread.sleep(1500)
+      tableExists("projection_m5_two_buses_v1") mustBe true
       busB.send(supervisor, EventsBusActor.SubscriberRemoved(old))
       watcher.expectTerminated(old, 10.seconds)
+      awaitAssert(tableExists("projection_m5_two_buses_v1") mustBe false, 10.seconds)
       Singletons.stop(system, supervisor)
     }
 
@@ -947,6 +1164,7 @@ class ProjectionsSpec extends CommonSpec {
       val claims = Seq("m4p_owned_v1", "M4P_Owned_v1").map { table =>
         scala.util.Try(registry.recordObject(second.name, second.number, table, sequence = false, fresh = true))
       }
+      registry.deactivate(second.name) // B5: a build that serves or is being built is not dropped
       registry.drop(second.name, second.number)
       DB.readOnly { implicit session =>
         sql"SELECT id FROM m4p_owned_v1".map(_.int(1)).single().get
@@ -1044,6 +1262,316 @@ class ProjectionsSpec extends CommonSpec {
       node.stop()
     }
 
+    Scenario("F281 a rebuild of one aggregate during a first build that serves stale leaves the projection taking events") {
+      Given("notes stored before the projection, and its first build at work, past the first two")
+      val writer = new Node()(_ => Nil)
+      val (changed, deleted) = (writer.create("changed", "one"), writer.create("deleted", "x"))
+      (1 to 100).foreach(i => writer.create("stale filler " + i))
+      writer.stop()
+      var supervisor: ActorRef = null
+      val node = new Node(settings = BuilderSettings(pageSize = 1, chunkEvents = 1))(projections => {
+        supervisor = projections.start[ManagedNotes]("m4p-first-stale", 1, "m4p-first-stale-" + systems, ServeStale) { build =>
+          new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](build.documentStore("m4p_first_stale"), mpjsons, new NoopDocumentStoreCache),
+            shout = false, building = note => if (note.title.startsWith("stale filler")) Thread.sleep(30)) // the notes of other scenarios take no time
+        }
+        Seq(supervisor)
+      })
+      awaitAssert(linesOf(supervisor, deleted).isDefined mustBe true, 30.seconds, 20.millis)
+
+      When("one of them is rebuilt meanwhile")
+      supervisor.askFor[AggregatesRebuilt](RebuildAggregates(RebuildTarget.OneAggregate(changed)), 30.seconds)
+      builds(supervisor).building.map(_.number) mustBe Some(1)
+
+      Then("once it is built, a change and a deletion arrive")
+      switchedTo(supervisor, 1)
+      node.send(DeleteBuildNote(userId, deleted, AggregateVersion(2)))
+      awaitAssert(linesOf(supervisor, deleted) mustBe None, 10.seconds)
+      node.send(AddBuildNoteLine(userId, changed, AggregateVersion(2), "two"))
+      awaitAssert(linesOf(supervisor, changed) mustBe Some(NoteLines("changed", Vector("one", "two"))), 10.seconds)
+      node.stop()
+    }
+
+    Scenario("F283 a build whose reset for an erasure fails once clears and rebuilds the aggregate before it switches in") {
+      val failures = new java.util.concurrent.atomic.AtomicInteger(1)
+      val (node, supervisor, note) = erasedDuringBuild("m4p-reset-once", "m4p_reset_once",
+        _ => if (failures.getAndDecrement() > 0) Some(new java.sql.SQLException("connection reset", "08006")) else None)
+
+      switchedTo(supervisor, 2)
+      linesOf(supervisor, note) mustBe Some(NoteLines("note", Vector("erased")))
+      registry.projection("m4p-reset-once").flatMap(_.pendingTarget) mustBe None
+      node.stop()
+    }
+
+    Scenario("F283 a build whose reset keeps failing does not switch in, and its status says why") {
+      val failing = new java.util.concurrent.atomic.AtomicBoolean(true)
+      val (node, supervisor, note) = erasedDuringBuild("m4p-reset-fails", "m4p_reset_fails",
+        _ => if (failing.get()) Some(new IllegalStateException("the store refuses")) else None)
+
+      Then("the active build serves on, without the erased value, and it is said what the new one waits for (O1)")
+      awaitAssert(builds(supervisor).waitsFor match {
+        case Some(BuildWait.TargetedRebuilds(1, Some(failure))) => failure must include("the store refuses")
+        case other => fail("it waits for " + other)
+      }, 60.seconds)
+      val since = builds(supervisor).waitsSince
+      since mustBe defined
+      Thread.sleep(2500)
+      builds(supervisor).building.map(_.number) mustBe Some(2)
+      builds(supervisor).waitsSince mustBe since // the same wait goes on
+      linesOf(supervisor, note) mustBe Some(NoteLines("note", Vector("erased")))
+
+      And("it switches in once its reset succeeds")
+      failing.set(false)
+      switchedTo(supervisor, 2)
+      linesOf(supervisor, note) mustBe Some(NoteLines("note", Vector("erased")))
+      node.stop()
+    }
+
+    Scenario("F369 a build whose instance stops while it rebuilds an aggregate for an erasure starts again, does it, and switches in") {
+      val stops = new java.util.concurrent.atomic.AtomicInteger(1)
+      val (node, supervisor, note) = erasedDuringBuild("m4p-reset-stops", "m4p_reset_stops",
+        instance => { if (stops.getAndDecrement() > 0) system.stop(instance); None })
+
+      switchedTo(supervisor, 2)
+      stops.get must be < 0 // reset again
+      linesOf(supervisor, note) mustBe Some(NoteLines("note", Vector("erased")))
+      node.stop()
+    }
+
+    Scenario("F367 an erasure during a first build is not undone by what the build read before it") {
+      Given("a first build that read a page of notes, and waits in the first of them")
+      val (reached, goOn, staleApplied) = (new java.util.concurrent.CountDownLatch(1), new java.util.concurrent.CountDownLatch(1), new java.util.concurrent.CountDownLatch(1))
+      val writer = new Node()(_ => Nil)
+      writer.create("gate")
+      (1 to 30).foreach(i => writer.create("filler " + i))
+      val note = writer.create("erased meanwhile", "secret")
+      writer.stop()
+      var supervisor: ActorRef = null
+      val node = new Node(settings = BuilderSettings(pageSize = 100000, chunkEvents = 1), storeOf = new WaitingForStale(mpjsons, typesNamesState, staleApplied))(projections => {
+        supervisor = projections.start[ManagedNotes]("m4p-first-erased", 1, "m4p-first-erased-" + systems) { build =>
+          new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](build.documentStore("m4p_first_erased"), mpjsons, new NoopDocumentStoreCache), shout = false,
+            building = n => {
+              if (n.title == "gate") { reached.countDown(); goOn.await(30, java.util.concurrent.TimeUnit.SECONDS) }
+              if (n.lines.contains("secret") && n.title == "erased meanwhile") staleApplied.countDown()
+            })
+        }
+        Seq(supervisor)
+      })
+      reached.await(30, java.util.concurrent.TimeUnit.SECONDS) mustBe true
+
+      When("a note of that page is rewritten and rebuilt, and the build goes on")
+      DB.autoCommit(implicit s => sql"UPDATE events SET event = replace(event, 'secret', 'nothing') WHERE aggregate_id = ${note.asLong}".update()) must be > 0
+      val asker = TestProbe()
+      asker.send(supervisor, RebuildAggregates(RebuildTarget.OneAggregate(note)))
+      goOn.countDown()
+
+      Then("the projection has the note as it is stored")
+      asker.expectMsgType[AggregatesRebuilt](60.seconds)
+      switchedTo(supervisor, 1)
+      staleApplied.getCount mustBe 0L // the old one did come
+      linesOf(supervisor, note) mustBe Some(NoteLines("erased meanwhile", Vector("nothing")))
+      node.stop()
+    }
+
+    Scenario("F368 a build does not switch in on the word of a builder that is not its own") {
+      val writer = new Node()(_ => Nil)
+      val last = (1 to 60).map(i => writer.create("filler " + i)).last
+      writer.stop()
+      var supervisor: ActorRef = null
+      val node = new Node(settings = BuilderSettings(pageSize = 1, chunkEvents = 1))(projections => {
+        supervisor = notesProjection(projections, "m4p-stray", 1, "m4p_stray", buildDelayMillis = 20); Seq(supervisor)
+      })
+      awaitAssert(builds(supervisor).building.map(_.number) mustBe Some(1), 10.seconds)
+      supervisor ! BuildCaughtUp
+      Thread.sleep(300)
+      builds(supervisor).building.map(_.number) mustBe Some(1)
+      switchedTo(supervisor, 1)
+      linesOf(supervisor, last) mustBe Some(NoteLines("filler 60", Vector()))
+      node.stop()
+    }
+
+    Scenario("F386 while the active build serves unchanged, a rebuild clears the aggregate from it and leaves the rest to the new build") {
+      var v1: ActorRef = null
+      val first = new Node()(projections => { v1 = notesProjection(projections, "m4p-cleared", 1, "m4p_cleared"); Seq(v1) })
+      val note = first.create("note", "one")
+      switchedTo(v1, 1)
+      awaitAssert(linesOf(v1, note).isDefined mustBe true, 10.seconds)
+      first.stop()
+      var v2: ActorRef = null
+      val second = new Node(settings = BuilderSettings(pageSize = 1, chunkEvents = 1))(projections => {
+        v2 = notesProjection(projections, "m4p-cleared", 2, "m4p_cleared", whileBuilding = ServeStale, buildDelayMillis = 10); Seq(v2)
+      })
+      awaitAssert(builds(v2).building.map(_.number) mustBe Some(2), 10.seconds)
+      v2.askFor[AggregatesRebuilt](RebuildAggregates(RebuildTarget.OneAggregate(note)), 10.seconds)
+      linesOf(v2, note) mustBe None // version 2's document would not fit version 1's table
+      switchedTo(v2, 2)
+      linesOf(v2, note) mustBe Some(NoteLines("note", Vector("ONE")))
+      second.stop()
+    }
+
+    Scenario("F370 a rebuild that a stop interrupted is not lost when the registry cannot be read at the start") {
+      val (node, supervisor, note, other) = damagedWithPending("m4p-unread-jobs", "m4p_unread_jobs", registryOf = new FailingReadRegistry(2), failure = (_, _) => None)
+      supervisor.askFor[AggregatesRebuilt](RebuildAggregates(RebuildTarget.OneAggregate(other)), 10.seconds) // it saves the jobs it knows
+      awaitAssert(linesOf(supervisor, note) mustBe Some(NoteLines("note", Vector("one"))), 10.seconds)
+      awaitAssert(registry.projection("m4p-unread-jobs").flatMap(_.pendingTarget) mustBe None, 10.seconds)
+      node.stop()
+    }
+
+    Scenario("F371 a rebuild that a stop interrupted is tried again when its reset fails, as no one is left to be told") {
+      val failures = new java.util.concurrent.atomic.AtomicInteger(1)
+      val (node, supervisor, note, _) = damagedWithPending("m4p-pending-fails", "m4p_pending_fails", registryOf = registry,
+        failure = (_, _) => if (failures.getAndDecrement() > 0) Some(new IllegalStateException("the store refuses")) else None)
+      awaitAssert(linesOf(supervisor, note) mustBe Some(NoteLines("note", Vector("one"))), 10.seconds)
+      node.stop()
+    }
+
+    Scenario("F388 a rebuild asked for while the active build catches up is done once a new build ended the catch-up") {
+      val (held, build, asker) = (new HeldSweep(mpjsons, typesNamesState), new java.util.concurrent.CountDownLatch(1), TestProbe())
+      val (node, supervisor, note) = builtDuringCatchUp("m4p-caught", "m4p_caught", held, build, asker)()
+      build.countDown()
+      asker.expectMsg(60.seconds, AggregatesRebuilt(RebuildTarget.OneAggregate(note), 1))
+      switchedTo(supervisor, 2)
+      linesOf(supervisor, note) mustBe Some(NoteLines("note", Vector("one")))
+      held.goOn.countDown()
+      node.stop()
+    }
+
+    Scenario("F388 a rebuild asked for while the active build catches up is done once the catch-up ended beside a new build") {
+      val (held, build, asker) = (new HeldSweep(mpjsons, typesNamesState), new java.util.concurrent.CountDownLatch(1), TestProbe())
+      val (node, supervisor, note) = builtDuringCatchUp("m4p-swept", "m4p_swept", held, build, asker)()
+      asker.expectNoMessage(500.millis)
+      held.goOn.countDown()
+      asker.expectMsg(20.seconds, AggregatesRebuilt(RebuildTarget.OneAggregate(note), 1))
+      builds(supervisor).building.map(_.number) mustBe Some(2)
+      build.countDown()
+      switchedTo(supervisor, 2)
+      node.stop()
+    }
+
+    Scenario("F392 a catch-up keeps its turn while a new build runs beside it") {
+      val (held, build, asker) = (new HeldSweep(mpjsons, typesNamesState), new java.util.concurrent.CountDownLatch(1), TestProbe())
+      var other: ActorRef = null
+      val (node, supervisor, _) = builtDuringCatchUp("m4p-turn-kept", "m4p_turn_kept", held, build, asker, repairsAtOnce = 1) { projections =>
+        other = notesProjection(projections, "m4p-turn-other", 1, "m4p_turn_other")
+        Seq(other)
+      }
+      switchedTo(other, 1)
+      val (wide, second) = (RebuildTarget.OneSpace(SpaceId(91)), TestProbe())
+      second.send(other, RebuildAggregates(wide))
+      second.expectNoMessage(1.second)
+      builds(other).activeWork mustBe Some(ActiveWork.RebuildingPart(wide, 0, None, waitsTurn = true))
+      held.goOn.countDown()
+      second.expectMsgType[AggregatesRebuilt](20.seconds)
+      build.countDown()
+      switchedTo(supervisor, 2)
+      node.stop()
+    }
+
+    Scenario("F389 a build replaced while it cleared an aggregate leaves no rebuild behind that others wait for") {
+      Given("a rebuild in version 1, which a stop interrupted, and version 2, which is built beside it")
+      var v1: ActorRef = null
+      val first = new Node()(projections => { v1 = notesProjection(projections, "m4p-late-reset", 1, "m4p_late_reset"); Seq(v1) })
+      val (note, other) = (first.create("note", "one"), first.create("other", "two"))
+      switchedTo(v1, 1)
+      first.stop()
+      registry.setPendingTarget("m4p-late-reset", Some("aggregate:" + note.asLong))
+      val switched = new java.util.concurrent.CountDownLatch(1)
+      var v2: ActorRef = null
+      val second = new Node()(projections => {
+        v2 = projections.start[ManagedNotes]("m4p-late-reset", 2, "m4p-late-reset-" + systems) { build =>
+          new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](build.documentStore("m4p_late_reset"), mpjsons, new NoopDocumentStoreCache),
+            shout = false, resetFailure = _ => if (build.number == 1) {
+              switched.await(60, java.util.concurrent.TimeUnit.SECONDS)
+              Some(new IllegalStateException("the store refuses"))
+            } else None)
+        }
+        Seq(v2)
+      })
+      switchedTo(v2, 2)
+      When("the reset fails in version 1 once version 2 serves")
+      switched.countDown()
+      Then("version 2 does what it is asked, and nothing is left to do")
+      v2.askFor[AggregatesRebuilt](RebuildAggregates(RebuildTarget.OneAggregate(other)), 10.seconds).aggregates mustBe 1
+      builds(v2).activeWork mustBe None
+      registry.projection("m4p-late-reset").flatMap(_.pendingTarget) mustBe None
+      second.stop()
+    }
+
+    Scenario("F389 a first build that switches in while an aggregate of it is rebuilt goes on with that rebuild") {
+      Given("a first build and the rebuild of a note, both interrupted by a stop")
+      val table = "m4p_first_part"
+      val writer = new Node()(_ => Nil)
+      val note = writer.create("note", "one")
+      (1 to 20).foreach(i => writer.create("filler " + i))
+      writer.stop()
+      var supervisor: ActorRef = null
+      val first = new Node(settings = BuilderSettings(pageSize = 1, chunkEvents = 1))(projections => {
+        supervisor = notesProjection(projections, "m4p-first-part", 1, table, buildDelayMillis = 20); Seq(supervisor)
+      })
+      awaitAssert(builds(supervisor).building.map(_.number) mustBe Some(1), 10.seconds)
+      first.stop()
+      registry.setPendingTarget("m4p-first-part", Some("aggregate:" + note.asLong))
+
+      When("the build switches in while the note's builder has read nothing yet")
+      val goOn = new java.util.concurrent.CountDownLatch(1)
+      val second = new Node(storeOf = new WaitingForStale(mpjsons, typesNamesState, goOn))(projections => {
+        supervisor = notesProjection(projections, "m4p-first-part", 1, table); Seq(supervisor)
+      })
+      switchedTo(supervisor, 1)
+      builds(supervisor).activeWork mustBe Some(ActiveWork.RebuildingPart(RebuildTarget.OneAggregate(note), 0, None))
+      goOn.countDown()
+
+      Then("the note is there once it is done")
+      awaitAssert(builds(supervisor).activeWork mustBe None, 15.seconds)
+      linesOf(supervisor, note) mustBe Some(NoteLines("note", Vector("one")))
+      second.stop()
+    }
+
+    Scenario("F390 a rebuild that cannot be done lets the others past it, and a new build does away with it") {
+      var refused = Option.empty[RebuildTarget]
+      val (node, supervisor, note, other) = damagedWithPending("m4p-never", "m4p_never", registryOf = registry, failure = (_, target) => {
+        if (refused.isEmpty) refused = Some(target) // the one that a stop interrupted, which comes first
+        if (refused.contains(target)) Some(new IllegalStateException("the store refuses")) else None
+      })
+      supervisor.askFor[AggregatesRebuilt](RebuildAggregates(RebuildTarget.OneAggregate(other)), 10.seconds).aggregates mustBe 1
+      linesOf(supervisor, other) mustBe Some(NoteLines("other", Vector("two")))
+      awaitAssert(builds(supervisor).activeWork must matchPattern { case Some(ActiveWork.RebuildingPart(RebuildTarget.OneAggregate(`note`), 0, Some(_), _)) => }, 5.seconds)
+      linesOf(supervisor, note).map(_.title) mustBe Some("damaged")
+
+      supervisor.askFor[RebuildStarted](RebuildProjection, 5.seconds) mustBe RebuildStarted(2)
+      switchedTo(supervisor, 2)
+      builds(supervisor).activeWork mustBe None
+      registry.projection("m4p-never").flatMap(_.pendingTarget) mustBe None
+      linesOf(supervisor, note) mustBe Some(NoteLines("note", Vector("one")))
+      node.stop()
+    }
+
+    Scenario("F393 a rebuild accepted while the registry cannot be read is done though the projection's instance stops") {
+      val unreadable = new UnreadableRegistry
+      val stops = new java.util.concurrent.atomic.AtomicInteger(1)
+      val (node, supervisor, note, other) = damagedWithPending("m4p-kept-jobs", "m4p_kept_jobs", registryOf = unreadable, failure = (instance, _) => {
+        if (stops.getAndDecrement() > 0) { unreadable.unreadable = false; system.stop(instance) }
+        None
+      })
+      supervisor.askFor[RebuildRefused](RebuildAggregates(RebuildTarget.OneAggregate(other)), 10.seconds).reason must include("runs again")
+      awaitAssert(linesOf(supervisor, other) mustBe Some(NoteLines("other", Vector("two"))), 10.seconds)
+      awaitAssert(linesOf(supervisor, note) mustBe Some(NoteLines("note", Vector("one"))), 10.seconds)
+      node.stop()
+    }
+
+    Scenario("F394 a build whose start committed, its answer lost, is the one built when it is asked for again") {
+      val lossy = new StartAnswerLostRegistry
+      var supervisor: ActorRef = null
+      val node = new Node(registryOf = lossy)(projections => { supervisor = notesProjection(projections, "m4p-start-lost", 1, "m4p_start_lost"); Seq(supervisor) })
+      switchedTo(supervisor, 1)
+      lossy.lose.set(true)
+      val asker = TestProbe()
+      asker.send(supervisor, RebuildProjection)
+      asker.expectMsgType[org.apache.pekko.actor.Status.Failure](10.seconds)
+      supervisor.askFor[RebuildStarted](RebuildProjection, 5.seconds) mustBe RebuildStarted(2)
+      switchedTo(supervisor, 2)
+      node.stop()
+    }
+
     Scenario("a targeted rebuild of one organization rebuilds its aggregates only, after the space backfill (F49)") {
       Given("notes of two organizations, stored before aggregates had a space")
       var supervisor: ActorRef = null
@@ -1121,6 +1649,72 @@ class ProjectionsSpec extends CommonSpec {
       node.stop()
     }
 
+    Scenario("B4 wide rebuilds in place wait for their turn among the projections; the rebuild of one aggregate does not") {
+      val cleared = new java.util.concurrent.CountDownLatch(1)
+      var (a, b): (ActorRef, ActorRef) = (null, null)
+      def projection(projections: Projections, name: String, table: String, clearing: () => Unit): ActorRef =
+        projections.start[ManagedNotes](name, 1, name + "-" + systems) { build =>
+          new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](build.documentStore(table), mpjsons, new NoopDocumentStoreCache), shout = false,
+            resetFailure = _ => { clearing(); None })
+        }
+      val node = new Node(repairsAtOnce = 1)(projections => {
+        a = projection(projections, "m4p-wide-a", "m4p_wide_a", () => cleared.await(20, java.util.concurrent.TimeUnit.SECONDS): Unit)
+        b = projection(projections, "m4p-wide-b", "m4p_wide_b", () => ())
+        Seq(a, b)
+      })
+      val note = node.createIn(81, "a", "x")
+      Seq(a, b).foreach(switchedTo(_, 1))
+      Seq(a, b).foreach(p => awaitAssert(linesOf(p, note) mustBe Some(NoteLines("a", Vector("x"))), 10.seconds))
+
+      When("one projection rebuilds an organization, and another is asked to")
+      val (first, second) = (TestProbe(), TestProbe())
+      val wide = RebuildTarget.OneSpace(SpaceId(81))
+      first.send(a, RebuildAggregates(wide))
+      awaitAssert(builds(a).activeWork mustBe Some(ActiveWork.RebuildingPart(wide, 0, None)), 5.seconds)
+      second.send(b, RebuildAggregates(wide))
+
+      Then("the second waits, says so, and serves what it has; one aggregate is rebuilt at once")
+      awaitAssert(builds(b).activeWork mustBe Some(ActiveWork.RebuildingPart(wide, 0, None, waitsTurn = true)), 5.seconds)
+      linesOf(b, note) mustBe Some(NoteLines("a", Vector("x")))
+      b.askFor[AggregatesRebuilt](RebuildAggregates(RebuildTarget.OneAggregate(note)), 5.seconds).aggregates mustBe 1
+      second.expectNoMessage(200.millis)
+
+      And("it has its turn once the first ended")
+      cleared.countDown()
+      first.expectMsg(10.seconds, AggregatesRebuilt(wide, 1))
+      second.expectMsg(10.seconds, AggregatesRebuilt(wide, 1))
+      Seq(a, b).foreach(p => builds(p).activeWork mustBe None)
+      Seq(a, b).foreach(p => linesOf(p, note) mustBe Some(NoteLines("a", Vector("x"))))
+      node.stop()
+    }
+
+    Scenario("F373 wide work that fails gives its turn to another projection until it is tried again") {
+      val failing = new java.util.concurrent.atomic.AtomicBoolean(true)
+      var (a, b): (ActorRef, ActorRef) = (null, null)
+      def projection(projections: Projections, name: String, table: String, failure: () => Option[Throwable]): ActorRef =
+        projections.start[ManagedNotes](name, 1, name + "-" + systems) { build =>
+          new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](build.documentStore(table), mpjsons, new NoopDocumentStoreCache), shout = false, resetFailure = _ => failure())
+        }
+      val node = new Node(repairsAtOnce = 1)(projections => {
+        a = projection(projections, "m4p-give-a", "m4p_give_a", () => if (failing.get()) Some(new java.sql.SQLException("connection reset", "08006")) else None)
+        b = projection(projections, "m4p-give-b", "m4p_give_b", () => None)
+        Seq(a, b)
+      })
+      val note = node.createIn(82, "a", "x")
+      Seq(a, b).foreach(switchedTo(_, 1))
+      Seq(a, b).foreach(p => awaitAssert(linesOf(p, note) mustBe Some(NoteLines("a", Vector("x"))), 10.seconds))
+      val (first, second) = (TestProbe(), TestProbe())
+      val wide = RebuildTarget.OneSpace(SpaceId(82))
+      first.send(a, RebuildAggregates(wide))
+      awaitAssert(builds(a).activeWork must matchPattern { case Some(ActiveWork.RebuildingPart(_, 0, Some(_), _)) => }, 5.seconds)
+
+      second.send(b, RebuildAggregates(wide))
+      second.expectMsg(10.seconds, AggregatesRebuilt(wide, 1))
+      failing.set(false)
+      first.expectMsg(10.seconds, AggregatesRebuilt(wide, 1))
+      node.stop()
+    }
+
     Scenario("a projection that does not clear for a targeted rebuild refuses it") {
       var events: ActorRef = null
       val node = new Node()(projections => {
@@ -1134,6 +1728,132 @@ class ProjectionsSpec extends CommonSpec {
 
       events.askFor[RebuildRefused](RebuildAggregates(RebuildTarget.OneAggregate(note))).reason must include("clearForRebuild")
       registry.projection("m4p-no-target").flatMap(_.pendingTarget) mustBe None
+      node.stop()
+    }
+
+    Scenario("O1 a build that waits for its turn, one without a context, and one the registry no longer has each say so") {
+      Given("two projections and one build at a time, and one whose aggregates' context the application does not give")
+      val slow = new java.util.concurrent.atomic.AtomicReference[Seq[ActorRef]]()
+      val node = new Node(settings = BuilderSettings(pageSize = 1, chunkEvents = 1), buildsAtOnce = 1)(projections => {
+        val started = Seq("m4p-turn-a", "m4p-turn-b").map(name => notesProjection(projections, name, 1, name.replace('-', '_'), buildDelayMillis = 10))
+        slow.set(started)
+        started
+      })
+      (1 to 30).foreach(i => node.create("turn " + i))
+
+      Then("the second one waits for its turn while the first is built")
+      awaitAssert(slow.get().map(builds(_).waitsFor) must contain (Some(BuildWait.Turn)), 20.seconds, 5.millis)
+      slow.get().foreach(switchedTo(_, 1))
+      slow.get().foreach(builds(_).waitsFor mustBe None)
+      node.stop()
+
+      var lacking: ActorRef = null
+      val without = new Node(contexts = Some(Nil))(projections => { lacking = notesProjection(projections, "m4p-no-context", 1, "m4p_no_context"); Seq(lacking) })
+      awaitAssert(builds(lacking).waitsFor mustBe Some(BuildWait.MissingContext(Seq(AggregateType.of[BuildNote].typeName))), 10.seconds)
+      without.stop()
+
+      var foreign: ActorRef = null
+      val taken = new PostgresProjectionRegistry { override def switch(name: String, build: Int): Boolean = { abandon(name, build); false } }
+      val changed = new Node(registryOf = taken)(projections => { foreign = notesProjection(projections, "m4p-taken", 1, "m4p_taken"); Seq(foreign) })
+      awaitAssert(builds(foreign).waitsFor mustBe Some(BuildWait.ChangedRegistry), 20.seconds)
+      changed.stop()
+    }
+
+    Scenario("O4 the plan names what the next start builds, and why; each build that finished is kept with its numbers") {
+      Given("a projection of the notes' states and one of their events, built and serving")
+      val (states, events) = (ProjectionCode("m4p-planned", 1), ProjectionCode("m4p-planned-events", 1))
+      def plan(context: Int, code: ProjectionCode*) = UpdatePlan.read(code, Map(AggregateType.of[BuildNote].typeName -> context))
+      plan(1, states, events).map(p => (p.name, p.reason, p.records, p.last)) mustBe
+        Seq((states.name, BuildReason.First, None, None), (events.name, BuildReason.First, None, None))
+      def start(version: Int, context: AggregateContext[BuildNote]): (Node, Seq[ActorRef]) = {
+        var started = Seq.empty[ActorRef]
+        val node = new Node(context)(projections => {
+          started = Seq(notesProjection(projections, states.name, version, "m4p_planned"),
+            projections.start[ManagedNoteEvents](events.name, 1, events.name + "-" + systems) { build =>
+              new ManagedNoteEvents(subscriptions, new PostgresDocumentStore[NoteLog](build.documentStore("m4p_planned_events"), mpjsons, new NoopDocumentStoreCache))
+            })
+          started
+        })
+        (node, started)
+      }
+      val (first, built) = start(1, new BuildNoteContext)
+      first.create("planned", "one")
+      built.foreach(switchedTo(_, 1))
+      first.stop()
+
+      Then("the same code builds nothing")
+      plan(1, states, events) mustBe empty
+      And("a later version of the one is planned with its records, its room and the build before it")
+      val later = plan(1, states.copy(version = 2), events).head
+      (later.name, later.version, later.reason) mustBe ((states.name, 2, BuildReason.OtherVersion(1)))
+      later.records.get must be >= 1L
+      later.bytes must be > 0L
+      later.last.map(l => (l.build, l.fromVersion, l.version, l.skipped)) mustBe Some((1, None, 1, 0))
+      later.last.get.records must be <= later.records.get
+      And("a changed context builds what receives its states, and only that")
+      plan(2, states, events).map(p => (p.name, p.reason)) mustBe Seq((states.name, BuildReason.ChangedContexts(Seq(AggregateType.of[BuildNote].typeName), certain = true)))
+
+      When("the code of that plan starts")
+      val recording = new RecordingMetrics
+      ReactiveMetrics(system).use(recording)
+      val (second, again) = start(1, new BuildNoteContextV2)
+      switchedTo(again.head, 2)
+      Then("it builds what the plan said")
+      builds(again.last).active.map(_.number) mustBe Some(1)
+      registry.history(states.name).map(b => (b.build, b.fromVersion, b.version)) mustBe Seq((2, Some(1), 1), (1, None, 1))
+      registry.history(states.name).foreach { b =>
+        b.workedMillis must be > 0L
+        b.bytes must be > 0L
+        b.finished.isBefore(b.started) mustBe false
+      }
+      And("each phase of the build is measured, and the bus's levels name the projection, not the instance of a build (F335)")
+      Seq("Bulk", "GoingLive", "Reconciling").foreach(phase =>
+        recording.timed("reactivecqrs.build.phase", Map("projection" -> states.name, "phase" -> phase)).size mustBe 1)
+      awaitAssert(recording.gauged("reactivecqrs.bus.behind", Map("subscriber" -> Singletons.nameOf(again.head.path))) mustBe Seq(0L), 10.seconds)
+      ReactiveMetrics(system).use(Metrics.NoOp)
+      second.stop()
+    }
+
+    Scenario("B5, O1 queries are answered while a retired build's table cannot be dropped, which is said and done again") {
+      Given("a projection that serves, whose table another session reads in a transaction that stays open")
+      var supervisor: ActorRef = null
+      val node = new Node()(projections => { supervisor = notesProjection(projections, "m4p-locked", 1, "m4p_locked"); Seq(supervisor) })
+      val note = node.create("locked", "one")
+      switchedTo(supervisor, 1)
+      awaitAssert(linesOf(supervisor, note).isDefined mustBe true, 10.seconds)
+      val session = ConnectionPool.borrow()
+      session.setAutoCommit(false)
+      session.createStatement().executeQuery("SELECT count(*) FROM projection_m4p_locked_v1")
+
+      When("it is built again")
+      supervisor.askFor[RebuildStarted](RebuildProjection, 5.seconds) mustBe RebuildStarted(2)
+      switchedTo(supervisor, 2)
+
+      Then("the new build answers at once while the old one's table waits for the lock")
+      val slowest = (1 to 60).map { _ =>
+        val start = System.nanoTime()
+        linesOf(supervisor, note) mustBe Some(NoteLines("locked", Vector("one")))
+        Thread.sleep(50)
+        (System.nanoTime() - start) / 1000000 - 50
+      }.max
+      slowest must be < 1000L // the lock is waited for 2 s at a time
+      And("the table that stays is said, with the reason")
+      awaitAssert(builds(supervisor).notDropped match {
+        case Seq(NotDropped(Some(1), objects, bytes, StaysBecause.DropFailed(_, kind), _)) =>
+          objects must contain ("projection_m4p_locked_v1")
+          bytes must be > 0L
+          kind mustBe Some("LOCK")
+        case other => fail("not dropped: " + other)
+      }, 10.seconds)
+
+      When("the other session ends its transaction")
+      session.rollback()
+      session.close()
+
+      Then("the table goes")
+      awaitAssert(tableExists("projection_m4p_locked_v1") mustBe false, 20.seconds)
+      awaitAssert(builds(supervisor).notDropped mustBe Nil, 5.seconds)
+      subscriptions.hasSubscriptions("projection:m4p-locked_v1") mustBe false
       node.stop()
     }
 

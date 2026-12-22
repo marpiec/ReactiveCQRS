@@ -298,7 +298,7 @@ the event bus `eventBus`, the user `alice`, and the cart command bus `carts`.
    `initSchema()` creates the `subscriptions` table (the notebook) and `subscription_failures`
    (chapter 9) if they are not there yet.
 
-4. **Start the projection on the blocking dispatcher.**
+4. **Start the projection on the projections' dispatcher.**
 
    <!-- snippet: cart/ReadModelsSpec.scala#start -->
    ```scala
@@ -306,13 +306,14 @@ the event bus `eventBus`, the user `alice`, and the cart command bus `carts`.
    import io.reactivecqrs.core.util.BlockingDispatcher
 
    val cartsList = system.actorOf(
-     Props(new CartsListProjection(subscriptionsState, cartsStore)).withDispatcher(BlockingDispatcher.id),
+     Props(new CartsListProjection(subscriptionsState, cartsStore)).withDispatcher(BlockingDispatcher.projections),
      "CartsList")
    ```
 
-   A projection talks to PostgreSQL on its own thread. `BlockingDispatcher.id`, that is
-   `reactivecqrs.blocking-dispatcher` (32 threads unless you configure it otherwise), is the pool the
-   library keeps for that kind of work, so the rest of your system never waits behind a slow query.
+   A projection talks to PostgreSQL on its own thread. `BlockingDispatcher.projections`, that is
+   `reactivecqrs.projection-dispatcher` (16 threads unless you configure it otherwise), is the pool the
+   library keeps for projections. Commands have a pool of their own, so neither they nor the rest of
+   your system wait behind a slow query.
 
 5. **Put it on the event bus's list of subscribers.** In chapter 4 the host told the bus who its
    subscribers are with `RegisterSubscribers`. The projection goes on that list, together with
@@ -333,8 +334,8 @@ the event bus `eventBus`, the user `alice`, and the cart command bus `carts`.
 
 > **Warning:** start a projection on the default dispatcher and it still works, but it logs a
 > warning at start ("runs its listener transactions on the default dispatcher; create it with
-> Props(...).withDispatcher(BlockingDispatcher.id)"), and every query and transaction it runs holds
-> up the threads the rest of Pekko needs. Always add `.withDispatcher(BlockingDispatcher.id)`.
+> Props(...).withDispatcher(BlockingDispatcher.projections)"), and every query and transaction it runs holds
+> up the threads the rest of Pekko needs. Always add `.withDispatcher(BlockingDispatcher.projections)`.
 
 > **Warning:** a projection started this way keeps its notebook under its **class name** (for
 > example `com.example.CartsListProjection`), not under `projectionName`. Rename or move the class
@@ -607,7 +608,7 @@ intermediate version in the same transaction. Use `afterCommit` for external eff
   `projection_<name>` with a `space_id` column, `MemoryDocumentStore` for tests.
 - A listener runs in a **transaction** that also records the projection's progress; pass it to the
   store and never commit it yourself.
-- Start a projection with `Props(...).withDispatcher(BlockingDispatcher.id)` and put it on the
+- Start a projection with `Props(...).withDispatcher(BlockingDispatcher.projections)` and put it on the
   bus's `RegisterSubscribers` list.
 - **Delayed queries** (`delayIfNotAvailable` and friends) let people read their own writes.
 

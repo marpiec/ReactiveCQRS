@@ -41,7 +41,7 @@ Exactly as in [chapter 2](02-setting-up.md): the connection pool first,
 ```scala
 Class.forName("org.postgresql.Driver")
 ConnectionPool.singleton("jdbc:postgresql://localhost:5432/reactivecqrs", "reactivecqrs", "reactivecqrs",
-  ConnectionPoolSettings(initialSize = 5, maxSize = 32, connectionTimeoutMillis = 3000L))
+  ConnectionPoolSettings(initialSize = 5, maxSize = 64, connectionTimeoutMillis = 3000L))
 ```
 
 then the tables:
@@ -314,7 +314,7 @@ object FirstProgram {
   def main(args: Array[String]): Unit = {
     Class.forName("org.postgresql.Driver")
     ConnectionPool.singleton("jdbc:postgresql://localhost:5432/reactivecqrs", "reactivecqrs", "reactivecqrs",
-      ConnectionPoolSettings(initialSize = 5, maxSize = 32, connectionTimeoutMillis = 3000L))
+      ConnectionPoolSettings(initialSize = 5, maxSize = 64, connectionTimeoutMillis = 3000L))
     val system = ActorSystem("shop")
     try run(system)
     finally {

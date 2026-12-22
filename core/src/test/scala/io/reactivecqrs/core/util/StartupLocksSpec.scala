@@ -49,19 +49,34 @@ class StartupLocksSpec extends CommonSpec {
     SQL(s"LOCK TABLE $table IN ROW EXCLUSIVE MODE").execute.apply()
   }).isSuccess
 
-  Feature("F272 the pool against the blocking dispatcher") {
-    Scenario("a system whose blocking dispatcher has more threads than the pool has connections warns, once") {
-      val threads = ConnectionPool.get().settings.maxSize + 1
+  Feature("F272 the pool against the dispatchers") {
+    Scenario("a system whose dispatchers have more threads together than the pool has connections warns, once") {
+      // Of the blocking dispatcher alone; the projections' and the builds' have threads too (A6).
+      val threads = ConnectionPool.get().settings.maxSize - 10
       val larger = ActorSystem("larger-dispatcher", ConfigFactory.parseString(
         "reactivecqrs.blocking-dispatcher.thread-pool-executor.fixed-pool-size = " + threads).withFallback(system.settings.config))
       val capture = new LogCapture(larger)
       try {
         BlockingDispatcher(larger)
         BlockingDispatcher(larger)
-        capture.containing("threads: under load, work waits for a connection") must have size 1
+        capture.containing("threads may each want one: " + threads + " of the blocking dispatcher") must have size 1
       } finally {
         capture.close()
         TestKit.shutdownActorSystem(larger)
+      }
+    }
+
+    Scenario("the threads that read aggregates for builds count too") {
+      val fits = ActorSystem("fitting-dispatchers", system.settings.config)
+      val capture = new LogCapture(fits)
+      try {
+        BlockingDispatcher.checkPool(fits)
+        capture.containing("may each want one") mustBe empty
+        BlockingDispatcher.checkPool(fits, ConnectionPool.get().settings.maxSize)
+        capture.containing("that read aggregates for builds") must have size 1
+      } finally {
+        capture.close()
+        TestKit.shutdownActorSystem(fits)
       }
     }
   }

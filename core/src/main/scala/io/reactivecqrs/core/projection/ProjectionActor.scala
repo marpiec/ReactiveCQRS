@@ -6,11 +6,11 @@ import java.util.concurrent.{ExecutorService, Executors, TimeUnit}
 import org.apache.pekko.actor.{Actor, ActorRef, Cancellable, Status}
 import io.reactivecqrs.api.id.{AggregateId, SpaceId}
 import io.reactivecqrs.api._
-import io.reactivecqrs.core.delivery.{CannotRestore, NothingToRepublish, SequenceGate}
+import io.reactivecqrs.core.delivery.{CannotRestore, DeliveryContent, DeliveryContents, NothingToRepublish, SequenceGate}
 import io.reactivecqrs.core.delivery.SequenceGate.{AlreadyApplied, Apply, Gap}
 import io.reactivecqrs.core.eventbus.EventsBusActor._
-import io.reactivecqrs.core.metrics.ReactiveMetrics
-import io.reactivecqrs.core.util.{Backoff, MyActorLogging}
+import io.reactivecqrs.core.metrics.{Metrics, ReactiveMetrics}
+import io.reactivecqrs.core.util.{Backoff, BlockingDispatcher, DatabaseFailure, MyActorLogging}
 import org.slf4j.Logger
 import scalikejdbc.DBSession
 
@@ -46,9 +46,13 @@ case object GetProjectionStatus
 /** `retrying`: aggregates whose listener failed and is retried now; `waitingForGap`: aggregates waiting for missing
   * versions to be re-published. An answer stays small enough for another node (F228): `failures` holds the first 100,
   * oldest first, each error cut to 500 characters, and `failuresTotal` counts them all; the lists of aggregates hold at
-  * most 1 000 each. */
+  * most 1 000 each. `waitingForDatabase`: aggregates whose deliveries the database refused for a reason of its own
+  * (F301), tried again until `ProjectionActorOptions.databaseGiveUpAfter`; `databaseFailure` says why. */
 case class ProjectionStatus(projectionName: String, failures: Seq[SubscriptionFailure], retrying: Seq[AggregateId], waitingForGap: Seq[AggregateId],
-                            failuresTotal: Int = 0)
+                            failuresTotal: Int = 0, waitingForDatabase: Seq[AggregateId] = Nil, databaseFailure: Option[DatabaseWait] = None)
+/** Why a projection waits for the database: the `kind` and `text` of the latest `DatabaseFailure` (`OTHER` for one that
+  * has none), what the database said (`error`), since when it refuses the aggregate waiting longest, and how many wait. */
+case class DatabaseWait(kind: String, text: String, error: String, since: Instant, aggregates: Int)
 // D57, D70: a managed projection runs one instance per build, under its supervisor.
 
 /** From the supervisor, before anything else: the name the instance's subscriptions are stored under (its build's). */
@@ -125,7 +129,7 @@ case class ApplyChunk(id: Long, items: Seq[ChunkItem])
   * re-published parts carry). `startsSequence`: nothing before `first` is needed: it is the aggregate's squash event
   * (F98), or the item holds the aggregate's whole state (D62). `unreadable`: the event at `first` cannot be read from
   * the store, so the subscription fails there (D20a) instead of stopping the build (F82). `bytes`: its events' stored
-  * sizes, which bound a chunk (F126); 0 when not known. */
+  * sizes and about its state's, which bound a chunk (F126, B1); 0 when not known. */
 case class ChunkItem(subscriptionType: SubscriptionType, aggregateType: AggregateType, aggregateId: AggregateId,
                      first: AggregateVersion, last: AggregateVersion, events: Seq[EventInfo[Any]], aggregateRoot: Option[Any],
                      startsSequence: Boolean = false, unreadable: Option[String] = None, bytes: Long = 0)
@@ -181,6 +185,8 @@ private[core] object MissingVersions {
 
 /** To the supervisor, from an instance of a build: the aggregate was skipped (CR-4); None for one that is gone. */
 private[core] case class BuildAggregateSkipped(aggregateId: AggregateId, aggregateType: Option[AggregateType])
+/** To the supervisor, from an instance of a build: an operator skipped a record of it, or versions of one (O4). */
+private[core] case object BuildRecordSkipped
 
 
 object ProjectionActorOptions {
@@ -213,6 +219,9 @@ object ProjectionActorOptions {
   *                                 `parallelUpdateProcessing`.
   * @param purgedDropWindow how long deliveries of the aggregates an organization's purge deleted are acknowledged
   *                         without being applied (R17)
+  * @param databaseGiveUpAfter how long an aggregate's deliveries that the database refuses for a reason of its own (no
+  *                            connection, a statement timeout, a lock: `DatabaseFailure`) are tried again before that is
+  *                            recorded as a failure of the aggregate (F301); `GetProjectionStatus` shows them at once
   */
 case class ProjectionActorOptions (groupUpdatesDelayMillis: Long,
                                    minimumDelayVersion: Int,
@@ -225,7 +234,8 @@ case class ProjectionActorOptions (groupUpdatesDelayMillis: Long,
                                    gapGiveUpAfter: FiniteDuration = 10.minutes,
                                    failureRetryInterval: FiniteDuration = 50.millis,
                                    maxBatchesPerTransaction: Int = 100,
-                                   purgedDropWindow: FiniteDuration = 30.minutes) {
+                                   purgedDropWindow: FiniteDuration = 30.minutes,
+                                   databaseGiveUpAfter: FiniteDuration = 1.hour) {
 
   /** These options with `groupUpdatesDelayMillis`. */
   def withGroupUpdatesDelayMillis(millis: Long): ProjectionActorOptions = {
@@ -322,10 +332,26 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   // everything else that runs there.
   if (executor.isEmpty && context.dispatcher == context.system.dispatchers.defaultGlobalDispatcher) {
     log.warning("Projection " + className + " runs its listener transactions on the default dispatcher; create it with " +
-      "Props(...).withDispatcher(BlockingDispatcher.id) (F27)")
+      "Props(...).withDispatcher(BlockingDispatcher.projections) (F27)")
   }
 
-  override def postStop(): Unit = executor.foreach(_.shutdown())
+  // ************** Measures (M1)
+
+  // How long a message waits before this actor takes it: one of its own, sent again some seconds after it was taken, so
+  // at most one waits. A query waits as long, and then for the deliveries grouped before it.
+  private case class MailboxProbe(sentAt: Long)
+  private var nextProbe = probeLater()
+
+  private def probeLater(): Cancellable = context.system.scheduler.scheduleOnce(5.seconds)(self ! MailboxProbe(System.nanoTime()))(context.dispatcher)
+
+  private val system = context.system // also used on a pool's threads (parallel mode)
+  private def metrics: Metrics = ReactiveMetrics(system).metrics
+  private lazy val metricTags = Map("projection" -> projectionName)
+
+  override def postStop(): Unit = {
+    nextProbe.cancel()
+    executor.foreach(_.shutdown())
+  }
 
   protected trait Listener[+AGGREGATE_ROOT]  {
     def aggregateType: AggregateType
@@ -413,7 +439,16 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
       }
   }
 
-  private lazy val handlers: Receive = receiveUpdate orElse receiveQuery
+  private lazy val handlers: Receive = receiveUpdate orElse measured(receiveQuery)
+
+  // The time a query takes of this actor's; what an asynchronous one does after that is not in it.
+  private def measured(queries: Receive): Receive = new Receive {
+    override def isDefinedAt(message: Any): Boolean = queries.isDefinedAt(message)
+    override def apply(message: Any): Unit = {
+      val from = System.nanoTime()
+      try queries(message) finally metrics.time("reactivecqrs.projection.query", metricTags, System.nanoTime() - from)
+    }
+  }
 
   private def validateListeners() = {
     if (listeners.exists(l => l.aggregateType == AggregateType.of[Any] || l.aggregateType == AggregateType.of[scala.Nothing])) {
@@ -446,10 +481,20 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
       receiveDelivery(Key(SubscriptionType.EVENTS, e.aggregateId), e.aggregateType,
         Pending(e.events.map(_.version), e.events.asInstanceOf[Seq[EventInfo[Any]]], None, sender(), e.startsAtSquash))
     case a: AggregateWithType[_] =>
-      receiveDelivery(Key(SubscriptionType.AGGREGATES, a.id), a.aggregateType, Pending(a.events, Seq.empty, a.aggregateRoot, sender(), a.startsAtSquash))
+      receiveDelivery(Key(SubscriptionType.AGGREGATES, a.id), a.aggregateType,
+        Pending(a.events, Seq.empty, a.aggregateRoot, sender(), a.startsAtSquash, storedAt = a.oldestAt))
     case ae: AggregateWithTypeAndEvents[_] =>
       receiveDelivery(Key(SubscriptionType.AGGREGATES_WITH_EVENTS, ae.id), ae.aggregateType,
         Pending(ae.events.map(_.version), ae.events.asInstanceOf[Seq[EventInfo[Any]]], ae.aggregateRoot, sender(), ae.startsAtSquash))
+    case r: DeliveryByReference =>
+      val subscriptionType = r.kind match {
+        case EventsDelivery => SubscriptionType.EVENTS
+        case AggregatesDelivery => SubscriptionType.AGGREGATES
+        case AggregatesWithEventsDelivery => SubscriptionType.AGGREGATES_WITH_EVENTS
+      }
+      receiveDelivery(Key(subscriptionType, r.aggregateId), r.aggregateType, Pending((r.from.asInt to r.to.asInt).map(AggregateVersion(_)), Seq.empty, None,
+        sender(), r.startsAtSquash, storedAt = r.oldestAt, reference = true))
+    case read: ContentsRead => contentsRead(read)
     case chunk: ApplyChunk => applyChunk(chunk, sender())
     case BindSubscriber(subscriber) => boundSubscriber = Some(subscriber)
     case ConnectedTo(bus) =>
@@ -476,6 +521,7 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
       val reset = aggregateIds.toSet
       forget(reset) // the builder gives their events again
       purged = purged.without(reset)
+      resetIds = resetIds.adding(aggregateIds, System.nanoTime(), ResetWindow)
       sender() ! ResetForRebuildDone(aggregateIds.size)
     case PurgeCheck(_) =>
       sender() ! PurgeCheckAnswer(projectionName, if (clearsForRebuild) None else Some("projection " + projectionName + " does not implement clearForRebuild"))
@@ -524,13 +570,19 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
     case FlushGroup =>
       flushRequested = false
       flushGroup()
+    case MailboxProbe(sentAt) =>
+      metrics.time("reactivecqrs.projection.mailbox", metricTags, System.nanoTime() - sentAt)
+      nextProbe = probeLater()
     case GetProjectionStatus => sender() ! status
     case RetryFailedSubscription(aggregateId) => sender() ! FailedSubscriptionsHandled(aggregateId, retryFailures(aggregateId))
     case RetryAllFailedSubscriptions =>
       val count = failed.size
       retryRateLimited(failed.keys.toVector)
       sender() ! FailedSubscriptionsRetried(count)
-    case SkipFailedVersion(aggregateId, pastMissing) => sender() ! FailedSubscriptionsHandled(aggregateId, skipFailedVersions(aggregateId, pastMissing))
+    case SkipFailedVersion(aggregateId, pastMissing) =>
+      val skipped = skipFailedVersions(aggregateId, pastMissing)
+      if (skipped > 0 && boundSubscriber.isDefined) context.parent ! BuildRecordSkipped
+      sender() ! FailedSubscriptionsHandled(aggregateId, skipped)
     case SkipAggregateUpTo(aggregateId, aggregateType, upTo) => sender() ! skipAggregate(aggregateId, aggregateType, upTo)
     case SkipAggregate(_) => sender() ! Status.Failure(new IllegalArgumentException("SkipAggregate goes to a managed projection's supervisor, which " +
       "reads the aggregate's version from the store; projection " + projectionName + " is not managed"))
@@ -557,24 +609,29 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   }
 
   /** A delivery waiting in its queue: its versions, its events (none for state-only listeners), the state after its
-    * last version, and the bus (or builder) to answer. `startsAtSquash`: see `SequenceGate` (F98). */
+    * last version, and the bus (or builder) to answer. `startsAtSquash`: see `SequenceGate` (F98). `storedAt`: when its
+    * first event was, for a delivery without events. `reference`: it came with its versions only (F365), and what its
+    * listener takes, or its state, is still to be read from the store. */
   private case class Pending(versions: Seq[AggregateVersion], events: Seq[EventInfo[Any]], aggregateRoot: Option[Any],
-                             respondTo: ActorRef, startsAtSquash: Boolean, fromBuilder: Boolean = false) {
+                             respondTo: ActorRef, startsAtSquash: Boolean, fromBuilder: Boolean = false, storedAt: Option[Instant] = None,
+                             reference: Boolean = false) {
     def first: AggregateVersion = versions.head
     def last: AggregateVersion = versions.last
   }
 
   /** Versions `from` to `to`, gathered from one or more deliveries (`parts`), applied in one transaction; `covered` are
-    * deliveries whose versions all lie in the batch. All of them are acknowledged once the batch is applied. */
+    * deliveries whose versions all lie in the batch. All of them are acknowledged once the batch is applied. `history`:
+    * the versions are below a live delivery of an aggregate whose history the subscription gets from the owner (F259,
+    * F302, `historyBelow`); a delivery that goes on past them is cut, and is neither in `parts` nor in `covered`. */
   private case class Batch(aggregateType: AggregateType, applied: AggregateVersion, from: AggregateVersion, to: AggregateVersion,
                            events: Seq[EventInfo[Any]], aggregateRoot: Option[Any], parts: Seq[Pending], covered: Seq[Pending],
                            history: Boolean = false) {
     def deliveries: Seq[Pending] = parts ++ covered
-    /** Every delivery came from a builder (a chunk's batch has none), or the batch fills, from the owner, the history
-      * below a live delivery of an aggregate the subscription had nothing of (F259): the events are history. The owner
-      * re-publishes up to its version, so such a batch may hold the live versions too: they are applied as history as
-      * well (no push for them), and what follows is live. */
+    /** Every delivery came from a builder (a chunk's batch has none), or the batch is history from the owner: the events
+      * are applied as a rebuild applies them. */
     def fromBuilder: Boolean = history || deliveries.forall(_.fromBuilder)
+    /** When its oldest event was stored. */
+    def storedAt: Option[Instant] = events.headOption.map(_.timestamp).orElse(parts.headOption.flatMap(_.storedAt))
   }
 
   private sealed trait DrainReason
@@ -600,14 +657,41 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
     var gapRequests = 0     // requests for the current gap
     var gapSince = 0L       // System.nanoTime when the current gap was found
     var retryOf: Option[SubscriptionFailure] = None
-    var liveFrom: Option[AggregateVersion] = None // F259: the first version delivered live after nothing was applied
+    var refused: Option[Refused] = None // by the database, since its last batch that was applied or failed by itself
     def idle: Boolean = pending.isEmpty && !processing && scheduled.isEmpty && gapRequestedFrom.isEmpty && retryOf.isEmpty
+  }
+
+  /** F301: the database refuses a queue's work, for a reason of its own: `since` and `sinceNanos`, when it began; again
+    * from the first refusal of the work itself (`tried`), and from the first that may be for its own statements (`alone`),
+    * as what was refused before it says nothing about the work (F377). `kind`: `None` for a failure to read the applied version that is none of the known kinds. `alone`: the reason may be
+    * this queue's own statements, so its batch goes alone; `triedAt`, when it last did. */
+  private case class Refused(kind: Option[DatabaseFailure], error: String, since: Instant, sinceNanos: Long, tried: Boolean, alone: Boolean, triedAt: Long)
+
+  /** Notes the refusal. `tried`: it was the queue's own work that was refused, not another's before it. */
+  private def refusedBy(queue: Queue, e: Throwable, tried: Boolean): Refused = {
+    val now = System.nanoTime()
+    val kind = DatabaseFailure.of(e)
+    val own = tried && kind.exists(!_.everything)
+    val before = queue.refused.filter(r => (r.tried || !tried) && (r.alone || !own))
+    val first = before.getOrElse(Refused(kind, "", Instant.now, now, tried, alone = false, now))
+    val refused = first.copy(kind = kind, error = Errors.describe(e), alone = first.alone || own, triedAt = if (tried) now else first.triedAt)
+    queue.refused = Some(refused)
+    refused
   }
 
   private val queues = mutable.HashMap[Key, Queue]()
   private val failed = mutable.LinkedHashMap[Key, SubscriptionFailure]()
   private var failuresToRetry = Vector[Key]()
   private var purged = PurgedIds.empty // R17
+  // F259, F302: the first version delivered live to a subscription that then has nothing of the aggregate and gets its
+  // history from the owner: what lies below is history, applied as a rebuild applies it. That is so for an aggregate this
+  // instance reset (`resetIds`), and for old events of a projection that was added when they were delivered already. It is
+  // not so where an event only overtook the one before it (two nodes), nor for a failure retried at the first version:
+  // those versions were never applied, so their side effects are still to come. Kept until the history is applied, also
+  // while the subscription is failed.
+  private val historyBelow = mutable.HashMap[Key, AggregateVersion]()
+  private var resetIds = PurgedIds.empty
+  private val oldBefore = Instant.now.minus(java.time.Duration.ofHours(1))
   private var eventBus: Option[ActorRef] = None
   private var unchanged = false // F153: ServeUnchanged
   private var failuresLoaded = false
@@ -650,6 +734,7 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
       if (keepFailures) queue.retryOf.foreach(failure => failed += key -> failure)
     }
     queues --= queues.keys.filter(key => aggregateIds.contains(key.aggregateId))
+    historyBelow --= historyBelow.keys.filter(key => aggregateIds.contains(key.aggregateId))
     if (!keepFailures) failed --= failed.keys.filter(key => aggregateIds.contains(key.aggregateId))
     failuresToRetry = failuresToRetry.filterNot(key => aggregateIds.contains(key.aggregateId))
   }
@@ -677,8 +762,9 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
 
   // F111: a delivery that removes its aggregate is applied even while the projection is built: a permanent delete takes
   // the aggregate's events out of the store once every subscriber has it, so no builder could deliver it later. A state
-  // listener sees a removal as no state.
+  // listener sees a removal as no state. No removal comes by reference (F365).
   private def removesAggregate(key: Key, delivery: Pending): Boolean = key.subscriptionType match {
+    case _ if delivery.reference => false
     case SubscriptionType.AGGREGATES => delivery.aggregateRoot.isEmpty
     case _ => delivery.events.exists(_.event.isInstanceOf[PermanentDeleteEvent[_]])
   }
@@ -718,6 +804,7 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
     } else Try(appliedVersion(key)) match {
       case Success(applied) => drainFrom(key, queue, applied, gapRecheck)
       case Failure(e) =>
+        refusedBy(queue, e, tried = false)
         log.warning("Projection " + projectionName + " could not read its version of aggregate " + key.aggregateId.asLong + ", trying again: " + Errors.describe(e))
         schedule(key, queue, options.retries.max, RetryBackOff)
     }
@@ -732,26 +819,40 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
     queue.retryOf.filter(_.version <= applied).foreach(clearRetried(key, queue, _))
     var next = applied
     var parts = Vector[(Pending, AggregateVersion)]() // a delivery and the first version it adds
+    var cut = Option.empty[Pending] // F302: the last of `parts`, when it goes on past the history
+    var historyEnds = false // the batch is the history whole; what is live is applied next
     var covered = Vector[Pending]()
     var waiting = Vector[Pending]()
     var gap: Option[AggregateVersion] = None
 
     queue.pending.sortBy(_.first.asInt).foreach { delivery =>
-      if (gap.isDefined) {
+      if (gap.isDefined || historyEnds) {
         waiting :+= delivery
       } else if (delivery.last <= applied) {
         delivery.respondTo ! MessageAck(self, key.aggregateId, delivery.versions, key.kind)
       } else SequenceGate.decide(next, delivery.first, delivery.last, delivery.startsAtSquash) match {
         case AlreadyApplied => covered :+= delivery // all its versions are in this batch
-        case Apply(from, to) =>
-          parts :+= (delivery -> from)
-          next = to
+        case Apply(from, to) => historyBelow.get(key).filter { live =>
+          val first = parts.headOption.getOrElse(delivery -> from)
+          first._2 < live && live <= to && isHistory(key, first)
+        } match {
+          case Some(live) =>
+            historyEnds = true
+            waiting :+= delivery
+            if (from < live) {
+              parts :+= (delivery -> from)
+              cut = Some(delivery)
+              next = AggregateVersion(live.asInt - 1)
+            }
+          case None =>
+            parts :+= (delivery -> from)
+            next = to
+        }
         case Gap(from) =>
           gap = Some(from)
           waiting :+= delivery
-          // F259: a subscription that has nothing of the aggregate (reset for a targeted rebuild, or never had it) gets
-          // its history from the owner: what comes below this delivery is history, applied as a rebuild applies it.
-          if (applied == AggregateVersion.ZERO && !delivery.fromBuilder && queue.liveFrom.isEmpty) queue.liveFrom = Some(delivery.first)
+          if (applied == AggregateVersion.ZERO && !delivery.fromBuilder && queue.retryOf.isEmpty && !historyBelow.contains(key) && mayHaveHistory(key))
+            historyBelow += key -> delivery.first
       }
     }
     queue.pending = waiting
@@ -762,11 +863,16 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
       case None => queue.gapRequestedFrom = None
     }
 
-    if (parts.nonEmpty) {
+    val unread = contentsMissing(key, parts.map(_._1))
+    if (unread.nonEmpty) {
+      queue.pending = parts.map(_._1).filterNot(delivery => cut.exists(_ eq delivery)) ++ covered ++ waiting // the cut one waits too
+      readContents(key, queue, unread, parts.head._2)
+    } else if (parts.nonEmpty) {
       // The batch starts after the applied version, or at a squash event the subscriber never reached (F98).
       val batch = Batch(queue.aggregateType, applied, parts.head._2, next,
-        parts.flatMap { case (delivery, from) => delivery.events.dropWhile(_.version < from) },
-        parts.last._1.aggregateRoot, parts.map(_._1), covered, history = queue.liveFrom.exists(parts.head._2 < _))
+        parts.flatMap { case (delivery, from) => delivery.events.dropWhile(_.version < from).takeWhile(_.version <= next) },
+        parts.last._1.aggregateRoot, parts.map(_._1).filterNot(delivery => cut.exists(_ eq delivery)), covered,
+        history = historyBelow.get(key).exists(parts.head._2 < _) && isHistory(key, parts.head))
       queue.processing = true
       executionContext match {
         case Some(ec) =>
@@ -778,6 +884,77 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
       forgetIfIdle(key, queue)
     }
   }
+
+  // ************** Deliveries by reference (F365)
+
+  /** What a batch lacks of a delivery that came by reference: its events, the state after it, or both. */
+  private case class Unread(delivery: Pending, events: Boolean, state: Boolean)
+  /** `from`: the first version the batch would have applied (F376). */
+  private case class ContentsRead(key: Key, queueId: Int, from: AggregateVersion, outcome: Try[Seq[(Unread, Option[DeliveryContent])]])
+
+  // Its state is read of the last delivery only: a batch gives its listener one state, the last.
+  private def contentsMissing(key: Key, parts: Vector[Pending]): Seq[Unread] = if (!parts.exists(_.reference)) Nil else {
+    parts.filter(_.reference)
+      .map(p => Unread(p, key.subscriptionType != SubscriptionType.AGGREGATES && p.events.isEmpty, key.subscriptionType != SubscriptionType.EVENTS && (p eq parts.last)))
+      .filter(u => u.events || u.state)
+  }
+
+  // Read off this actor's thread, of a few aggregates at a time; the queue applies nothing meanwhile, and takes the
+  // aggregate's later deliveries, which would be a gap without this one.
+  private val ReadsAtOnce = 4
+  private var readsRunning = 0
+  private val readsWaiting = mutable.Queue[() => Unit]()
+
+  private def readContents(key: Key, queue: Queue, unread: Seq[Unread], from: AggregateVersion): Unit = {
+    queue.processing = true
+    val (queueId, aggregateType) = (queue.id, queue.aggregateType)
+    readsWaiting.enqueue(() => Future {
+      val reader = DeliveryContents(system).of(aggregateType)
+      unread.map(u => u -> reader.read(key.aggregateId, u.delivery.first, u.delivery.last, u.events, u.state))
+    }(system.dispatchers.lookup(BlockingDispatcher.projections)).onComplete(read => self ! ContentsRead(key, queueId, from, read))(context.dispatcher))
+    startReads()
+  }
+
+  private def startReads(): Unit = while (readsRunning < ReadsAtOnce && readsWaiting.nonEmpty) {
+    readsRunning += 1
+    readsWaiting.dequeue()()
+  }
+
+  private def contentsRead(read: ContentsRead): Unit = {
+    readsRunning -= 1
+    startReads()
+    queues.get(read.key).filter(_.id == read.queueId).foreach { queue =>
+      queue.processing = false
+      read.outcome match {
+        case Success(contents) =>
+          val (found, gone) = contents.partition(_._2.isDefined)
+          queue.pending = queue.pending.filterNot(p => gone.exists(_._1.delivery eq p)).map(p => found.find(_._1.delivery eq p).fold(p) {
+            case (u, content) => p.copy(events = if (u.events) content.get.events else p.events, aggregateRoot = content.get.aggregateRoot,
+              reference = !u.state && read.key.subscriptionType != SubscriptionType.EVENTS)
+          })
+          // The store has them no more: a squash or a delete came after them. The owner publishes what there is instead, and
+          // the bus waits for them no longer, without an acknowledgement (F379).
+          gone.foreach { case (u, _) => u.delivery.respondTo ! MessageGone(self, read.key.aggregateId, u.delivery.versions, read.key.kind) }
+          gone.headOption.foreach { case (u, _) =>
+            republisher.foreach(_ ! RequestRepublish(self, queue.aggregateType, read.key.aggregateId, u.delivery.first))
+          }
+          drain(read.key, queue)
+        // At the first version not applied: a failure at one that is applied already would be cleared without the others.
+        case Failure(e) if Errors.transient(e) => databaseRefused(read.key, queue, read.from, e, tried = true)
+        case Failure(e) => giveUp(read.key, queue, queue.aggregateType, read.from, Errors.describe(e), Some(e))
+      }
+    }
+  }
+
+  private val ResetWindow = 1.day.toNanos
+
+  // A managed projection's build has every aggregate that existed, so one it has nothing of is new, unless it was reset.
+  private def mayHaveHistory(key: Key): Boolean =
+    resetIds.contains(key.aggregateId, System.nanoTime()) || boundSubscriber.isEmpty && key.subscriptionType != SubscriptionType.AGGREGATES
+
+  // Of a projection added late, only events stored well before this instance started: a newer one may have been overtaken.
+  private def isHistory(key: Key, first: (Pending, AggregateVersion)): Boolean = resetIds.contains(key.aggregateId, System.nanoTime()) ||
+    first._1.events.find(_.version >= first._2).exists(_.timestamp.isBefore(oldBefore))
 
   // D20c: the owner re-publishes from `from` to this projection only, in parts (a long gap is filled part by part, each
   // new gap start asked at once). An unanswered request is repeated after `gapRequestRepeat`, then doubling up to five
@@ -791,8 +968,10 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
       queue.gapSince = now
     }
     if (mayGiveUp && sameGap && now - queue.gapSince >= options.gapGiveUpAfter.toNanos) {
-      giveUp(key, queue, queue.aggregateType, from, MissingVersions + from.asInt + " are missing: asked " + queue.gapRequests +
-        " times in " + options.gapGiveUpAfter + " without an answer", None)
+      // F402: a retried failure of versions the store lacks is still that, with the end of its hole: a skip passes it whole.
+      val hole = queue.retryOf.flatMap(failure => io.reactivecqrs.core.projection.MissingVersions.endOf(failure.error)).filter(_ >= from)
+      giveUp(key, queue, queue.aggregateType, from, hole.fold(MissingVersions + from.asInt + " are missing: asked " + queue.gapRequests +
+        " times in " + options.gapGiveUpAfter + " without an answer")(io.reactivecqrs.core.projection.MissingVersions.fromStore(from, _)), None)
     } else {
       if (!sameGap || gapRecheck) {
         republisher.foreach(_ ! RequestRepublish(self, queue.aggregateType, key.aggregateId, from))
@@ -811,31 +990,34 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   // How a failure of versions that never came starts: it is not a version the listener failed on (F201).
   private val MissingVersions = io.reactivecqrs.core.projection.MissingVersions.Prefix
 
-  private def afterBatch(key: Key, queue: Queue, batch: Batch, outcome: Try[Unit]): Unit = {
+  // `tried`: false for a batch that was not tried, as the ones before it were refused (F303).
+  private def afterBatch(key: Key, queue: Queue, batch: Batch, outcome: Try[Unit], tried: Boolean = true): Unit = {
     queue.processing = false
     outcome match {
       case Success(_) =>
         batch.deliveries.foreach(delivery => delivery.respondTo ! MessageAck(self, key.aggregateId, delivery.versions, key.kind))
-        ReactiveMetrics(context.system).metrics.count("reactivecqrs.projection.applied", Map("projection" -> projectionName), batch.to.asInt - batch.from.asInt + 1L)
+        val measures = metrics
+        measures.count("reactivecqrs.projection.applied", metricTags, batch.to.asInt - batch.from.asInt + 1L)
+        // M1: how far the read model was behind; what a rebuild applies is old by its nature.
+        if (!batch.fromBuilder) batch.storedAt.foreach(at =>
+          measures.time("reactivecqrs.projection.age", metricTags, math.max(java.time.Duration.between(at, Instant.now).toNanos, 0L)))
         options.eventsLogger.filter(_.isDebugEnabled).foreach(_.debug(s"$className ${key.aggregateId.asLong} applied ${batch.from.asInt}-${batch.to.asInt}"))
         queue.failedAttempts = 0
-        if (queue.liveFrom.exists(_ <= batch.to.increment)) queue.liveFrom = None // F259: what follows is live
+        queue.refused = None
+        if (historyBelow.get(key).exists(_ <= batch.to.increment)) historyBelow -= key // F259: what follows is live
         queue.retryOf.filter(_.version <= batch.to).foreach(clearRetried(key, queue, _))
         requestQueriesReplay()
         // Deliveries that arrived meanwhile may fill a gap, so they are looked at now, not at the gap's next check.
         if (queue.pending.nonEmpty || queue.retryOf.isDefined) drain(key, queue) else forgetIfIdle(key, queue)
       case Failure(e) if Errors.transient(e) =>
         // F254: the database's failure, not the listener's: tried again, without counting it, so a database that is down
-        // for a while leaves no failure records behind.
+        // for a while leaves no failure records behind. F301: one that goes on is recorded, as nobody may be waiting for
+        // it: a statement that always times out, or another database a listener writes to.
         queue.pending = batch.deliveries.toVector ++ queue.pending
-        val now = System.nanoTime()
-        if (now - lastTransientLog >= TransientLogInterval) {
-          lastTransientLog = now
-          log.warning("Projection " + projectionName + " cannot reach its database (" + Errors.describe(e) + "); its batches are tried again")
-        }
-        schedule(key, queue, options.retries.max, RetryBackOff)
+        databaseRefused(key, queue, batch.from, e, tried)
       case Failure(e) =>
         queue.failedAttempts += 1
+        queue.refused = None
         queue.pending = batch.deliveries.toVector ++ queue.pending
         if (options.retries.exhausted(queue.failedAttempts)) {
           giveUp(key, queue, batch.aggregateType, batch.from, Errors.describe(e), Some(e))
@@ -844,8 +1026,25 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
           val message = "Projection " + projectionName + " failed on " + batch.aggregateType.simpleName + " " + key.aggregateId.asLong +
             " versions " + batch.from.asInt + "-" + batch.to.asInt + " (attempt " + queue.failedAttempts + "), retrying: " + Errors.describe(e)
           if (queue.failedAttempts == 1) log.warning(message) else log.debug(message)
+          metrics.count("reactivecqrs.projection.retries", metricTags + ("cause" -> "listener"), 1L)
           schedule(key, queue, options.retries.delay(queue.failedAttempts + 1), RetryBackOff)
         }
+    }
+  }
+
+  private def databaseRefused(key: Key, queue: Queue, from: AggregateVersion, e: Throwable, tried: Boolean): Unit = {
+    val refused = refusedBy(queue, e, tried)
+    val now = System.nanoTime()
+    if (tried && now - refused.sinceNanos >= options.databaseGiveUpAfter.toNanos) {
+      giveUp(key, queue, queue.aggregateType, from, "the database refused it for " + options.databaseGiveUpAfter + ": " + refused.error, Some(e))
+    } else {
+      if (now - lastTransientLog >= TransientLogInterval) {
+        lastTransientLog = now
+        log.warning("Projection " + projectionName + " waits for the database: " + refused.kind.fold("")(_.text) + " (" + refused.error +
+          "); its batches are tried again every " + options.retries.max)
+      }
+      if (tried) metrics.count("reactivecqrs.projection.retries", metricTags + ("cause" -> "database"), 1L)
+      schedule(key, queue, options.retries.max, RetryBackOff)
     }
   }
 
@@ -856,7 +1055,7 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
     val failure = SubscriptionFailure(key.subscriptionType, aggregateType, key.aggregateId, version, error, Instant.now)
     Try(subscriptionsState.recordFailure(subscriberName, failure)) match {
       case Success(_) =>
-        ReactiveMetrics(context.system).metrics.count("reactivecqrs.projection.failed", Map("projection" -> projectionName), 1L)
+        metrics.count("reactivecqrs.projection.failed", metricTags, 1L)
         val message = "Projection " + projectionName + " gave up on " + aggregateType.simpleName + " " + key.aggregateId.asLong + " at version " +
           version.asInt + " (" + error + "); deliveries of it fail until it is retried or skipped"
         cause match {
@@ -892,7 +1091,10 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
         schedule(key, queue, options.retries.max, RetryBackOff)
     }
 
-  private def forgetIfIdle(key: Key, queue: Queue): Unit = if (queue.idle) queues -= key
+  private def forgetIfIdle(key: Key, queue: Queue): Unit = {
+    if (queue.pending.isEmpty && !queue.processing) queue.refused = None // nothing of it waits for the database
+    if (queue.idle) queues -= key
+  }
 
   private def appliedVersion(key: Key): AggregateVersion = subscriptionsState.lastVersion(subscriberName, key.subscriptionType, key.aggregateId)
 
@@ -905,7 +1107,7 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   // A state listener is told the aggregate is created when the subscription starts with this batch: at version 1, at
   // the squash event (F98) or with a whole state (D62). F262: what the listener's first part (F109) asks to run after the
   // commit goes with its work, into the transaction of its second part; work made again leaves it behind.
-  private def workOf(key: Key, batch: Batch): Work = {
+  private def workOf(key: Key, batch: Batch): Work = Errors.contained { // F387
     val early = mutable.ArrayBuffer[() => Unit]()
     val outer = afterCommitActions.get
     afterCommitActions.set(early)
@@ -938,7 +1140,15 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   }
 
   // D61, D100: keep sequential advancement for creates, repeated keys and nontransactional listeners.
-  private def runTogether(works: Seq[Work]): Unit = committing(subscriptionsState.localTx { session =>
+  private def runTogether(works: Seq[Work]): Unit = {
+    val from = System.nanoTime()
+    commitTogether(works)
+    val (measures, tags) = (metrics, metricTags + ("work" -> (if (works.forall(_.batch.fromBuilder)) "build" else "live")))
+    measures.time("reactivecqrs.projection.transaction", tags, System.nanoTime() - from)
+    measures.count("reactivecqrs.projection.batches", tags, works.size)
+  }
+
+  private def commitTogether(works: Seq[Work]): Unit = committing(subscriptionsState.localTx { session =>
     // At low arrival rates the plan and lock overhead of a VALUES join can exceed a few point updates.
     if (works.size >= 8 && works.forall(w => !w.noTransaction && w.batch.applied != AggregateVersion.ZERO) &&
       works.distinctBy(_.key).size == works.size) {
@@ -964,7 +1174,8 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
     case None => action
   }
 
-  private def committing(attempt: => Unit): Unit = {
+  // F387: a listener that overflows its stack fails its batch; as a fatal error it would end every node it is delivered to.
+  private def committing(attempt: => Unit): Unit = Errors.contained {
     val actions = mutable.ArrayBuffer[() => Unit]()
     afterCommitActions.set(actions)
     try attempt finally afterCommitActions.remove()
@@ -978,7 +1189,8 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   // when `maxBatchesPerTransaction` queues are due. Their versions are read at once, one read per listener kind, and
   // their batches run in transactions of up to `maxBatchesPerTransaction`. A batch stays its queue's batch at work until
   // then, so a queue still applies one batch at a time. A group that fails runs again one batch at a time, so each batch
-  // keeps its own retries and failure (D20a). A listener without a transaction runs alone: another aggregate's failure
+  // keeps its own retries and failure (D20a); one the database refuses for a reason that holds for any work waits whole
+  // (F303). A listener without a transaction runs alone: another aggregate's failure
   // must not repeat its side effects.
   private case object FlushGroup
   private case class Grouped(queue: Queue, work: Work)
@@ -989,7 +1201,8 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   private var flushing = false
 
   private def takenWhileGrouping(message: Any): Boolean = message match {
-    case _: IdentifiableEvents[_] | _: AggregateWithType[_] | _: AggregateWithTypeAndEvents[_] | _: Drain | RetryNextFailure | FlushGroup => true
+    case _: IdentifiableEvents[_] | _: AggregateWithType[_] | _: AggregateWithTypeAndEvents[_] | _: DeliveryByReference | _: ContentsRead | _: Drain |
+         RetryNextFailure | FlushGroup | _: MailboxProbe => true
     case _ => false
   }
 
@@ -1031,19 +1244,50 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
       case Success(applied) => waiting.foreach { case (key, queue) => drainFrom(key, queue, applied(key), gapRecheck = false) }
       case Failure(e) =>
         log.warning("Projection " + projectionName + " could not read its versions of " + waiting.size + " aggregates, trying again: " + Errors.describe(e))
-        waiting.foreach { case (key, queue) => schedule(key, queue, options.retries.max, RetryBackOff) }
+        waiting.foreach { case (key, queue) =>
+          refusedBy(queue, e, tried = false)
+          schedule(key, queue, options.retries.max, RetryBackOff)
+        }
     }
   }
 
   private def applyGroup(): Unit = while (group.nonEmpty) {
-    val (grouped, rest) = group.splitAt(options.maxBatchesPerTransaction)
+    val (taken, rest) = group.splitAt(options.maxBatchesPerTransaction)
     group = rest
-    Try(runTogether(grouped.map(_.work))) match {
-      case Success(_) => grouped.foreach(g => afterBatch(g.work.key, g.queue, g.work.batch, Success(())))
-      case Failure(e) if grouped.size > 1 =>
+    // F301: a batch whose own statement the database refused before does not fail the others again: it goes alone.
+    val (alone, grouped) = taken.partition(_.queue.refused.exists(_.alone))
+    if (grouped.nonEmpty) Try(runTogether(grouped.map(_.work))) match {
+      case Failure(e) if grouped.size > 1 && !refusesEverything(e) =>
         log.debug("Projection " + projectionName + " failed on a group of " + grouped.size + " batches; they are applied one at a time: " + Errors.describe(e))
-        grouped.foreach(g => afterBatch(g.work.key, g.queue, g.work.batch, Try(run(workOf(g.work.key, g.work.batch)))))
-      case failure => grouped.foreach(g => afterBatch(g.work.key, g.queue, g.work.batch, failure))
+        metrics.count("reactivecqrs.projection.fallbacks", metricTags, 1L)
+        applyOneByOne(grouped ++ alone)
+      case outcome =>
+        grouped.foreach(g => afterBatch(g.work.key, g.queue, g.work.batch, outcome))
+        applyOneByOne(alone)
+    } else applyOneByOne(alone)
+  }
+
+  private def refusesEverything(e: Throwable): Boolean = DatabaseFailure.of(e).exists(_.everything)
+
+  // F303: each attempt may wait for a connection or a statement's timeout, and nothing else is applied meanwhile: after a
+  // refusal that holds for any work, or three refusals one after the other, the rest waits. It goes first the next time:
+  // those never refused in a group, the others by when they were last tried.
+  private def applyOneByOne(batches: Vector[Grouped]): Unit = {
+    var refusals = 0
+    var stoppedBy: Option[Throwable] = None
+    batches.sortBy(_.queue.refused.fold(Long.MinValue)(_.triedAt)).foreach { g =>
+      stoppedBy match {
+        case Some(e) => afterBatch(g.work.key, g.queue, g.work.batch, Failure(e), tried = false)
+        case None =>
+          val outcome = Try(run(workOf(g.work.key, g.work.batch)))
+          outcome match {
+            case Failure(e) if Errors.transient(e) =>
+              refusals += 1
+              if (refusals == 3 || refusesEverything(e)) stoppedBy = Some(e)
+            case _ => refusals = 0
+          }
+          afterBatch(g.work.key, g.queue, g.work.batch, outcome)
+      }
     }
   }
 
@@ -1093,6 +1337,7 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
     }
     val committed = batches.isEmpty || Try(runTogether(batches.map { case (key, _, batch) => workOf(key, batch) })).fold(e => {
       log.warning("Projection " + projectionName + " failed on a chunk of " + batches.size + " batches; they are applied one aggregate at a time: " + Errors.describe(e))
+      metrics.count("reactivecqrs.projection.fallbacks", metricTags, 1L)
       false
     }, _ => true)
     if (committed) requestQueriesReplay() else toQueues ++= batches.map { case (key, item, _) => key -> item }
@@ -1159,7 +1404,25 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   // event of the aggregate asks for any that went missing. F201: a failure of versions that never came marks nothing:
   // those versions may not exist yet, and the next event would be taken for applied; it asks for them again instead,
   // unless asked to move past them (F304).
-  private def skipFailedVersions(aggregateId: AggregateId, pastMissing: Boolean): Int = failed.keys.filter(_.aggregateId == aggregateId).toSeq.count { key =>
+  private def skipFailedVersions(aggregateId: AggregateId, pastMissing: Boolean): Int = {
+    endRetries(aggregateId)
+    failed.keys.filter(_.aggregateId == aggregateId).toSeq.count(skipFailedVersion(_, pastMissing))
+  }
+
+  // F401: a failure that is being retried is listed, so it can be skipped as well, not only once it is given up again
+  // (after `gapGiveUpAfter`, for versions the store lacks). What waits for its versions is answered as failed, as when it
+  // was given up, and comes again after the skip. Not while a batch runs: it may be applying the very version.
+  private def endRetries(aggregateId: AggregateId): Unit =
+    queues.toSeq.filter { case (key, queue) => key.aggregateId == aggregateId && !queue.processing }.foreach { case (key, queue) =>
+      queue.retryOf.foreach { failure =>
+        failed += key -> failure
+        queue.pending.foreach(delivery => delivery.respondTo ! MessageFailed(self, key.aggregateId, delivery.versions, failure.error, key.kind))
+        queues -= key
+      }
+    }
+
+  private def skipFailedVersion(key: Key, pastMissing: Boolean): Boolean = {
+    val aggregateId = key.aggregateId
     val failure = failed(key)
     val waitForMissing = failure.error.startsWith(MissingVersions) && !pastMissing
     // CR-6: versions the store lacks are passed whole: every one the failure names.
@@ -1192,7 +1455,8 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
     val kinds = (aggregateType.toSeq.flatMap(t => Seq(SubscriptionType.AGGREGATES -> aggregateListenersMap.contains(t),
       SubscriptionType.EVENTS -> eventListenersMap.contains(t), SubscriptionType.AGGREGATES_WITH_EVENTS -> aggregateWithEventListenersMap.contains(t))
       .collect { case (kind, true) => kind }) ++ (failed.keys ++ queues.keys).filter(_.aggregateId == aggregateId).map(_.subscriptionType)).distinct
-    val failures = failed.collect { case (key, failure) if key.aggregateId == aggregateId => failure }.toSeq
+    val failures = failed.collect { case (key, failure) if key.aggregateId == aggregateId => failure }.toSeq ++
+      queues.collect { case (key, queue) if key.aggregateId == aggregateId => queue.retryOf }.flatten // F401
     Try(subscriptionsState.localTx { session =>
       kinds.foreach { kind =>
         val key = Key(kind, aggregateId)
@@ -1205,7 +1469,10 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
         forget(Set(aggregateId))
         log.warning("Projection " + projectionName + " skipped aggregate " + aggregateId.asLong + " up to version " + upTo.asInt + " on request")
         failures.foreach(failureCleared)
-        if (boundSubscriber.isDefined) context.parent ! BuildAggregateSkipped(aggregateId, aggregateType)
+        if (boundSubscriber.isDefined) {
+          context.parent ! BuildAggregateSkipped(aggregateId, aggregateType)
+          context.parent ! BuildRecordSkipped
+        }
         AggregateSkipped(aggregateId, upTo, kinds.size)
       case Failure(e) =>
         log.error(e, "Projection " + projectionName + " could not skip aggregate " + aggregateId.asLong)
@@ -1215,11 +1482,19 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
 
   private def status: ProjectionStatus = {
     val failures = failed.values.toSeq ++ queues.values.flatMap(_.retryOf)
+    val refused = refusedQueues
     ProjectionStatus(projectionName,
       failures.sortBy(f => (f.since, f.aggregateId.asLong)).take(100).map(f => f.copy(error = f.error.take(500))),
       queues.collect { case (key, queue) if queue.failedAttempts > 0 || queue.retryOf.isDefined => key.aggregateId }.toSeq.distinct.take(1000),
       queues.collect { case (key, queue) if queue.gapRequestedFrom.isDefined && queue.retryOf.isEmpty => key.aggregateId }.toSeq.distinct.take(1000),
-      failures.size)
+      failures.size, refused.map(_._1).distinct.take(1000), databaseWait(refused))
+  }
+
+  private def refusedQueues: Seq[(AggregateId, Refused)] = queues.toSeq.flatMap { case (key, queue) => queue.refused.map(key.aggregateId -> _) }
+
+  private def databaseWait(refused: Seq[(AggregateId, Refused)]): Option[DatabaseWait] = refused.map(_._2).minByOption(_.since).map { longest =>
+    DatabaseWait(longest.kind.fold("OTHER")(_.code), longest.kind.fold("the applied versions cannot be read")(_.text), longest.error.take(500),
+      longest.since, refused.map(_._1).distinct.size)
   }
 
   protected def receiveQuery: Receive

@@ -66,7 +66,7 @@ class AggregateRestorer[AGGREGATE_ROOT](eventStore: EventStoreState,
     }
   }
 
-  private def restoreRead(aggregateId: AggregateId, at: Option[Either[AggregateVersion, Instant]], generation: Int): Restored[AGGREGATE_ROOT] = {
+  private def restoreRead(aggregateId: AggregateId, at: Option[Either[AggregateVersion, Instant]], generation: Int): Restored[AGGREGATE_ROOT] = Errors.contained {
     usableSnapshot(aggregateId, at) match {
       case Some(snapshot) =>
         val (version, root) = applyAfter(aggregateId, snapshot.version, snapshot.state, at.flatMap(_.left.toOption))
@@ -83,10 +83,14 @@ class AggregateRestorer[AGGREGATE_ROOT](eventStore: EventStoreState,
     }
   }
 
+  /** The aggregate at `version`, as `restore` reads it, but without its type or its history generation (B2): for a caller
+    * that has the aggregate by its type and keeps no snapshot of what it reads, one read less per aggregate. */
+  def restoreAt(aggregateId: AggregateId, version: AggregateVersion): Restored[AGGREGATE_ROOT] = restoreRead(aggregateId, Some(Left(version)), 0)
+
   /** D97: the aggregate at `version` from its whole history, folded as `restore` folds it without a snapshot, handing
     * each of its own events, with its stored size, to `own` as it is read: a build gets an aggregate's events and its
     * state from one read. No type or generation check: a build lists the aggregate by its type. */
-  def restoreReading(aggregateId: AggregateId, version: AggregateVersion)(own: (EventInfo[AGGREGATE_ROOT], Int) => Unit): Restored[AGGREGATE_ROOT] = {
+  def restoreReading(aggregateId: AggregateId, version: AggregateVersion)(own: (EventInfo[AGGREGATE_ROOT], Int) => Unit): Restored[AGGREGATE_ROOT] = Errors.contained {
     var newest = AggregateVersion.ZERO
     var root = initialState()
     eventStore.readHistory[AGGREGATE_ROOT](aggregateId, version) { (event, eventAggregateId, noop, size) =>
@@ -106,7 +110,7 @@ class AggregateRestorer[AGGREGATE_ROOT](eventStore: EventStoreState,
 
   // `root` at `version` with the own events after it applied, up to `upTo` or the newest.
   private def applyAfter(aggregateId: AggregateId, version: AggregateVersion, root: AGGREGATE_ROOT,
-                         upTo: Option[AggregateVersion]): (AggregateVersion, AGGREGATE_ROOT) = {
+                         upTo: Option[AggregateVersion]): (AggregateVersion, AGGREGATE_ROOT) = Errors.contained {
     var (newest, state) = (version, root)
     eventStore.readAndProcessOwnEvents[AGGREGATE_ROOT](aggregateId, version, upTo) { (userId, timestamp, event, eventVersion, noop) =>
       if (!noop) state = applied(aggregateId, eventVersion, event)(eventHandlers(userId, timestamp, state)(event))
@@ -117,14 +121,14 @@ class AggregateRestorer[AGGREGATE_ROOT](eventStore: EventStoreState,
 
   // CR-4: a handler that throws names the event it failed at, so the failure can be recorded with it.
   private def applied(eventAggregateId: AggregateId, version: Int, event: Any)(handled: => AGGREGATE_ROOT): AGGREGATE_ROOT =
-    try handled catch {
+    try Errors.contained(handled) catch {
       case NonFatal(e) => throw new RestoreFailedAtEventException(eventAggregateId, version, event.getClass.getName, None, unreadable = false, e)
     }
 
   // Reads at an instant do not use snapshots: a snapshot does not record when its version was reached.
   private def usableSnapshot(aggregateId: AggregateId, at: Option[Either[AggregateVersion, Instant]]): Option[Snapshot[AGGREGATE_ROOT]] = snapshots match {
     case Some(policy) if at.forall(_.isLeft) =>
-      Try(eventStore.readSnapshot[AGGREGATE_ROOT](aggregateId, stateClassName)) match {
+      Try(Errors.contained(eventStore.readSnapshot[AGGREGATE_ROOT](aggregateId, stateClassName))) match { // F396
         case Success(Some(Success(snapshot))) =>
           // F196, F197: of this state class, as it is now: one of another shape or class read as zeros, falses and nulls.
           Some(snapshot).filter(s => s.contextVersion == contextVersion && s.schemaVersion == policy.schemaVersion &&
@@ -144,7 +148,7 @@ class AggregateRestorer[AGGREGATE_ROOT](eventStore: EventStoreState,
     * at `generation`, the one the state was read at (F119). A failure is logged and changes nothing else: the aggregate
     * is then restored from an older snapshot or from its events. */
   def writeSnapshot(aggregateId: AggregateId, version: AggregateVersion, root: AGGREGATE_ROOT, generation: Int): Boolean = snapshots.exists { policy =>
-    Try(eventStore.writeSnapshot(aggregateId, Snapshot(version, contextVersion, policy.schemaVersion, root, shape), stateClassName, generation)) match {
+    Try(Errors.contained(eventStore.writeSnapshot(aggregateId, Snapshot(version, contextVersion, policy.schemaVersion, root, shape), stateClassName, generation))) match {
       case Success(_) => true
       case Failure(e) =>
         log.warn("Writing the snapshot of aggregate " + aggregateId.asLong + " at version " + version.asInt + " failed", Errors.redacted(e))

@@ -4,6 +4,46 @@ Notable changes of ReactiveCQRS, newest first. Dates are DD/MM/YYYY.
 
 ## Unreleased
 
+- **Host step: a larger JDBC pool** (A6, chapters 2 and 18). Projections run on `reactivecqrs.projection-dispatcher` (16
+  threads) and builds, drops and online jobs on `reactivecqrs.build-dispatcher` (8), beside `blocking-dispatcher` (32),
+  so projections that wait for the database take no thread from commands. The pool needs 56 connections for them, and
+  `buildsAtOnce` x `restoreThreads` (8 by default) more; a smaller one is logged at start. Give projections the host creates
+  itself `BlockingDispatcher.projections`.
+- **New: one answer to "what is wrong, and what do I do?"** (O1 to O3, O5, chapter 18). `Operations.start` on every node, then
+  `GetProblems`: every problem in the cluster, each with a stable `ProblemCode`, a severity and the actions that solve it,
+  the database sessions that hold others up included. `GetBuilds` says what a build waits for (`BuildWait`), what the
+  serving build does and what could not be dropped, and why. `OutboxStatus.unread` says that the outbox cannot be read (F383).
+- **New: what the next start would build** (O4, chapter 21). `UpdatePlan.read` only reads, and says which read models a
+  version builds, why, and what the last builds took. The table `projection_history` keeps each finished build.
+- **Fixed: an erasure or a repair during a build** (F281, F283, F367 to F371, F373, F386, F388 to F390, F393). A rebuild of one aggregate can no longer
+  be undone by what a build read before it, is not lost with a stop, a failed reset or a registry that cannot be read, and
+  a build does not switch in before it is done. One that keeps failing holds up neither the others nor
+  `RebuildProjection`. Wide repairs take turns (`repairsAtOnce`, 2).
+- **Fixed: a database that refuses work is not a failure of the read model** (F301, F303, F377). No connection, a full
+  disk, a lock or a timeout shows in the status at once (`DatabaseWait`), is retried, and is recorded only after an hour of
+  refusals of that aggregate's own work (`databaseGiveUpAfter`). **F302:** what is history during a rebuild is decided per
+  aggregate.
+- **Fixed: a stack overflow in a listener ended the node, and the next one its event was delivered to** (F387). It fails the
+  aggregate now, as other exceptions do; so does one while a build restores a state (F375, which left the build
+  waiting for ever), and a command, an event or a state nested too deep to be measured or written (F395, F396).
+- **Fixed: drops hold nothing up** (F217, F305, F374). A replaced build is dropped by a child of the supervisor, by key and in
+  parts, and a drop that waits for a lock holds up no switch; a failed one is tried again every 10 minutes.
+- **Changed: builds do less** (B1 to B3): one statement per state, states count in a page's and a chunk's size, and the readers no longer
+  wait for the slowest of each group.
+- **Fixed: a skip sent while the failure was being retried did nothing** (F401), for up to 10 minutes after a build went live or a
+  start; and a hole of the store that was retried was recorded as versions that may still come (F402).
+- **Fixed: owners** (F290, F378, F382). An owner behind its store reads only the events it lacks, and one whose write has an
+  unknown outcome looks at the store before it answers.
+- **Fixed: delivery after an outage or a lost node** (F298, F299, F300, F330, A5). A poll of a very large outbox is bounded, a bus sends
+  what it kept at a steady rate, and what a lost node left is delivered at the next poll, not after minutes.
+- **Changed: what is too large for a message between nodes goes by reference** (F365, F376, F379, F385), and the subscriber reads it from
+  its node's store; before, such a delivery never arrived. Sizes are estimated, not serialized (F329, F331, F381). A command of a
+  class that cannot be sent is refused with the reason.
+- **New: singletons on chosen nodes only** (A2, chapter 17): `pekko.cluster.singleton.role`.
+- **Changed: new `subscriptions` and `aggregates` tables keep free room in their pages and are vacuumed early** (S1): 5 to 6% less
+  WAL ([measured](docs/perf/sustained-1.0.9.md)). [SCALING §4](docs/SCALING.md) has the statements for older databases.
+- **New metrics** (M1, F335, ARCHITECTURE §14): the age of what a projection commits, its transactions, retries, mailbox and query
+  times, and the phases of builds. `reactivecqrs.bus.behind` keeps one name for all builds of a projection.
 - **F361.** Managed projections now reject conflicting table and sequence claims, including
   names that differ only by case. Legacy duplicates log a warning during schema initialization.
   Retiring one claimant leaves a shared relation in place.

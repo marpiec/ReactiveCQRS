@@ -572,13 +572,17 @@ override def afterAll(): Unit = TestCluster.stop(systems)
   the actor systems.
 - `TestCluster.join(to, 2, appVersion = _ => "2.0.0")` adds nodes of another version later, for
   rolling upgrades; `TestCluster.stop(systems)` shuts them down.
+- `TestCluster.crash(system)` ends a node the way a power cut does: at once, without leaving the cluster
+  or handing anything over. The others find it unreachable, and the split brain resolver removes it some
+  seconds later. Start such nodes with `extra = TestCluster.crashable`; the call refuses others. One
+  thing is kinder than a real crash: in one JVM, the threads of the node finish what they run.
 - Each node's configuration is the cluster provider on `127.0.0.1` with port 0, the split brain
   resolver with a short `stable-after`, and the settings that let several nodes share one JVM
   (`pekko.cluster.jmx.multi-mbeans-in-same-jvm = on`, `pekko.coordinated-shutdown.exit-jvm = off`).
 
 The library's own `CartCluster` (in the testdomain's test sources) builds a `TestNode` on each:
 stores, an event bus and a cart command bus. With it, `ShardedOwnersSpec`, `ClusterDeliverySpec`,
-`LocalOwnersSpec`, `ClusterMessageSizeSpec` and `RollingUpgradeSpec` check the behaviour
+`LocalOwnersSpec`, `ClusterMessageSizeSpec`, `ClusterFaultsSpec` and `RollingUpgradeSpec` check the behaviour
 [chapter 17](17-cluster.md) describes.
 
 There is also a cheap trick: run all your other specs on a **cluster of one**. `TestSystems.newSystem()`

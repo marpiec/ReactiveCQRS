@@ -190,6 +190,27 @@ Kilka rzeczy działa trochę inaczej, gdy coś przeniesie się na inny węzeł:
   przepadają, gdy singleton projekcji się przenosi. Na odnowienie przychodzi wtedy odpowiedź
   `ProjectionSubscriptionsCancelled`: zasubskrybuj ponownie.
 
+### Osobne węzły dla tego, co działa raz
+
+Wszystko, co działa raz, dzieli jeden węzeł, najstarszy. W dużym klastrze możesz chcieć odsunąć tę pracę
+od węzłów przyjmujących polecenia, tak jak restauracja daje piekarni osobną kuchnię. Nadaj niektórym
+węzłom **rolę** i każ bibliotece jej używać:
+
+```hocon
+# On every node, the same value
+pekko.cluster.singleton.role = "projections"
+# Only on the nodes that should run what runs once
+pekko.cluster.roles = ["projections"]
+```
+
+To, co działa raz, działa wtedy na najstarszym węźle *z tą rolą* i przenosi się tylko między węzłami, które
+ją mają. Pozostałe węzły uruchamiają same proxy, więc twój kod jest na każdym węźle taki sam. Warto
+wiedzieć dwie rzeczy:
+
+- **Nadaj rolę co najmniej dwóm węzłom.** Gdy ma ją tylko jeden, po jego odejściu nikt nie przejmie pracy.
+- **Rola nie rozdziela projekcji między węzły.** Wciąż działają wszystkie razem, w danej chwili na jednym
+  węźle; rola wybiera tylko, które węzły mogą nim być.
+
 > **Pod maską:** szyna pyta każdego zarejestrowanego subskrybenta o jego subskrypcje komunikatem
 > `GetSubscriptionRequests(registered)`, a w imieniu proxy odpowiada stojący za nim nadzorca. Gdy
 > singleton się przenosi, jego instancje się zatrzymują; szyna znów pyta proxy, a to, co opublikowano
@@ -365,10 +386,19 @@ koszykiem. Czasy pokazują, czego się spodziewać:
   uznał, że jest po mniejszej stronie, zatrzymał swoje singletony i zakończył proces; singletony
   wystartowały na kolejnym najstarszym węźle 21 sekund później. Ani przez chwilę nie działały dwa naraz.
 - **Outbox pokrywa to, czego zniknięty węzeł nie dostarczył.** Węzeł zabity tuż po zatwierdzeniu swoich
-  transakcji zostawił dwa lub trzy zdarzenia zapisane, ale niedostarczone. Poller outboxu opublikował je
-  ponownie mniej więcej trzy i pół minuty później (czeka 3 minuty, a outbox sprawdza co 30 sekund). Gdy
-  zabity węzeł był najstarszy, poller przeniósł się razem z innymi singletonami, a nowy poller przy
-  pierwszym sprawdzeniu publikuje ponownie to, co zastanie w outboxie: mniej więcej minutę po zabiciu.
+  transakcji zostawił dwa lub trzy zdarzenia zapisane, ale niedostarczone. W tych przebiegach poller
+  outboxu opublikował je ponownie mniej więcej trzy i pół minuty później. Gdy zabity węzeł był
+  najstarszy, poller przeniósł się razem z innymi singletonami, a nowy poller przy pierwszym sprawdzeniu
+  publikuje ponownie to, co zastanie w outboxie: mniej więcej minutę po zabiciu.
+
+W tym ostatnim punkcie biblioteka od czasu tych przebiegów przyspieszyła. Po utracie węzła poller nie
+czeka już swoich zwykłych 3 minut na to, co zapisano przed utratą: publikuje to ponownie przy najbliższym
+sprawdzeniu, najwyżej 30 sekund po usunięciu węzła z klastra.
+
+Także własne testy biblioteki zabijają węzły, w jednej JVM: `ClusterFaultsSpec` gubi, powtarza i
+opóźnia komunikaty między nową budową a szynami innych węzłów, przenosi projekcję na inny węzeł tuż przed
+przełączeniem i zabija jej węzeł tuż po nim oraz przerywa sieć między dwoma węzłami w trakcie przebudowy;
+`SingletonRolesSpec` zabija węzeł z rolą. [Rozdział 19](19-testing.md) pokazuje, jak zabić węzeł we własnym teście.
 
 > **Pamiętaj:** przy ustawieniach domyślnych klient, który przez minutę ponawia polecenie z jego kluczem,
 > przetrwa utratę węzła. Jeśli klient podda się wcześniej, dostaniesz błędy dla agregatów, które tylko się
@@ -433,12 +463,21 @@ domyślnie 248 KiB. Oto co się dzieje z każdym rodzajem komunikatu, który mó
 | odpowiedź na polecenie, odpowiedź na `GetAggregate` (stan) | właściciel działa na innym węźle | pytający od razu dostaje błąd `MessageTooLargeException` |
 | odpowiedź projekcji na zapytanie | projekcja działa na innym węźle | pytający od razu dostaje błąd `MessageTooLargeException` |
 | dostarczenie kilku zdarzeń | subskrybent działa na innym węźle | dzielone na części o rozmiarze najwyżej połowy limitu |
-| pojedyncze zdarzenie albo sam stan w dostarczeniu | subskrybent działa na innym węźle | błąd u subskrybenta |
+| dostarczenie, w którym za duże jest pojedyncze zdarzenie albo stan | subskrybent działa na innym węźle | wysyłane **przez referencję**: podróżują same wersje, a resztę węzeł subskrybenta czyta z magazynu zdarzeń |
 | `GetEventsForAggregate` (cała historia) | nigdy | czytane na pytającym węźle, z magazynu zdarzeń |
 
-Każdy za duży komunikat trafia do logu węzła, który go wysyła, z klasą i rozmiarem (najwyżej raz na
-10 sekund dla każdej klasy), i jest liczony w metryce `reactivecqrs.message.too.large`
+Każdy komunikat odrzucony jako za duży trafia do logu węzła, który go wysyła, z klasą i rozmiarem
+(najwyżej raz na 10 sekund dla każdej klasy), i jest liczony w metryce `reactivecqrs.message.too.large`;
+dostarczenia wysłane przez referencję liczy `reactivecqrs.message.by.reference`
 ([rozdział 18](18-production.md)).
+
+Dostarczenie przez referencję jest jak paczka, która nie mieści się w skrzynce: kurier zostawia awizo, a
+ty odbierasz ją samodzielnie. Żeby ją odebrać, węzeł subskrybenta musi umieć czytać ten typ agregatu. Umie,
+gdy działa na nim szyna poleceń tego typu albo gdy kontekst typu jest w `ProjectionsSettings.contexts`.
+Daj każdemu węzłowi konteksty wszystkich typów, których słuchają jego projekcje, a nigdy nie będziesz
+musieć o tym myśleć. Gdy nie ma ani jednego, ani drugiego, subskrypcja kończy się błędem „this node has no
+command bus of ..., nor its context in ProjectionsSettings.contexts”, jak przy każdej innej awarii
+([rozdział 9](09-projection-failures.md)): dodaj kontekst i ponów ją.
 
 Żeby wyczuć rozmiary, oto pomiary z 17/10/2026 (raport `load-M5` w `docs/perf/`): dostarczenie jednego
 zdarzenia zajęło 561 bajtów; część ponownej publikacji z 1 000 zdarzeń z notatkami po 200 znaków zajęła
@@ -447,7 +486,8 @@ zdarzenia zajęło 561 bajtów; część ponownej publikacji z 1 000 zdarzeń z 
 Co z tym zrobić:
 
 - **Utrzymuj polecenia, odpowiedzi, stany i odpowiedzi na zapytania wyraźnie poniżej 248 KiB.** Stan,
-  który subskrybenci dostają z każdym zdarzeniem, podróżuje z każdym zdarzeniem.
+  który subskrybenci dostają z każdym zdarzeniem, podróżuje z każdym zdarzeniem, a za duży jest przy
+  każdym dostarczeniu czytany z magazynu zdarzeń, co obciąża bazę danych.
 - **Duży stan czytaj na pytającym węźle**, przez `GetAggregateAtInstant(id, Instant.now)`: szyna
   poleceń odtwarza go z magazynu zdarzeń na miejscu, zamiast żeby właściciel przesyłał go z innego węzła.
 - **Jeśli większych komunikatów nie da się uniknąć**, podnieś
@@ -459,7 +499,7 @@ Co z tym zrobić:
 Więcej o dużych zdarzeniach i dokumentach znajdziesz w [rozdziale 18](18-production.md).
 
 > **Pod maską:** serializator, jego tolerancyjny odczyt i strażnika rozmiaru opisuje
-> [ARCHITECTURE.md, sekcja 13.1](../ARCHITECTURE.md) (D45, D68, F121, F135); zmierzone rozmiary
+> [ARCHITECTURE.md, sekcja 13.1](../ARCHITECTURE.md) (D45, D68, F121, F135, F365); zmierzone rozmiary
 > i zalecenia są w [SCALING.md, sekcja 6](../SCALING.md).
 
 ## Czy ten węzeł jest gotowy?
@@ -730,6 +770,7 @@ przekazanie; domyślne 10 sekund Dockera zabiłoby go w połowie.
   jedną bazę PostgreSQL, której sprawdzanie wersji pilnuje każdego zapisu.
 - Każdy węzeł ma własną szynę zdarzeń. To, co musi widzieć każde zdarzenie, działa raz
   (`Singletons.start`, `Projections.start`), a jego proxy jest zarejestrowane na szynie każdego węzła.
+  Rola (`pekko.cluster.singleton.role`) wybiera węzły, na których może działać.
 - Właściciele typu są `Local` (po jednym na węźle, rozstrzyga baza danych) albo `Sharded` (jeden
   w klastrze); w klastrze z kilkoma węzłami ustawiaj zapracowane typy jako `Sharded`, a rozmieszczenie
   zmieniaj tylko przy pełnym zatrzymaniu.
@@ -740,7 +781,9 @@ przekazanie; domyślne 10 sekund Dockera zabiłoby go w połowie.
   Testy awarii E2 pokazują to pod obciążeniem: każde potwierdzone polecenie zapisane raz, nic nie
   zginęło.
 - Komunikaty między węzłami przechodzą przez jeden serializator: dbaj, by twoje klasy były przyjazne dla
-  mpjsons, nowe pola dodawaj jako `Option`, a komunikaty utrzymuj wyraźnie poniżej 248 KiB.
+  mpjsons, nowe pola dodawaj jako `Option`, a komunikaty utrzymuj wyraźnie poniżej 248 KiB. Większe
+  dostarczenie idzie przez referencję, a węzeł subskrybenta czyta je z magazynu zdarzeń, używając
+  kontekstu typu.
 - Aktualizacje kroczące: osobna wersja aplikacji (app-version) dla każdego wydania, najstarszy węzeł na
   końcu, a dla nowych klas zdarzeń `writtenFrom` z `everyNodeRuns`.
 

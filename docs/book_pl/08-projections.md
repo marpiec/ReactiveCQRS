@@ -304,7 +304,7 @@ zdarzeń `eventBus`, użytkownika `alice` i szyny poleceń koszyków `carts`.
    `initSchema()` tworzy tabelę `subscriptions` (notatnik) i `subscription_failures` (rozdział 9),
    jeśli jeszcze ich nie ma.
 
-4. **Uruchom projekcję na dispatcherze blokującym.**
+4. **Uruchom projekcję na dispatcherze projekcji.**
 
    <!-- snippet: cart/ReadModelsSpec.scala#start -->
    ```scala
@@ -312,14 +312,14 @@ zdarzeń `eventBus`, użytkownika `alice` i szyny poleceń koszyków `carts`.
    import io.reactivecqrs.core.util.BlockingDispatcher
 
    val cartsList = system.actorOf(
-     Props(new CartsListProjection(subscriptionsState, cartsStore)).withDispatcher(BlockingDispatcher.id),
+     Props(new CartsListProjection(subscriptionsState, cartsStore)).withDispatcher(BlockingDispatcher.projections),
      "CartsList")
    ```
 
-   Projekcja rozmawia z PostgreSQL na własnym wątku. `BlockingDispatcher.id`, czyli
-   `reactivecqrs.blocking-dispatcher` (32 wątki, chyba że skonfigurujesz inaczej), to pula, którą
-   biblioteka trzyma właśnie na taką pracę, dzięki czemu reszta systemu nigdy nie czeka w kolejce za
-   wolnym zapytaniem.
+   Projekcja rozmawia z PostgreSQL na własnym wątku. `BlockingDispatcher.projections`, czyli
+   `reactivecqrs.projection-dispatcher` (16 wątków, chyba że skonfigurujesz inaczej), to pula, którą
+   biblioteka trzyma dla projekcji. Polecenia mają swoją, więc ani one, ani reszta systemu nie czekają
+   w kolejce za wolnym zapytaniem.
 
 5. **Dopisz ją do listy subskrybentów szyny zdarzeń.** W rozdziale 4 aplikacja powiedziała szynie przez
    `RegisterSubscribers`, kim są jej subskrybenci. Projekcja trafia na tę listę razem ze wszystkimi
@@ -340,8 +340,8 @@ zdarzeń `eventBus`, użytkownika `alice` i szyny poleceń koszyków `carts`.
 
 > **Ostrzeżenie:** projekcja uruchomiona na domyślnym dispatcherze też działa, ale przy starcie
 > zapisuje w logu ostrzeżenie („runs its listener transactions on the default dispatcher; create it
-> with Props(...).withDispatcher(BlockingDispatcher.id)”), a każde jej zapytanie i każda transakcja
-> zajmują wątki potrzebne reszcie Pekko. Zawsze dodawaj `.withDispatcher(BlockingDispatcher.id)`.
+> with Props(...).withDispatcher(BlockingDispatcher.projections)”), a każde jej zapytanie i każda transakcja
+> zajmują wątki potrzebne reszcie Pekko. Zawsze dodawaj `.withDispatcher(BlockingDispatcher.projections)`.
 
 > **Ostrzeżenie:** projekcja uruchomiona w ten sposób trzyma swój notatnik pod **nazwą klasy** (na
 > przykład `com.example.CartsListProjection`), a nie pod `projectionName`. Gdy zmienisz nazwę klasy
@@ -619,7 +619,7 @@ innej subskrypcji w tej samej transakcji. Efekty zewnętrzne wykonuj w `afterCom
   `projection_<name>` z kolumną `space_id`, `MemoryDocumentStore` w testach.
 - Listener działa w **transakcji**, która zapisuje też postęp projekcji; przekazuj ją magazynowi i
   nigdy nie zatwierdzaj jej samodzielnie.
-- Projekcję uruchamiasz przez `Props(...).withDispatcher(BlockingDispatcher.id)` i dopisujesz do listy
+- Projekcję uruchamiasz przez `Props(...).withDispatcher(BlockingDispatcher.projections)` i dopisujesz do listy
   `RegisterSubscribers` szyny.
 - **Opóźnione zapytania** (`delayIfNotAvailable` i spółka) pozwalają ludziom odczytać własne zapisy.
 

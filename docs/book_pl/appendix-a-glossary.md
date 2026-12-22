@@ -69,12 +69,18 @@ odsyła cię do innego („zob. *Przestrzeń*”), właśnie tam znajdziesz peł
 ## D
 
 - **Dispatcher blokujący** (*blocking dispatcher*, `reactivecqrs.blocking-dispatcher`): pula 32
-  wątków, na której działają właściciele agregatów i praca biblioteki z bazą danych. Swoje projekcje
-  twórz na nim przez `Props(...).withDispatcher(BlockingDispatcher.id)`.
-  ([rozdział 8](08-projections.md), [rozdział 18](18-production.md))
+  wątków, na której działają właściciele agregatów i krótkie operacje biblioteki na bazie danych;
+  czekają na nią polecenia. Projekcje i budowy mają własne pule. ([rozdział 18](18-production.md))
+- **Dispatcher budów** (*build dispatcher*, `reactivecqrs.build-dispatcher`): pula 8 wątków, na której
+  projekcje budują się z magazynu zdarzeń, usuwane są wycofane budowy i działają zadania online.
+  ([rozdział 18](18-production.md))
 - **Dispatcher handlerów** (*handler dispatcher*, `reactivecqrs.handler-dispatcher`): pula 32 wątków,
   na której działają handlery poleceń, więc wolne handlery spowalniają tylko polecenia.
   ([rozdział 5](05-command-flavors.md), [rozdział 18](18-production.md))
+- **Dispatcher projekcji** (*projection dispatcher*, `reactivecqrs.projection-dispatcher`): pula 16
+  wątków, na której działają projekcje. Swoje twórz na nim przez
+  `Props(...).withDispatcher(BlockingDispatcher.projections)`; projekcje zarządzane trafiają tam same.
+  ([rozdział 8](08-projections.md), [rozdział 18](18-production.md))
 - **Dociąganie** (*pull*): przy kontroli przepływu szyna zdarzeń prosi właścicieli, żeby ponownie
   opublikowali wstrzymane zdarzenia dla subskrybenta, gdy połowa jego okna jest już wolna.
   ([rozdział 9](09-projection-failures.md))
@@ -227,6 +233,8 @@ odsyła cię do innego („zob. *Przestrzeń*”), właśnie tam znajdziesz peł
   przez odtworzenie zdarzeń albo z migawki i zdarzeń po niej. ([rozdział 6](06-events.md),
   [rozdział 13](13-snapshots.md))
 - **Okno** (*window*): zob. *Kontrola przepływu*. ([rozdział 9](09-projection-failures.md))
+- **Operations** (`Operations`, `GetProblems`): po jednym na węzeł; każdy odpowiada za cały system, co
+  jest teraz nie tak, jak bardzo to pilne i co można z tym zrobić. ([rozdział 18](18-production.md))
 - **Opóźnione zapytanie** (*delayed query*): zapytanie do projekcji, które czeka na szukane dane, ale
   najdłużej do wyznaczonego terminu; piszesz je przez `delayIfNotAvailable`. Gdy czas minie,
   odpowiada `None`. ([rozdział 8](08-projections.md))
@@ -263,8 +271,9 @@ odsyła cię do innego („zob. *Przestrzeń*”), właśnie tam znajdziesz peł
   łącznie najwyżej 10 prób. ([rozdział 5](05-command-flavors.md))
 - **Poller outboxu** (*outbox poller*, `OutboxPollerActor`): jeden na system. Co 30 sekund przegląda
   outbox i każe właścicielom ponownie opublikować czekające zdarzenia: 3 i 6 minut po pierwszej
-  próbie; po 10 minutach zgłasza je jako niedostarczone, a potem próbuje co 30 minut.
-  ([rozdział 4](04-first-command.md), [rozdział 9](09-projection-failures.md))
+  próbie; po 10 minutach zgłasza je jako niedostarczone, a potem próbuje co 30 minut. Po utracie węzła
+  nie czeka z tym, co zapisano wcześniej. ([rozdział 4](04-first-command.md),
+  [rozdział 9](09-projection-failures.md), [rozdział 17](17-cluster.md))
 - **Ponowna publikacja** (*re-publication*): ponowne wysłanie zdarzeń przez właściciela: tych jego
   zdarzeń, które wciąż czekają w outboxie, albo zakresu, o który projekcja poprosiła, żeby wypełnić
   lukę. ([rozdział 9](09-projection-failures.md))
@@ -280,6 +289,9 @@ odsyła cię do innego („zob. *Przestrzeń*”), właśnie tam znajdziesz peł
 - **Projekcja zarządzana** (*managed projection*): projekcja uruchomiona przez `Projections.start`,
   dzięki czemu prowadzi ją nadzorca, który potrafi przebudować ją z magazynu zdarzeń bez przestoju.
   Projekcje z efektami ubocznymi pozostają niezarządzane. ([rozdział 10](10-rebuilding-projections.md))
+- **Przez referencję** (*by reference*): sposób wysyłania w klastrze dostarczenia zbyt dużego na jeden
+  komunikat: podróżują same wersje, a zdarzenia i stan węzeł subskrybenta czyta z magazynu.
+  ([rozdział 17](17-cluster.md))
 - **Przebudowa** (*rebuild*): ponowne wypełnienie projekcji z magazynu zdarzeń, w całości (nowa
   budowa) albo w miejscu, dla wybranych agregatów (przebudowa celowana).
   ([rozdział 10](10-rebuilding-projections.md))

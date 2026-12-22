@@ -67,7 +67,7 @@ object ProjectionUpdates {
       val subs = new PostgresSubscriptionsState(stores.typesNamesState).initSchema()
       val docs = new PostgresDocumentStore[Counter]("updates", stores.mpjsons, new NoopDocumentStoreCache)
       val samples = new Samples
-      val listener = system.actorOf(Props(new Listener(subs, docs, state, samples)).withDispatcher(BlockingDispatcher.id))
+      val listener = system.actorOf(Props(new Listener(subs, docs, state, samples)).withDispatcher(BlockingDispatcher.projections))
       val bus = system.actorOf(Props(new EventsBusActor()))
       val gen = system.actorOf(Props(new UidGeneratorActor(stores.aggregatesUids, stores.commandsUids, stores.sagasUids)))
       val commands = system.actorOf(AggregateCommandBusActor(new CounterContext, gen, stores.eventStore, stores.commandResponseState, bus))

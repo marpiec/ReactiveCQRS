@@ -151,8 +151,8 @@ with live events. From now on the registry says: `e10-cart-names`, active build 
 > adds a suffix such as `_v3_b4`, the document store adds `projection_` in front, and PostgreSQL
 > allows 63 characters: a store whose full name would be longer fails as it is created.
 
-You do not need `.withDispatcher(BlockingDispatcher.id)` for managed projections, by the way: the
-supervisor creates every instance on the blocking dispatcher for you.
+You do not need `.withDispatcher(BlockingDispatcher.projections)` for managed projections, by the way: the
+supervisor creates every instance on the projections' dispatcher for you.
 
 ## Shipping a new version
 
@@ -173,7 +173,8 @@ That's all you do. What happens next:
   transaction per chunk.
 - Once build 2 has every event, the registry switches in one update. Build 2 answers from then on.
 - Build 1 leaves the event bus and stops; its tables, subscription versions and failure records are
-  dropped.
+  dropped in the background, while build 2 answers. A drop that fails (somebody's report holds a lock on
+  the table, say) is tried again every 10 minutes (`dropRetryAfter`).
 
 E10 runs both releases, each in an actor system of its own, as a redeploy starts the application
 again; `RebuildSpec` checks that version 1 served the names as typed and version 2 serves them in
@@ -188,8 +189,8 @@ Projection e10-cart-names switched to build 2 (version 2)
 Projection e10-cart-names: build 1 is dropped
 ```
 
-You can also ask the supervisor. `GetBuilds` is answered with `Builds(name, active, building,
-caughtUp)`:
+You can also ask the supervisor. `GetBuilds` is answered with a `Builds`: its `name`, `active`,
+`building`, `caughtUp` and a few fields you meet below:
 
 <!-- snippet: e10/RebuildSpec.scala#getBuilds -->
 ```scala
@@ -256,19 +257,38 @@ The status also answers the two questions everyone asks while a long build runs:
   reconciliation walks the aggregates once more, so in `Reconciling` both start again. Until the
   store has counted them, both are 0.
 - **Does it move?** `lastProgressAt` is when the projection last applied a chunk or the builder last
-  read a page. When something keeps the build from moving while it tries again by itself, `retrying`
-  says what and `retryingSince` since when: `the store could not be read: ...`, `the projection could
-  not apply a chunk: ...`, or, with the phase `Waiting`, that the builder or the build's instance
-  stopped and starts again. With `Waiting`, `retrying` also says what keeps a build that has caught up
-  from taking over, which only you can end: `caught up; 3 failed subscriptions keep it from replacing
-  the active build: retry or skip them ...` ([chapter 21](21-rebuilds-and-repairs.md)), a context
-  missing from `ProjectionsSettings.contexts`, or a registry that another process changed. With
-  `Starting`, it says why the projection's own instance does not start. Once the build moves,
-  `retrying` is empty again.
+  read a page. When something fails and is tried again by itself, `retrying` says what and
+  `retryingSince` since when: `the store could not be read: ...`, `the projection could not apply a
+  chunk: ...`, or, with the phase `Waiting`, that the builder or the build's instance stopped and starts
+  again. `retryingKind` is set when the database is the one that refuses (`NO_CONNECTION`, `LOCK` and so
+  on). With `Starting`, `retrying` says why the projection's own instance does not start. Once the build
+  moves, it is empty again.
 
 So a status with an old `lastProgressAt` and nothing in `retrying` means one long step, usually your
-projection applying a chunk; one with `retrying` set means the build waits for something else to come
-back, and tells you what.
+projection applying a chunk; one with `retrying` set means something failed, and tells you what.
+
+### What a build waits for
+
+A build can also stand still with nothing wrong at all, like a car at a red light. Then `GetBuilds`
+says which light it is, in `waitsFor`, and since when, in `waitsSince`:
+
+| `waitsFor` | What the build waits for | What you do |
+|---|---|---|
+| `Turn` | its turn: as many builds run as may at once | nothing |
+| `Hold(why)` | the store to be ready for builds ("Holding builds" below) | nothing |
+| `FailedRecords(failed, retrying, database)` | it has every event, but `failed` subscriptions gave up; `retrying` more are tried again by themselves | retry or skip the failed ones ("A build that will not switch" below) |
+| `TargetedRebuilds(count, failure)` | it has every event; targeted rebuilds asked for meanwhile run in it first | nothing; `failure` says what the one at work failed with, if it did |
+| `BusConfirmation(nodes)` | the event buses of these nodes to confirm that they send it events; they are asked again | restart a node that stays on the list |
+| `ChangedRegistry` | another process changed the registry under it | restart the application |
+| `MissingContext(types)` | an aggregate context that `ProjectionsSettings.contexts` lacks | add it and deploy |
+
+The same answer says what the build that serves is still doing to its own tables (`activeWork`: a
+targeted rebuild, or catching up after an abandoned build), and which tables stay in the database though
+nothing needs them, and why (`notDropped`). A projection is up to date once `building` and `activeWork`
+are both empty; tables that wait to be dropped only take up disk space.
+
+> **Tip:** these are types, not texts, and the lists are closed. Show each in your own words, in your
+> users' language, with a `match`: the compiler tells you when a new version of the library adds one.
 
 > **Remember:** a build that is interrupted (you stop the application, or it crashes) carries on
 > from where it was at the next start; it does not begin again. But deploy version 3 while version 2
@@ -433,7 +453,8 @@ val started = cartNames ? RebuildProjection
 
 The same dance follows: build 2 fills from the store while build 1 serves, then the switch and the
 drop. While a build or a targeted rebuild is already running, the supervisor answers
-`RebuildRefused(reason)` instead.
+`RebuildRefused(reason)` instead. A targeted rebuild that keeps failing is no obstacle: the new build
+reads everything again, so it does away with it.
 
 > **Tip:** a rebuild can also be the quickest cure for a projection that fell far behind, say after
 > a long outage: a build reads the store a thousand events at a time, while catching up through the
@@ -443,7 +464,8 @@ drop. While a build or a targeted rebuild is already running, the supervisor ans
 
 A build replaces the active one only when it has no failed subscription. If a listener fails on
 some cart during the build (chapter 9 explains failures), the build waits: the supervisor logs a
-warning and looks again every 30 seconds. The active build serves as usual meanwhile.
+warning, `GetBuilds` answers `waitsFor = Some(FailedRecords(...))`, and the supervisor looks again
+every 30 seconds. The active build serves as usual meanwhile.
 
 To reach the build in progress, wrap your message in `ToBuildInProgress`. The supervisor forwards it
 to the build instead of the active one:
@@ -560,8 +582,9 @@ def repair(shop: Shop, cartId: AggregateId)(implicit timeout: Timeout): Aggregat
   }
 ```
 
-Work in progress does not refuse it. Another targeted rebuild that runs makes it wait its turn. A
-build in progress does it too, once it has caught up and before it replaces the active build: its
+Work in progress does not refuse it. Another targeted rebuild that runs makes it wait its turn. The
+rebuild of a whole type or organization also waits while two other projections do such work
+(`repairsAtOnce`), smaller work first; the rebuild of one cart never does. A build in progress does it too, once it has caught up and before it replaces the active build: its
 bulk pass may have read the target's events before they changed. You get the answer once the active
 build is done; the build in progress does its part before it serves. The supervisor keeps the
 waiting rebuilds in the registry, so a stop loses none: they run again at the next start.
@@ -572,7 +595,13 @@ The supervisor answers `RebuildRefused(reason)` instead when:
 - the target is not of an aggregate type the projection receives;
 - the target is an organization, and some aggregates of the projection's types do not know their
   organization yet. Aggregates stored by older versions of the library may lack it;
-  `backfillSpaces` fixes that, once (chapter 16).
+  `backfillSpaces` fixes that, once (chapter 16);
+- your `clearForRebuild` threw an exception. Step 2 is one transaction, so nothing was cleared and the
+  target keeps its documents. Fix the cause and ask again.
+
+If it was the database that refused step 2 (no connection, a lock), nothing was cleared either, and the
+supervisor tries again every 10 seconds by itself; `activeWork` shows the failure meanwhile. In a build in
+progress it tries again after any failure, and the build does not serve before it succeeds.
 
 > **Warning:** clear exactly what the target's aggregates produced. Clear less, and stale data stays
 > behind. Clear more, and it is gone for good: the rebuild gives back only the target's events.
@@ -635,13 +664,18 @@ From that rate, `docs/SCALING.md` estimates about 4.8 hours to rebuild an events
 over 100 million events (estimated, not measured). A rebuild costs time and database load, not
 downtime: the active build serves throughout.
 
+Better than anybody's measurement is your own last build. The registry keeps one line for every build
+that took over: `registry.history("e10-cart-names")` answers with how many aggregates each read and how
+long it worked, the newest first. [Chapter 21](21-rebuilds-and-repairs.md) plans the next release with it.
+
 Things that help:
 
 - **A build reads on several threads.** `BuilderSettings(restoreThreads = 4)`, the default, reads
   four aggregates of a type at once, their events and states, on threads of the build's own; the
-  projection still gets them in the same order and chunks. Each thread holds a database connection
+  projection still gets them in the same order and chunks. An aggregate with a very long history holds up
+  only its own thread; the others read on. Each thread holds a database connection
   while it reads, so size the connection pool for `buildsAtOnce` × `restoreThreads` on top of your
-  live work. The projection applies the chunks one at a time.
+  live work ([chapter 18](18-production.md), step 1). The projection applies the chunks one at a time.
 - **State-only projections do less work.** When every listener of a projection is an
   `AggregateListener`, as in `CartNames`, the build skips the history: it hands over each
   aggregate's final state, once.
@@ -655,7 +689,8 @@ Things that help:
   reads the store and writes tables of its own.
 - **Large events?** `ProjectionsSettings(..., builder = BuilderSettings(pageSize = ..., chunkEvents
   = ...))` sets how many aggregates a build reads at once and how many events it applies at once:
-  1 000 each by default, and at most 64 MB of events per page and 16 MB per chunk.
+  1 000 each by default, and at most 64 MB of events and states per page and 16 MB per chunk. A single
+  event or state larger than a chunk goes in a chunk of its own.
   `BuilderSettings` lives in `io.reactivecqrs.core.rebuild.ProjectionBuilder`.
 
 > **Under the hood:** a build has three phases. The bulk pass reads the projection's types in the
@@ -678,7 +713,7 @@ Things that help:
   switches in one update and drops the old tables; `whileBuilding` says what the old build does
   meanwhile.
 - `RebuildProjection`, `GetBuilds`, `GetBuildStatus` and `ToBuildInProgress` start, watch and
-  unblock builds.
+  unblock builds: `retrying` says what failed, `waitsFor` what the build waits for.
 - `RebuildAggregates` repairs one aggregate, type or organization in place, through your
   `clearForRebuild`.
 - A projection depends on each aggregate's own order and on the order of its `listeners`' types,

@@ -147,7 +147,7 @@ supervisor if it is managed: the supervisor passes them on.
 
 | You send | You get back | Good to know |
 |---|---|---|
-| `GetProjectionStatus` | `ProjectionStatus(projectionName, failures, retrying, waitingForGap, failuresTotal)` | `failures`: the oldest 100, each `SubscriptionFailure(subscriptionType, aggregateType, aggregateId, version, error, since)` with its error cut to 500 characters; `failuresTotal`: all of them; `retrying` and `waitingForGap`: at most 1 000 aggregate ids each. |
+| `GetProjectionStatus` | `ProjectionStatus(projectionName, failures, retrying, waitingForGap, failuresTotal, waitingForDatabase, databaseFailure)` | `failures`: the oldest 100, each `SubscriptionFailure(subscriptionType, aggregateType, aggregateId, version, error, since)` with its error cut to 500 characters; `failuresTotal`: all of them; `retrying`, `waitingForGap` and `waitingForDatabase`: at most 1 000 aggregate ids each. `databaseFailure`: why the database refuses the last ones, `DatabaseWait(kind, text, error, since, aggregates)` ([chapter 9](09-projection-failures.md)). |
 | `RetryFailedSubscription(aggregateId)` | `FailedSubscriptionsHandled(aggregateId, count)` | Asks the owner for the failed versions again; each failure is cleared once its version is applied. `count`: the failed subscriptions of that aggregate (one per listener kind). |
 | `RetryAllFailedSubscriptions` | `FailedSubscriptionsRetried(count)` | Retries every failure, 20 per second. |
 | `SkipFailedVersion(aggregateId)` | `FailedSubscriptionsHandled(aggregateId, count)` | Marks each failed version as applied without applying it, then carries on from the next version; missing versions only with `pastMissing = true`. |
@@ -197,10 +197,10 @@ The `ActorRef` that `Projections.start` returns. Messages from
 
 | You send | You get back | Good to know |
 |---|---|---|
-| `RebuildProjection` | `RebuildStarted(build)` or `RebuildRefused(reason)` | Starts a new build of the projection's current version; it replaces the active build once it has caught up. Refused while another build or a targeted rebuild runs. |
-| `RebuildAggregates(target)`, with `RebuildTarget.OneAggregate(id)`, `RebuildTarget.OneType(aggregateType)` or `RebuildTarget.OneSpace(spaceId)` | `AggregatesRebuilt(target, aggregates)` when done, or `RebuildRefused(reason)` | Rebuilds in place, on the active build. The answer comes only when the rebuild has finished, so give the ask a generous timeout. Refused when the projection does not implement `clearForRebuild`, while a build is in progress, and for an organization while some of its aggregates have no space yet. |
-| `GetBuilds` | `Builds(name, active, building, caughtUp, heldBy)` | `active` and `building` are `Option[BuildRecord]`, each `BuildRecord(name, number, version, suffix, subscriber, contexts, position)`; the building one's `position` is the one its builder saved last. `caughtUp`: the build in progress has every event. `heldBy`: why a `BuildHold` keeps the build waiting. |
-| `GetBuildStatus` (from `ProjectionBuilder`) | `BuildStatus(phase, position, eventsSent, gapsFilled, handedOver, unreadable, heldBy, reportedAt, readingMillis, replayingMillis, waitingMillis, typeIndex, types, aggregatesTotal, aggregatesRead, lastProgressAt, retrying, retryingSince)` | The running builder's status: `phase` is `Bulk`, `GoingLive`, `Reconciling` or `CaughtUp`; without a builder at work, `Waiting` or `NoBuild`. Answers for a targeted rebuild's builder too. The three timings: where its time went (reading, replaying, waiting for the projection). `typeIndex` of `types`: the type the bulk pass reads, in the listeners' order. `aggregatesRead` of `aggregatesTotal`: how far the pass at work is. `lastProgressAt`: when it last moved. `retrying`, `retryingSince`: why it does not move now while it tries again, and since when. |
+| `RebuildProjection` | `RebuildStarted(build)` or `RebuildRefused(reason)` | Starts a new build of the projection's current version; it replaces the active build once it has caught up. Refused while another build or a targeted rebuild runs, but not for a targeted rebuild that keeps failing. |
+| `RebuildAggregates(target)`, with `RebuildTarget.OneAggregate(id)`, `RebuildTarget.OneType(aggregateType)` or `RebuildTarget.OneSpace(spaceId)` | `AggregatesRebuilt(target, aggregates)` when done, or `RebuildRefused(reason)` | Rebuilds in place, on the active build. The answer comes only when the rebuild has finished, so give the ask a generous timeout. A type or an organization may wait for its turn (`repairsAtOnce`); while a build is in progress, both builds are repaired. Refused when the projection does not implement `clearForRebuild` or its `clearForRebuild` throws, when the projection does not receive the type, and for an organization while some aggregates have no space yet. |
+| `GetBuilds` | `Builds(name, active, building, caughtUp, heldBy, waitsFor, waitsSince, activeWork, notDropped)` | `active` and `building` are `Option[BuildRecord]`, each `BuildRecord(name, number, version, suffix, subscriber, contexts, position)`; the building one's `position` is the one its builder saved last. `caughtUp`: the build in progress has every event. `heldBy`: why a `BuildHold` keeps the build waiting. `waitsFor`, `waitsSince`: what the build waits for, one of `BuildWait`'s cases. `activeWork`: what the active build still does to its own tables (`CatchingUp`, `RebuildingPart`). `notDropped`: tables that could not be dropped, or that nothing shows to be the projection's ([chapter 10](10-rebuilding-projections.md)). |
+| `GetBuildStatus` (from `ProjectionBuilder`) | `BuildStatus(phase, position, eventsSent, gapsFilled, handedOver, unreadable, heldBy, reportedAt, readingMillis, replayingMillis, waitingMillis, typeIndex, types, aggregatesTotal, aggregatesRead, lastProgressAt, retrying, retryingSince, retryingKind)` | The running builder's status: `phase` is `Bulk`, `GoingLive`, `Reconciling` or `CaughtUp`; without a builder at work, `Waiting` or `NoBuild`. Answers for a targeted rebuild's builder too. The three timings: where its time went (reading, replaying, waiting for the projection). `typeIndex` of `types`: the type the bulk pass reads, in the listeners' order. `aggregatesRead` of `aggregatesTotal`: how far the pass at work is. `lastProgressAt`: when it last moved. `retrying`, `retryingSince`: why it does not move now while it tries again, and since when; `retryingKind`: the database's reason, when it is the database. |
 | `SkipAggregate(aggregateId)`, alone or in `ToBuildInProgress` | `AggregateSkipped(aggregateId, upTo, subscriptions)` or `RebuildRefused(reason)` | Skips every version of the aggregate in that build, at any phase; its record of a failed restore says skipped ([chapter 10](10-rebuilding-projections.md)). |
 | `ToBuildInProgress(message)` | Whatever the build in progress answers, or `RebuildRefused("no build is running")` | For example `ToBuildInProgress(RetryAllFailedSubscriptions)`: a build with failed subscriptions does not replace the active one. |
 | Anything else (your queries, `GetProjectionStatus`, the retry messages) | The answer of the instance that serves | The supervisor forwards it, keeping you as the sender. |
@@ -219,6 +219,15 @@ One per system. Messages from `io.reactivecqrs.core.aggregate.SquashScheduler._`
 | `Run` | Nothing | Starts a run now, unless one is still going. Its timer sends it every hour, the first time a minute after start. |
 
 ---
+
+## The whole system (`Operations`)
+
+One per node, all under the same name; any of them answers for the cluster. From
+`io.reactivecqrs.core.operations`.
+
+| You send | It answers | Notes |
+|---|---|---|
+| `Operations.GetProblems` | `Problems(at, answeredBy, nodes, problems)` | Everything that is wrong now, the most urgent first; an empty list means that every source answered and none had a problem. Each `Problem(code, subject, cause, since, affects, record, node)` also has a `severity` (`NeedsOperator`, `RetriesItself`, `Information`) and `actions`. `ProblemCode.all` lists the codes ([chapter 18](18-production.md)). |
 
 ## Saga runners (`SagaRunner`)
 
@@ -249,6 +258,10 @@ Not messages, but calls your application makes, mostly at start or as one-off jo
 | `eventStore.restoreFailures(filter)` | `Seq[RestoreFailure]` | The aggregates that could not be restored, by type, space or projection ([chapter 18](18-production.md)). |
 | `RestoreCheck.run(eventStore, contexts)` | `RestoreCheck.Report` | Before an upgrade: restores every aggregate with this code and records those that fail. |
 | `OnlineJobs.start(system, OnlineJobsSettings(eventStore, spaceOf))` | The runner's `ActorRef` (`GetOnlineJobsStatus`, `RetryOnlineJobs`) | Runs the online jobs in the background ([chapter 18](18-production.md)); `eventStore.releaseBuildHold()` releases held builds for good. |
+| `UpdatePlan.read(code, contexts, recorded)` | `Seq[PlannedBuild]` | Before an upgrade, with the new code: which projections it will build, why, and about how long (`estimate`). It only reads ([chapter 21](21-rebuilds-and-repairs.md)). |
+| `registry.history(name)` | `Seq[FinishedBuild]` | The projection's finished builds, the newest first: aggregates read, time worked, size. |
+| `Operations.start(system, OperationsSources(...))` | The `ActorRef` to ask for `GetProblems` | On every node, at start ([chapter 18](18-production.md)). |
+| `DatabaseSessions.blocking(atLeast)` | `Seq[BlockingSession]` | When everything waits: the database sessions that hold a lock others have waited for at least that long. |
 | `StoredDataCheck.usersOf(className)` | `StoredDataCheck.ClassUsers(className, events, archived, aggregates)` | Before removing an event class from the code: when `events` and `archived` are both 0, nothing uses it. |
 | `projections.retire(name)` | `Unit` | At start, for each managed projection removed from the code; it drops its tables, versions and failures. |
 | `subscriptionsState.clearSubscriptionsInfo(subscriberName)` | `Unit` | For an unmanaged projection removed from the code: forgets the versions and failures stored under its class name. |
@@ -281,15 +294,21 @@ These are the values in the code; the last column says where to change them.
 | Idempotent responses kept | 30 days | `PostgresCommandResponseState(mpjsons, typesNames, retention)` |
 | Delivery deadline | 10 minutes | `DeliveryOptions(deadline)` |
 | Window per subscriber | 10 000 events and 64 MB | `DeliveryOptions(window, windowBytes)` |
-| Outbox poller | a poll every 30 s; publishes again at 3 and 6 minutes; "undelivered" at 10; then every 30 minutes; at most 1 000 aggregates per poll | `OutboxPollerOptions`, `RedeliveryPolicy.Options` |
+| Outbox poller | a poll every 30 s; publishes again at 3 and 6 minutes; "undelivered" at 10; then every 30 minutes; at most 1 000 aggregates per poll; after a node is lost, what was stored before goes out at the next poll | `OutboxPollerOptions`, `RedeliveryPolicy.Options` |
 | Projection retries of a failing listener | about 2 minutes (1 s doubling up to 30 s, 9 attempts) | `ProjectionActorOptions(retries)` |
 | A gap is given up | after 10 minutes | `ProjectionActorOptions(gapGiveUpAfter)` |
+| A database that refuses an aggregate's deliveries is given up | after 1 hour, tried every 30 seconds | `ProjectionActorOptions(databaseGiveUpAfter)` |
 | Aggregates per projection transaction | up to 100 | `ProjectionActorOptions(maxBatchesPerTransaction)` |
 | Builds at the same time | 2 | `ProjectionsSettings(buildsAtOnce)` |
+| Projections that rebuild a type or an organization in place at the same time | 2 | `ProjectionsSettings(repairsAtOnce)` |
+| A drop of a retired build that failed is tried again | every 10 minutes | `ProjectionsSettings(dropRetryAfter)` |
 | Squash scheduler | first run after 1 minute, then every hour, up to 100 aggregates per type per run | `SquashSchedulerOptions` |
 | Push subscriptions | expire after 10 minutes without renewal | `SubscribableProjectionActor(subscriptionTTL)` |
-| Threads for owners and database work | 32 | `reactivecqrs.blocking-dispatcher` |
+| Threads for owners and short database work | 32 | `reactivecqrs.blocking-dispatcher` |
+| Threads for projections | 16 | `reactivecqrs.projection-dispatcher` |
+| Threads for builds, drops of retired ones, and online jobs | 8 | `reactivecqrs.build-dispatcher` |
 | Threads for command handlers | 32 | `reactivecqrs.handler-dispatcher` |
+| Connections in the JDBC pool | 64 for these defaults: one per thread of the first three pools, and `buildsAtOnce` × `restoreThreads` (8) | your `ConnectionPoolSettings(maxSize)` |
 | Hand-over of sharded owners | 90 s | `pekko.cluster.sharding.handoff-timeout` |
 | A message between nodes | 248 KiB (Pekko's 256 KiB frame, less 8 KiB) | `pekko.remote.artery.advanced.maximum-frame-size` |
 

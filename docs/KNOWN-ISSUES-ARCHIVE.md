@@ -8,6 +8,35 @@ lists them all. Each entry is as it was when it was closed. Severity and confide
 
 ### Managed projections in 1.0.9
 
+#### F281 — A targeted rebuild during a build that started with no active build, under `ServeStale`, makes the only instance acknowledge every live event unapplied
+
+High, likely; fixed for 1.0.9 (22/12/2026, unreleased); continues F192. In a first build one instance serves and is
+built. A targeted rebuild for the serving build told it `ServeUnchanged`, as it tells an old build whose code may not
+fit its documents, and it took no event any more. It is told so now only when the build in progress is another instance.
+`ProjectionsSpec`: "F281 a rebuild of one aggregate during a first build that serves stale leaves the projection
+taking events". Details under F281 in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §3 (note
+[RBLD-1](risk-assessment-2/rebuilds.md)).
+
+#### F283 — A build's queued targeted rebuild that fails at its reset is dropped, and the build switches in with the erased values
+
+High, likely; fixed for 1.0.9 (22/12/2026, unreleased); continues F192. A reset that fails has changed nothing, so
+its target keeps what it had. The build in progress now tries its reset again every `restartAfter` until it succeeds, and does
+not switch in before; its status says why. The active build's reset is tried again while the database is what
+failed; on another failure the requester gets `RebuildRefused` with the reason. A projection without
+`clearForRebuild` refuses at once, as before. `ProjectionsSpec`: "F283 a build whose reset for an erasure fails once clears
+and rebuilds the aggregate before it switches in", "F283 a build whose reset keeps failing does not switch in, and its
+status says why". Details under F283 in [RISK-ASSESSMENT-2.md](RISK-ASSESSMENT-2.md) §3 (note
+[RBLD-4](risk-assessment-2/rebuilds.md)).
+
+#### F305 — The batched delete of a retired build's subscription rows rescans what it deleted: quadratic while vacuum is held back
+
+Medium, suspected; fixed for 1.0.9 (22/12/2026, unreleased); continues F217. `SubscriptionsState.clearVersions` deletes
+a page of 10 000 rows starting where the last page ended in the unique index, so no page passes over the rows deleted
+before it. The drop itself runs on a child of the supervisor (`Retirement`, B5), a page per message, so neither the
+projection's queries nor a stop wait for it (the part of F217 that was the drop). `ProjectionsSpec`: "B5, O1 queries
+are answered while a retired build's table cannot be dropped, which is said and done again"; `PostgresSubscriptionsStateSpec`: "F305 a
+subscriber's versions are forgotten a part at a time, of every kind, and no other subscriber's". Notes [PROJ-5](risk-assessment-2/projections.md), [RBLD-7](risk-assessment-2/rebuilds.md).
+
 #### F361 — A fresh build could drop another projection's table or share it until retirement
 
 High, confirmed and fixed. F354 compared unquoted PostgreSQL names case-sensitively.
@@ -64,7 +93,250 @@ runs, and `applyChunk` skips the items of purged aggregates as deliveries are sk
 covers targeted builders. `ProjectionsSpec`: "F313 a purge is refused while the active build catches
 up"; `ProjectionDeliverySpec`: "F313 a chunk item of an aggregate whose organization was purged writes nothing".
 
+#### F367 — A targeted rebuild during a first build is undone by what the build read before it
+- **High**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- A first build serves while it is built, so a rebuild of one aggregate ran at once. The builder may have read that aggregate before it was rewritten (an erasure), and applied the old value after the rebuild had cleared it.
+- **Fix:** such a rebuild runs at once and once more when the build caught up, and the build does not switch in before. No rebuild of the active build runs beside its catch-up.
+- **Test:** `ProjectionsSpec` "F367 an erasure during a first build is not undone by what the build read before it".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F368 — A build switches in on the word of any builder
+- **High**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- `BuildCaughtUp` counted from any sender, so the late message of a builder that was replaced could switch in a build that was not complete.
+- **Fix:** it counts from the build's own builder only, and a new build starts as not caught up.
+- **Test:** `ProjectionsSpec` "F368 a build does not switch in on the word of a builder that is not its own".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F369 — An instance that stops during a catch-up or a rebuild for an erasure leaves the work waiting for good
+- **Medium**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- **Fix:** the catch-up ends with its instance and runs again with the next one; a build whose instance stopped is not caught up before its next job starts.
+- **Test:** `ProjectionsSpec` "F369 a catch-up whose projection starts again meanwhile runs again", "F369 a build whose instance stops while it rebuilds an aggregate for an erasure starts again, does it, and switches in".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F370 — Interrupted rebuilds are lost when the registry cannot be read at the start
+- **Medium**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- The next request then saved its own list over the one that was not read.
+- **Fix:** the list is read again until it is known, and nothing is saved before.
+- **Test:** `ProjectionsSpec` "F370 a rebuild that a stop interrupted is not lost when the registry cannot be read at the start".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F371 — An interrupted rebuild whose reset fails is dropped, and nobody is told
+- **Medium**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- **Fix:** a rebuild whose requester is gone is tried again every `restartAfter` until its reset succeeds.
+- **Test:** `ProjectionsSpec` "F371 a rebuild that a stop interrupted is tried again when its reset fails, as no one is left to be told".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F372 — `UpdatePlan.read` fails on a database that 0.12 last ran on
+- **Medium**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/ProjectionRegistry`, `rebuild/UpdatePlan`
+- **Fix:** a missing table of the registry reads as an empty one. A host that completes 0.12's versions before the first start passes them as `recorded`.
+- **Test:** `ProjectionRegistrySpec` "F372 a plan reads a database of 0.12, which has the read models' subscriptions and no registry".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F373 — Wide work that fails keeps its turn while it waits to be tried again
+- **Low**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- **Fix:** it gives the turn back, and asks for one when it is tried again.
+- **Test:** `ProjectionsSpec` "F373 wide work that fails gives its turn to another projection until it is tried again".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F374 — A drop that waits for a lock holds up every other change of the projection's record
+- **Medium**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/ProjectionRegistry`
+- The drop locked the projection's row and then waited for the table; a switch or a rebuild's record waited behind it.
+- **Fix:** the drop reads the row without a lock. A build number is never used again, so a build that is neither active nor in progress stays so.
+- **Test:** `ProjectionRegistrySpec` "F374 a build's drop that waits for a lock holds up no other change of the projection's record".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F375 — A fatal error in a thread that reads for a build stops the build without a word
+- **Medium**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/ProjectionBuilder`
+- A stack overflow while a state is restored ended the read, and the builder waited for its answer for good.
+- **Fix:** a stack overflow in an event handler or in the JSON fails that aggregate, as any error of its handlers does, wherever the library restores a state (`Errors.contained`, F250); another fatal error reaches the builder.
+- **Test:** `ProjectionBuilderSpec` "F375 a fatal error in a thread that restores fails its aggregate, and the build goes on".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F388 — A rebuild asked for while the active build catches up is never done when a new build starts
+- **Medium, confirmed by its test** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- It waits for the end of the catch-up. Where the catch-up ended because of the new build, nothing started it, and it stood in the way of further rebuilds and of purges.
+- **Fix:** both ends of a catch-up start what waits.
+- **Test:** `ProjectionsSpec`, the two scenarios of F388.
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F389 — A build replaced while it clears an aggregate leaves a rebuild behind that never ends
+- **Medium, confirmed by its test** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- The answer was matched by the build that serves, which had changed, so everything asked for later waited.
+- **Fix:** the answer is matched by the instance that was asked. At a switch, what was left to rebuild in the old build is dropped, as the new one has it; it is done again only for those who wait for the answer.
+- **Test:** `ProjectionsSpec` "F389 a build replaced while it cleared an aggregate leaves no rebuild behind that others wait for".
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F390 — A rebuild that can never be done stops every other one, and a new build
+- **Medium, confirmed by its test** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- Continues F371: with no one left to tell, it was tried again for ever, alone.
+- **Fix:** after each failure the others go first, one at a time, and `RebuildProjection` is accepted, which does away with it. A purge still waits, and says for what.
+- **Test:** `ProjectionsSpec` "F390 a rebuild that cannot be done lets the others past it, and a new build does away with it".
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F391 — A slot granted before a restart starts a build that not every bus delivers to
+- **Low, confirmed by its test** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- **Fix:** a grant counts only for the request made since.
+- **Test:** `ProjectionsSpec` "with the buses of two nodes (M5), the build replaced at a switch stops only once both removed it".
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F392 — A catch-up loses its turn when a build starts beside it
+- **Low, confirmed by its test** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- More projections than `repairsAtOnce` could then do wide work.
+- **Fix:** a catch-up that runs keeps its turn.
+- **Test:** `ProjectionsSpec` "F392 a catch-up keeps its turn while a new build runs beside it".
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F393 — A rebuild accepted while the registry cannot be read is lost when the instance that serves stops
+- **Low, confirmed by its test** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- **Fix:** the supervisor keeps it over the restart.
+- **Test:** `ProjectionsSpec` "F393 a rebuild accepted while the registry cannot be read is done though the projection's instance stops".
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F394 — A build whose start committed, its answer lost, blocks `RebuildProjection` until a restart
+- **Low, confirmed by its test** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- Every further request failed with "is being built already".
+- **Fix:** the next request finds the build in the registry and goes on with it (as F235 for the switch).
+- **Test:** `ProjectionsSpec` "F394 a build whose start committed, its answer lost, is the one built when it is asked for again".
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F399 — The checks of a build that waits to switch multiply
+- **Low, by reading** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- **Fix:** one check is due at a time.
+- **Test:** none of its own; it only cost messages.
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F400 — A restart drops the tables of a replaced build that still takes deliveries
+- **Low, by reading** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `rebuild/Projections`
+- **Fix:** a build is dropped once its instance stopped.
+- **Test:** `ProjectionsSpec` "with the buses of two nodes (M5), the build replaced at a switch stops only once both removed it".
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
 ### Delivery and subscriptions
+
+#### F401 — A skip of a failure that is being retried does nothing
+- **High for an operator, seen on a live server** (a test installation of Neula) · **Fixed for 1.0.9** (22/12/2026, unreleased) · `projection/ProjectionActor`
+- A retry takes the failure out of the failures the skip looked in, while the status still listed it. A build that goes live retries
+  its failures, and the retry of versions the store lacks waited for them for `gapGiveUpAfter` (10 minutes): a skip sent meanwhile
+  answered 0 and did nothing, and the build did not switch.
+- **Fix:** a skip ends the retry first. The deliveries that wait for the failed version are answered as failed, and are asked for
+  again after the skip. While a batch of the aggregate is being applied, the skip still answers 0, as the batch may be applying the very version.
+- **Test:** `ProjectionDeliverySpec` "F401 a failure that is being retried can be skipped, and what waits for its versions comes again" (seen red).
+- **Found:** the live test of the 1.0.9 work (22/12/2026).
+
+#### F402 — A hole of the store that is retried is recorded again as versions that may still come
+- **Medium, confirmed by its test** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `projection/ProjectionActor`
+- After the retry's 10 minutes the record said "versions from 26 are missing: asked 8 times ..." instead of "versions from 26 to 27
+  are missing from the store". The problem's code changed with it from `RECORD_HAS_A_GAP` to `RECORD_FAILS`, whose action leaves out the
+  whole aggregate, and a skip passed one version of the hole at a time, each after 10 minutes more.
+- **Fix:** a retried failure of versions the store lacks is recorded as that again, with the end of its hole.
+- **Test:** `ProjectionDeliverySpec` "F402 a hole of the store that is retried and does not fill is given up as what it is, whole, so one skip passes it" (seen red).
+- **Found:** the live test of the 1.0.9 work (22/12/2026).
+
+#### F397 — A node that was out of reach before it left can hide a later loss at its address
+- **Low, confirmed by its test** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `cluster/Members`
+- **Fix:** what was noted of a node goes when it leaves.
+- **Test:** `MembersSpec` "F397 that a node was out of reach before it left says nothing of the one that comes at its address and is lost".
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F398 — `Operations` waits for ever for a read on a connection that never answers
+- **Low, confirmed by its test** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `operations/Operations`, `eventstore/PostgresEventStoreState`
+- Every later answer then said `NO_ANSWER` for that source. The outbox poller's count of failed restores had no limit of its own either.
+- **Fix:** a read is given up after `readTimeout` (5 minutes) and done again; the count ends after a minute.
+- **Test:** `OperationsSpec` "F398 a read on a connection that never answers is given up, and the database read again".
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F376 — A delivery by reference that cannot be read is recorded at a version already applied
+- **Medium**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `projection/ProjectionActor`
+- **Fix:** the failure names the first version not applied, so a retry asks for that one. A delivery that was cut for the read is no longer queued twice.
+- **Test:** `DeliveryByReferenceSpec` "F376 one that cannot be read, of versions applied in part, fails at the first version not applied, and a retry applies that one".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F377 — The hour after which a refusal is recorded counts time in which nothing was tried
+- **Medium**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `projection/ProjectionActor`
+- After an outage of an hour, one refused statement was enough to record a failure.
+- **Fix:** the time starts at the first refusal of the aggregate's own work.
+- **Test:** `ProjectionGroupsSpec` "F377 the time the database was out of reach is not counted against an aggregate's own statement".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F379 — A delivery by reference whose versions are gone fills the window until its deadline
+- **Low**, likely · **Fixed for 1.0.9** (22/12/2026, unreleased) · `projection/ProjectionActor`, `eventbus/EventsBusActor`
+- **Fix:** the projection says so to the bus (`MessageGone`), which frees the window and does not acknowledge the publication.
+- **Test:** `EventsBusActorSpec` "F379 a delivery whose versions the store has no more frees the window, and is not acknowledged to the owner"; `DeliveryByReferenceSpec` "one whose versions were squashed meanwhile is asked from the owner again".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F387 — A listener that overflows its stack ends every node its event is delivered to
+- **Medium**, confirmed by its test (without the fix the test run itself ends) · **Fixed for 1.0.9** (22/12/2026, unreleased) · `projection/ProjectionActor`
+- A stack overflow is a fatal error to Pekko, which ends the JVM. The event stays in the outbox, so it does the same to the node it is delivered to next. F250 contained it in command and event handlers only.
+- **Fix:** it fails the listener's batch, as another exception does: retried, then recorded as the aggregate's failure.
+- **Test:** `ProjectionGroupsSpec` "F387 a listener that overflows its stack fails its aggregate, not the node".
+- **Found:** while F375 was fixed (22/12/2026); in every release before 1.0.9.
+
+#### F385 — Large events that leave no state cannot go by reference
+- **Low**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `eventbus/EventsBusActor`
+- **Fix:** they go so; a delivery that removes its aggregate for good still goes as it is.
+- **Test:** `DeliveryByReferenceSpec` "a delivery that removes its aggregate, or with a hole, is never replaced by a reference".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F365 — A state or an event too large for a message between nodes never reaches a subscriber on another node, and no failure is recorded for it
+- **High** once a cluster runs with states over 248 KiB, likely · **Fixed for 1.0.9** (22/12/2026, unreleased; found 21/12/2026, no cluster was deployed) · `EventsBusActor`, `ClusterSerializer`, `delivery/DeliveryContents`, `ProjectionActor`
+- **Symptom:** the serializer replaced such a delivery with a failure that a projection did not handle, so it never answered; the bus ended the delivery at its deadline and the outbox row stayed. A failure was recorded only when a smaller version left a gap later.
+- **Fix:** a reference to the versions goes instead (`DeliveryByReference`): the bus sends it for a state it estimates too large, the serializer for any delivery over the limit after all. The projection reads the events, and the state at the delivered version, from the store of its own node, off its thread. A read the database refuses is tried again; an aggregate that cannot be restored, or a type the node has no reader of, is a recorded failure that says so.
+- **Test:** `ClusterMessageSizeSpec` "F365 a state too large for the frame reaches the listeners of a projection on another node", "F365 an event too large for the frame reaches an events listener on another node"; `ClusterSerializerSpec` "F365 a delivery larger than the limit is read on the receiving node as a reference to its versions"; `DeliveryByReferenceSpec`.
+- **Found:** the review of the improvement plan (item A3 of the [improvement plan](IMPROVEMENT-PLAN.md)).
+
+#### F298 — Lost messages keep a subscriber's window shut for good when its traffic is on aggregates held behind
+- **Medium**, suspected · **Fixed for 1.0.9** (22/12/2026, unreleased) · `eventbus/FlowControl.pulls`
+- **Fix:** when only messages past the deadline fill the window, one aggregate held behind is pulled all the same, once a deadline, as one live publication already went (F221). An answer to it opens the window.
+- **Test:** `FlowControlSpec` "F298 lost messages do not keep what is held behind them: one aggregate is pulled a deadline, until an answer opens the window".
+- **Found:** the second risk assessment (18/10/2026); note [DLV-1](risk-assessment-2/delivery.md).
+
+#### F299 — Kept aggregates are re-published at 200 a second per node, outside the poller's budget, when a late singleton answers
+- **Medium**, likely · **Fixed for 1.0.9** (22/12/2026, unreleased) · `EventsBusActor`
+- **Fix:** 200 a tick instead of 1 000, so 40 a second on each node: each may have to restore its aggregate first. What the bus kept is still at most 100 000 aggregates. Left: the pace is each node's own, not one budget for the cluster.
+- **Test:** `EventsBusActorSpec` "F299 what it kept is re-published at most 200 aggregates a tick".
+- **Found:** the second risk assessment (18/10/2026); notes [DLV-2](risk-assessment-2/delivery.md), [SYS-7](risk-assessment-2/cross-cutting.md).
+
+#### F300 — A slow outbox read is abandoned after `readTimeout` and started again: a large outbox is never polled, and its scans pile up
+- **Medium**, likely · **Fixed for 1.0.9** (22/12/2026, unreleased) · `EventStoreState.readOutbox`, `OutboxPollerActor`
+- **Fix:** a poll reads at most `outboxRowsRead` rows (1 000 000) at each end of the outbox by its primary key, however many wait between them, and the database ends each of its two statements after half of `readTimeout`. A read abandoned for a lost connection (F186) therefore leaves no scan running behind it.
+- **Test:** `PostgresEventStoreStateSpec` "F300 the poller's read takes a bounded number of rows at both ends of the outbox, and ends by its timeout".
+- **Found:** the second risk assessment (18/10/2026); note [DLV-3](risk-assessment-2/delivery.md).
+
+#### F301 — `Errors.transient` misclassifies: statement timeouts and other repeating errors are retried for ever without a record; a read-only node records failures for healthy listeners
+- **Medium**, suspected · **Fixed for 1.0.9** (22/12/2026, unreleased) · `util/DatabaseFailure`, `ProjectionActor.databaseRefused`
+- **Fix:** what the database refuses work for has a kind of its own (`DatabaseFailure`), a read-only server's (25006) among them. An aggregate that waits for the database is in `GetProjectionStatus` at once, with the kind, the error and since when; one still refused after `databaseGiveUpAfter` (1 hour) is recorded as its failure, "the database refused it for 1 hour: …", so permanent deletes and operators see it.
+- **Test:** `ProjectionGroupsSpec` "F301 an aggregate whose statement always times out is shown at once, holds up no other, and is recorded after the limit"; `DatabaseFailureSpec`.
+- **Found:** the second risk assessment (18/10/2026); notes [PROJ-1](risk-assessment-2/projections.md), [DOCS-6](risk-assessment-2/document-store.md), [SYS-9](risk-assessment-2/cross-cutting.md).
+
+#### F302 — F259 applies live events of an aggregate at subscription version 0 as history, so pushes and side effects skip them
+- **Medium**, likely · **Fixed for 1.0.9** (22/12/2026, unreleased) · `ProjectionActor.historyBelow`
+- **Fix:** versions are history only where they are: below the first live version of an aggregate this instance reset, or, for the events listeners of an unmanaged projection, when the first missing event was stored more than an hour before the instance started. An event that overtook the one before it, and a failure at the first version that is retried, are applied as live. The owner's re-publication is cut at the first live version, so that one is live too.
+- **Test:** `ProjectionDeliverySpec` "F302 an event that arrives before the first one, from another node, does not make the first one history", "F302 a failure at the first version that is retried is applied as live, also with a new event waiting", "F302 the history of a reset aggregate stays history when its gap was given up and is retried".
+- **Found:** the second risk assessment (18/10/2026); note [PROJ-2](risk-assessment-2/projections.md).
+
+#### F303 — A group that fails on the database is run again one batch at a time, each waiting out the pool on the projection's thread
+- **Medium**, likely · **Fixed for 1.0.9** (22/12/2026, unreleased) · `ProjectionActor`
+- **Fix:** a group refused for a reason that holds for any work (no connection, no disk space, a read-only server) waits whole. Refused for another reason, its batches go one at a time, but three refusals in a row end the round; a batch whose own statement was refused goes alone from then on, so it holds up no other, and those tried longest ago go first.
+- **Test:** `ProjectionGroupsSpec` "F303 a group that gets no connection is tried again whole, not one batch at a time", "F303 many aggregates whose statements time out do not keep the others waiting for good".
+- **Found:** the second risk assessment (18/10/2026); note [PROJ-3](risk-assessment-2/projections.md).
+
+#### F330 — `InFlight` keeps an entry per send for `stallAfter`, also for deliveries answered at once
+- **Low**, likely · **Fixed for 1.0.9** (22/12/2026, unreleased) · `eventbus/InFlight`
+- **Fix:** the last sends are kept by delivery, in their order, and one that is answered is taken out at once.
+- **Test:** `InFlightSpec` "F330 a delivery answered leaves nothing behind".
+- **Found:** the second risk assessment (18/10/2026); note [DLV-4](risk-assessment-2/delivery.md).
+
+#### F331 — The state of every publication to a state listener on another node is measured on the bus's only thread
+- **Low**, suspected · **Fixed for 1.0.9** (22/12/2026, unreleased) · `EventsBusActor.Measured`, `cluster/SizeEstimate`
+- **Fix:** the bus estimates a state's size, reading it no further than the limit of a message, and takes the events' stored sizes; it serializes nothing. What is over the limit after all goes by reference (F365).
+- **Test:** `SizeEstimateSpec` (the likely size is near the real one, and a value is read no further than asked).
+- **Found:** the second risk assessment (18/10/2026); note [DLV-5](risk-assessment-2/delivery.md).
+
+#### F335 — The `bus.behind` gauge gets a new series for every managed instance
+- **Low**, likely · **Fixed for 1.0.9** (22/12/2026, unreleased) · `EventsBusActor.nameOf`
+- **Fix:** the gauge names a subscriber as it was started, so a projection has one series, summed over its instances, whatever build serves; the status and the log still name the instance.
+- **Test:** `ProjectionsSpec` "O4 the plan names what the next start builds …" checks the gauge's name with a second build, `MetricsSpec` for a projection the host made.
+- **Found:** the second risk assessment (18/10/2026); note [SYS-8](risk-assessment-2/cross-cutting.md).
 
 #### F304 — Since F201, a "versions missing" failure cannot be skipped past versions that can never arrive
 - **Medium**, likely · **Fixed for 1.0.1** (18/10/2026, a regression of F201 found by the second risk assessment; `ProjectionDeliverySpec` "F304", red under a mutation) · `SkipFailedVersion`
@@ -500,6 +772,51 @@ but F93 are fixed in M2; the tests named were red first, or red under a mutation
 - **Found:** writing E10 (M7, 18/10/2026).
 
 ### Commands and aggregates
+
+#### F290 — Conflicts with another node and transient failures replay the whole aggregate; a pool timeout doubles the wait
+- **Medium**, likely · **Fixed for 1.0.9** (22/12/2026, unreleased) · `AggregateOwner`
+- **Fix:** an owner whose write lost to another writer's looks up the stored version and history generation, and reads only the events after its own version when the generation is the same (F214's way). A write whose answer was lost is compared with the store at once, or before the owner next answers when the store is out of reach. A command that got no connection stored nothing: it is answered so, and nothing is read.
+- **Test:** `LocalOwnersSpec` "F290 an owner whose write lost to another node's catches up by the new events, without a restore"; `OwnerFaultsSpec` "F290 a command that gets no connection is answered as nothing stored, and its owner reads nothing again", "F290 a write whose answer is lost, with the store out of reach after it, is seen by the next read".
+- **Found:** the second risk assessment (18/10/2026); note [OWN-5](risk-assessment-2/owner.md).
+
+#### F395 — A command, an event or a state nested deeper than the stack holds can end the node
+- **Medium, confirmed by its tests** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `cluster/SizeEstimate`, `cluster/ClusterSerializer`, `aggregate/AggregateOwner`
+- Continues F250, F375 and F387: the size estimates recursed without a limit, and writing such a value, for the store or for another node, was not contained.
+- **Fix:** the estimates stop at 500 levels, and what overflows the stack while it is written fails its command or its message.
+- **Test:** `SizeEstimateSpec` and `OwnerFaultsSpec`, the scenarios of F395.
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F396 — A snapshot nested deeper than the stack holds fails the restore
+- **Low, confirmed by its test** · **Fixed for 1.0.9** (22/12/2026, unreleased) · `aggregate/AggregateRestorer`
+- **Fix:** the aggregate is restored from its events, as with any snapshot that cannot be read (R10).
+- **Test:** `SnapshotSpec` "the aggregate is restored from its events".
+- **Found:** the second review of the 1.0.9 work (22/12/2026).
+
+#### F378 — An owner that lost a write to another writer answers with its old state when the store is out of reach after it
+- **Medium**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `aggregate/AggregateOwner`
+- **Fix:** the owner counts as behind from the conflict on, until a look at the store succeeded.
+- **Test:** `OwnerFaultsSpec` "F378 an owner that lost a race to another writer, with the store out of reach after it, does not answer with its old state".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F382 — A write that the database finishes after its connection was lost is not seen
+- **Medium**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `aggregate/AggregateOwner`
+- One look at the store right after the loss may come before the commit. The owner then went on with its old state.
+- **Fix:** it looks before each answer until `commandTimeout` has passed or a write of its own succeeds. Accepted: an owner that is passivated and started again within that time forgets it; its next write then conflicts and catches up.
+- **Test:** `OwnerFaultsSpec` "F382 a write that the database finishes only after the owner looked for it is seen by the next read".
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F381 — The size estimates are not the bounds they are taken for
+- **Low**, confirmed by its test · **Fixed for 1.0.9** (22/12/2026, unreleased) · `cluster/SizeEstimate`
+- Dates, options and fields a class computes could be larger than the upper estimate, and absent values smaller than the lower one.
+- **Fix:** both are bounds again. A value that cannot be written (a zero character, a number that is not finite) counts as unknown, so the command is measured and refused with the reason.
+- **Test:** `SizeEstimateSpec`, the scenarios of F381.
+- **Found:** the review of the 1.0.9 work (22/12/2026), before any release had it.
+
+#### F329 — Every command of a sharded type is serialized whole on the bus's thread to be measured
+- **Low**, likely · **Fixed for 1.0.9** (22/12/2026, unreleased) · `AggregateCommandBusActor`, `cluster/SizeEstimate`
+- **Fix:** the size is estimated: a command that cannot reach the limit goes on, one certainly over four times as large is refused, and only one between is serialized to be measured, and the first of each class (a class that cannot be sent is refused by name).
+- **Test:** `SizeEstimateSpec` (what is only estimated neither passes what does not fit nor refuses what does); `ClusterMessageSizeSpec` "F329 a command of a class that cannot be sent is refused, however small it is and however often it comes".
+- **Found:** the second risk assessment (18/10/2026); note [BUS-8](risk-assessment-2/command-bus.md).
 
 #### F277 — During the 1.0.0 → 1.0.1 rollout, a 1.0.0 node's snapshot update keeps the shape a 1.0.1 node wrote
 - **High**, likely · **Closed, not a problem** (19/10/2026): 1.0.0 never ran in production; Neula goes from 0.12.47 to the first 1.0.x it deploys, so no 1.0.0 node writes snapshots beside a 1.0.1 one. A snapshot written by 0.12 or 1.0.0 has no shape and is never used (F196).

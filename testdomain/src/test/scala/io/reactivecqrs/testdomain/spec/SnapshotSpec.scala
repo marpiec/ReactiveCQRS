@@ -108,6 +108,20 @@ class SnapshotSpec extends CommonSpec {
     }
   }
 
+  Feature("A snapshot nested deeper than the stack holds (F396)") {
+
+    Scenario("the aggregate is restored from its events") {
+      val overflowing = new PostgresEventStoreState(mpjsons, typesNamesState) {
+        override def readSnapshot[ROOT](aggregateId: AggregateId, stateClassName: String): Option[Try[io.reactivecqrs.core.eventstore.Snapshot[ROOT]]] =
+          throw new StackOverflowError()
+      }
+      val restorer = new AggregateRestorer[ShoppingCart](overflowing, everyThird.eventHandlers, () => everyThird.initialAggregateRoot, everyThird.snapshots,
+        everyThird.version, classOf[ShoppingCart].getName)
+      val cartId = storedCart()
+      same(restorer.restore(cartId, None), fullReplay.restore(cartId)) mustBe true
+    }
+  }
+
   Feature("A long history (R10)") {
 
     Scenario("an aggregate with 100 000 events is restored from one snapshot plus at most `every` events") {

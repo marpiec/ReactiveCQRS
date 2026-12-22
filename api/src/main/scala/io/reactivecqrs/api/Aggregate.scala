@@ -48,9 +48,10 @@ case class EventInfo[AGGREGATE_ROOT](version: AggregateVersion, event: Event[AGG
 // The delivery messages of a subscription (one per listener kind). `startsAtSquash`: the first version delivered is the
 // aggregate's squash event, so a subscriber behind it starts there, as nothing before it exists any more (F98, D51).
 
-/** A delivery to an aggregate listener: the aggregate's state at `version`, after `events` (their versions). */
+/** A delivery to an aggregate listener: the aggregate's state at `version`, after `events` (their versions), the first of
+  * them stored at `oldestAt`. */
 case class AggregateWithType[AGGREGATE_ROOT](aggregateType: AggregateType, id: AggregateId, version: AggregateVersion, events: Seq[AggregateVersion], aggregateRoot: Option[AGGREGATE_ROOT],
-                                             startsAtSquash: Boolean = false)
+                                             startsAtSquash: Boolean = false, oldestAt: Option[Instant] = None)
 
 /** A delivery to an aggregate-with-events listener: the aggregate's state after `events`, and the events. */
 case class AggregateWithTypeAndEvents[AGGREGATE_ROOT](aggregateType: AggregateType, id: AggregateId, aggregateRoot: Option[AGGREGATE_ROOT], events: Seq[EventInfo[AGGREGATE_ROOT]],

@@ -133,9 +133,19 @@ class ProjectionDeliverySpec extends CommonSpec {
 
     def failTimes(id: AggregateId, times: Int): Unit = failures.put(id, new AtomicInteger(times))
 
-    def events(id: AggregateId, versions: Int*): Unit =
+    def events(id: AggregateId, versions: Int*): Unit = eventsOf(Instant.now)(id, versions: _*)
+
+    /** Events stored at `time`. */
+    def eventsOf(time: Instant)(id: AggregateId, versions: Int*): Unit =
       bus.send(projection, IdentifiableEvents[GateNote](noteType, id, versions.map(v =>
-        EventInfo[GateNote](AggregateVersion(v), GateNoteChanged(v), UserId(1), Instant.now))))
+        EventInfo[GateNote](AggregateVersion(v), GateNoteChanged(v), UserId(1), time))))
+
+    /** The batches the events listener applied, each with whether it was told they are history. */
+    def appliedAsHistory(): Seq[(Seq[Int], Boolean)] =
+      applied("events").map(_._2).zip(projection.askFor[Vector[(AggregateId, Boolean)]](GetRebuildingSeen, 3.seconds).map(_._2))
+
+    def ackedWhole(id: AggregateId, versions: Int*): Unit =
+      bus.fishForSpecificMessage(3.seconds) { case MessageAck(_, `id`, acked, _) if acked.map(_.asInt) == versions => () }
 
     def stateAt(id: AggregateId, text: String, versions: Int*): Unit =
       bus.send(projection, AggregateWithType[GateNote](noteType, id, AggregateVersion(versions.last), versions.map(AggregateVersion(_)), Some(GateNote(text))))
@@ -603,18 +613,127 @@ class ProjectionDeliverySpec extends CommonSpec {
       f.acked(id) mustBe Seq(3)
     }
 
-    Scenario("F259 the history the owner gives below a live delivery of an aggregate the projection had nothing of is applied as history") {
+    // Seen on a live server: a build that goes live retries its failures; one of versions the store lacks waited for them
+    // for ten minutes, and the operator's skip answered "0 skipped" and did nothing meanwhile.
+    Scenario("F401 a failure that is being retried can be skipped, and what waits for its versions comes again") {
+      val subscriber = classOf[RecordingProjection].getName
+      val state = new MemorySubscriptionsState
+      val (gap, whole) = (newId(), newId())
+      Seq(gap, whole).foreach { id =>
+        state.newVersion(subscriber, SubscriptionType.EVENTS, id, AggregateVersion.ZERO, AggregateVersion(1))(scalikejdbc.NoSession)
+        state.recordFailure(subscriber, SubscriptionFailure(SubscriptionType.EVENTS, noteType, id, AggregateVersion(2),
+          MissingVersions.fromStore(AggregateVersion(2), AggregateVersion(2)), Instant.now))
+      }
+      val f = new Fixture(state = state) // it retries them at its start
+      Set(f.requestedFrom(gap), f.requestedFrom(whole)) mustBe Set(2)
+      Seq(gap, whole).foreach(f.events(_, 3)) // what the owner has after the hole
+      f.status().failuresTotal mustBe 2
+
+      f.projection.askFor[FailedSubscriptionsHandled](SkipFailedVersion(gap, pastMissing = true), 3.seconds) mustBe FailedSubscriptionsHandled(gap, 1)
+      f.failedFor(gap) must include("missing from the store") // the waiting delivery is answered, and asked for again
+      f.requestedFrom(gap) mustBe 3
+      f.outboxRepublished(gap)
+      f.events(gap, 3)
+      f.acked(gap) mustBe Seq(3)
+
+      f.projection.askFor[AggregateSkipped](SkipAggregateUpTo(whole, Some(noteType), AggregateVersion(3)), 3.seconds)
+      f.outboxRepublished(whole)
+      Seq(gap, whole).foreach(state.lastVersion(subscriber, SubscriptionType.EVENTS, _) mustBe AggregateVersion(3))
+      state.failures(subscriber) mustBe empty
+      f.status().failuresTotal mustBe 0
+    }
+
+    Scenario("F402 a hole of the store that is retried and does not fill is given up as what it is, whole, so one skip passes it") {
+      val subscriber = classOf[RecordingProjection].getName
+      val state = new MemorySubscriptionsState
+      val id = newId()
+      state.newVersion(subscriber, SubscriptionType.EVENTS, id, AggregateVersion.ZERO, AggregateVersion(1))(scalikejdbc.NoSession)
+      state.recordFailure(subscriber, SubscriptionFailure(SubscriptionType.EVENTS, noteType, id, AggregateVersion(2),
+        MissingVersions.fromStore(AggregateVersion(2), AggregateVersion(3)), Instant.now))
+      val f = new Fixture(ProjectionActorOptions.DEFAULT.withRetries(quickRetries).copy(gapRequestRepeat = 100.millis, gapGiveUpAfter = 500.millis), state)
+      f.requestedFrom(id) mustBe 2
+      f.events(id, 4) // what the owner has after the hole
+
+      f.failedFor(id) mustBe "versions from 2 to 3 are missing from the store"
+      state.failures(subscriber).map(failure => failure.version -> failure.missingFromStore) mustBe Seq(AggregateVersion(2) -> true)
+      f.projection.askFor[FailedSubscriptionsHandled](SkipFailedVersion(id, pastMissing = true), 3.seconds) mustBe FailedSubscriptionsHandled(id, 1)
+      state.lastVersion(subscriber, SubscriptionType.EVENTS, id) mustBe AggregateVersion(3)
+      f.requestedFrom(id) mustBe 4
+    }
+
+    Scenario("F259 the history the owner gives below a live delivery of an aggregate that was reset is applied as history, the live version as live") {
+      val f = new Fixture
+      val id = newId()
+      f.events(id, 1, 2)
+      f.acked(id)
+      f.builder.send(f.projection, ResetForRebuild(RebuildTarget.OneAggregate(id), () => Seq(id)))
+      f.builder.expectMsg(3.seconds, ResetForRebuildDone(1))
+
+      f.events(id, 3)
+      f.requestedFrom(id) mustBe 1
+      f.events(id, 1, 2, 3) // the owner re-publishes up to its version
+      f.ackedWhole(id, 1, 2, 3)
+      f.events(id, 4)
+      f.ackedWhole(id, 4)
+
+      f.appliedAsHistory() mustBe Seq(Seq(1, 2) -> false, Seq(1, 2) -> true, Seq(3) -> false, Seq(4) -> false)
+    }
+
+    Scenario("F259 the old events the owner gives a projection that was added late are applied as history") {
       val f = new Fixture
       val id = newId()
 
       f.events(id, 3)
       f.requestedFrom(id) mustBe 1
-      f.events(id, 1, 2, 3) // the owner re-publishes up to its version
-      f.bus.fishForSpecificMessage(3.seconds) { case MessageAck(_, `id`, versions, _) if versions.map(_.asInt) == Seq(1, 2, 3) => () }
-      f.events(id, 4)
-      f.bus.fishForSpecificMessage(3.seconds) { case MessageAck(_, `id`, versions, _) if versions.map(_.asInt) == Seq(4) => () }
+      f.eventsOf(Instant.now.minusSeconds(3 * 3600))(id, 1, 2)
+      f.ackedWhole(id, 1, 2)
+      f.ackedWhole(id, 3)
 
-      f.projection.askFor[Vector[(AggregateId, Boolean)]](GetRebuildingSeen, 3.seconds) mustBe Vector(id -> true, id -> false)
+      f.appliedAsHistory() mustBe Seq(Seq(1, 2) -> true, Seq(3) -> false)
+    }
+
+    Scenario("F302 an event that arrives before the first one, from another node, does not make the first one history") {
+      val f = new Fixture
+      val id = newId()
+
+      f.events(id, 2)
+      f.requestedFrom(id) mustBe 1
+      f.events(id, 1)
+      f.ackedWhole(id, 1)
+
+      f.appliedAsHistory().map(_._2).toSet mustBe Set(false)
+    }
+
+    Scenario("F302 a failure at the first version that is retried is applied as live, also with a new event waiting") {
+      val f = new Fixture
+      val id = newId()
+      f.failTimes(id, 3)
+      f.eventsOf(Instant.now.minusSeconds(3 * 3600))(id, 1, 2)
+      f.failedFor(id)
+
+      f.projection.askFor[FailedSubscriptionsHandled](RetryFailedSubscription(id), 3.seconds) mustBe FailedSubscriptionsHandled(id, 1)
+      f.requestedFrom(id) mustBe 1
+      f.events(id, 3)
+      f.status().retrying mustBe Seq(id) // the new event waits for the versions asked for
+      f.eventsOf(Instant.now.minusSeconds(3 * 3600))(id, 1, 2, 3)
+      f.ackedWhole(id, 1, 2, 3)
+
+      f.appliedAsHistory().map(_._2).toSet mustBe Set(false)
+    }
+
+    Scenario("F302 the history of a reset aggregate stays history when its gap was given up and is retried") {
+      val f = new Fixture(ProjectionActorOptions.DEFAULT.withRetries(quickRetries).copy(gapRequestRepeat = 50.millis, gapGiveUpAfter = 200.millis))
+      val id = newId()
+      f.builder.send(f.projection, ResetForRebuild(RebuildTarget.OneAggregate(id), () => Seq(id)))
+      f.builder.expectMsg(3.seconds, ResetForRebuildDone(1))
+      f.events(id, 3)
+      f.failedFor(id) must include("missing")
+
+      f.projection.askFor[FailedSubscriptionsHandled](RetryFailedSubscription(id), 3.seconds) mustBe FailedSubscriptionsHandled(id, 1)
+      f.events(id, 1, 2, 3)
+      f.ackedWhole(id, 1, 2, 3)
+
+      f.appliedAsHistory() mustBe Seq(Seq(1, 2) -> true, Seq(3) -> false)
     }
 
     Scenario("failures recorded before the start are retried when the projection starts") {
@@ -629,7 +748,7 @@ class ProjectionDeliverySpec extends CommonSpec {
       f.requestedFrom(id) mustBe 1
       f.events(id, 1, 2, 3, 4) // the re-publication
       f.acked(id) mustBe Seq(1, 2, 3, 4)
-      state.failures(classOf[RecordingProjection].getName) mustBe empty
+      awaitAssert(state.failures(classOf[RecordingProjection].getName) mustBe empty, 3.seconds) // cleared right after the answer
     }
   }
 

@@ -6,11 +6,11 @@ import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
 import io.reactivecqrs.api._
 import io.reactivecqrs.api.id.{AggregateId, UserId}
 import io.reactivecqrs.core.cluster.Readiness
-import io.reactivecqrs.core.documentstore.{NoopDocumentStoreCache, PostgresDocumentStore}
+import io.reactivecqrs.core.documentstore.{Document, DocumentStore, NoopDocumentStoreCache, PostgresDocumentStore}
 import io.reactivecqrs.core.eventbus.{DeliveryOptions, EventsBusActor}
 import io.reactivecqrs.core.eventbus.EventsBusActor._
-import io.reactivecqrs.core.projection.PostgresSubscriptionsState
-import io.reactivecqrs.core.rebuild.{PostgresProjectionRegistry, Projections, ProjectionsSettings}
+import io.reactivecqrs.core.projection._
+import io.reactivecqrs.core.rebuild.{PostgresProjectionRegistry, ProjectionBuild, Projections, ProjectionsSettings}
 import io.reactivecqrs.testdomain.shoppingcart._
 import io.reactivecqrs.testkit.TestIds
 import org.apache.pekko.actor.{Actor, ActorRef, ActorSystem, ExtendedActorSystem, Props}
@@ -34,6 +34,25 @@ class SilentStateSubscriber(received: java.util.concurrent.atomic.AtomicInteger)
   override def receive: Receive = { case _: AggregateWithType[_] => received.incrementAndGet() }
 }
 
+case class CartSizes(items: Int, versions: Vector[Int])
+case class GetCartSizes(id: AggregateId)
+
+/** How many items each cart's state had when it came, alone and with its events, and the versions of those events. */
+class CartSizesProjection(val subscriptionsState: SubscriptionsState, states: DocumentStore[CartSizes], withEvents: DocumentStore[CartSizes]) extends ProjectionActor {
+  protected val listeners = List(
+    AggregateListener[ShoppingCart] { (id, _, _, cart) => implicit session =>
+      states.updateDocument(0, id.asLong, _ => Document(CartSizes(cart.map(_.items.size).getOrElse(0), Vector())))
+    },
+    AggregateWithEventsListener[ShoppingCart] { (id, _, cart, events) => implicit session =>
+      withEvents.updateDocument(0, id.asLong, existing => Document(CartSizes(cart.map(_.items.size).getOrElse(0),
+        existing.map(_.document.versions).getOrElse(Vector()) ++ events.map(_.version.asInt))))
+    })
+  override protected def receiveQuery: Receive = {
+    case GetCartSizes(id) => sender() ! ((states.getDocument(id.asLong).map(_.document), withEvents.getDocument(id.asLong).map(_.document)))
+  }
+  override protected val projectionName: String = "CartSizes"
+}
+
 /** Records the versions of each delivery it receives, and acknowledges it. */
 class DeliveryRecorder(received: ConcurrentLinkedQueue[Seq[Int]]) extends Actor {
   override def receive: Receive = {
@@ -43,6 +62,9 @@ class DeliveryRecorder(received: ConcurrentLinkedQueue[Seq[Int]]) extends Actor 
   }
 }
 
+/** A command that is no case class, so no other node could read it. */
+class AddUnsendable(val userId: UserId, val aggregateId: AggregateId, val expectedVersion: AggregateVersion) extends Command[ShoppingCart, CustomCommandResponse[_]]
+
 // F121: what crosses nodes fits Artery's frame (256 KiB by default), or fails at once.
 class ClusterMessageSizeSpec extends AnyFeatureSpec with Matchers with Eventually with GivenWhenThen with BeforeAndAfterAll {
 
@@ -50,6 +72,7 @@ class ClusterMessageSizeSpec extends AnyFeatureSpec with Matchers with Eventuall
   implicit private val timeout: Timeout = Timeout(30.seconds)
 
   private val projectionOn = new ConcurrentHashMap[ActorSystem, ActorRef]()
+  private val sizesOn = new ConcurrentHashMap[ActorSystem, ActorRef]()
 
   // The projection runs once, on the oldest node; the carts of these scenarios have their owners on the other one.
   private val nodes = CartCluster.start(2, subscribers = node => {
@@ -60,7 +83,13 @@ class ClusterMessageSizeSpec extends AnyFeatureSpec with Matchers with Eventuall
       new ClusterCartsProjection(subscriptions, new PostgresDocumentStore[ClusterCartItems](build.documentStore("sized_carts"), node.mpjsons, new NoopDocumentStoreCache))
     }
     projectionOn.put(node.system, carts)
-    Seq(carts)
+    def store(build: ProjectionBuild, name: String) =
+      new PostgresDocumentStore[CartSizes](build.documentStore(name), node.mpjsons, new NoopDocumentStoreCache)
+    val sizes = projections.start[CartSizesProjection]("cart-sizes", 1, "cartSizes") { build =>
+      new CartSizesProjection(subscriptions, store(build, "cart_sizes"), store(build, "cart_sizes_events"))
+    }
+    sizesOn.put(node.system, sizes)
+    Seq(carts, sizes)
   })
   private val Vector(oldest, other) = nodes: @unchecked
 
@@ -138,6 +167,32 @@ class ClusterMessageSizeSpec extends AnyFeatureSpec with Matchers with Eventuall
       eventually(askFor[Option[Vector[String]]](projectionOn.get(oldest.system), GetClusterCartItems(cart)) mustBe Some(added))
     }
 
+    Scenario("F365 a state too large for the frame reaches the listeners of a projection on another node") {
+      Given("a cart whose owner runs on another node than the projection, and whose state outgrows a message between nodes")
+      val cart = cartOwnedBy(other)
+      (0 until 3).foreach(i => addItems(other, cart, 1 + i * 1000, names(1000, 150, "part " + i)) mustBe a[SuccessResponse])
+
+      Then("the projection has its last state, alone and with every event once")
+      def sizes = askFor[(Option[CartSizes], Option[CartSizes])](sizesOn.get(oldest.system), GetCartSizes(cart))
+      eventually(sizes mustBe ((Some(CartSizes(3000, Vector())), Some(CartSizes(3000, (1 to 3001).toVector)))))
+      And("nothing of it stays in the outbox, and no failure is recorded")
+      eventually(other.eventStore.oldestVersionToPublish(cart) mustBe None)
+      askFor[ProjectionStatus](sizesOn.get(oldest.system), GetProjectionStatus).failures.filter(_.aggregateId == cart) mustBe empty // other suites' carts may fail
+
+      When("it changes again")
+      askFor[CustomCommandResponse[_]](other.carts, AddItemConcurrently(UserId(1), cart, "last")) mustBe a[SuccessResponse]
+      Then("so does the projection")
+      eventually(sizes mustBe ((Some(CartSizes(3001, Vector())), Some(CartSizes(3001, (1 to 3002).toVector)))))
+    }
+
+    Scenario("F365 an event too large for the frame reaches an events listener on another node") {
+      val cart = cartOwnedBy(other)
+      askFor[CustomCommandResponse[_]](other.carts, AddItemConcurrently(UserId(1), cart, "huge 300000")) mustBe a[SuccessResponse]
+      askFor[CustomCommandResponse[_]](other.carts, AddItemConcurrently(UserId(1), cart, "small")) mustBe a[SuccessResponse]
+      eventually(askFor[Option[Vector[String]]](projectionOn.get(oldest.system), GetClusterCartItems(cart)).map(_.map(_.length)) mustBe Some(Vector(300000, 5)))
+      eventually(other.eventStore.oldestVersionToPublish(cart) mustBe None)
+    }
+
     Scenario("every event of an aggregate whose owner runs on another node comes in one answer") {
       Given("a cart of 1 001 events, more than one message between nodes carries")
       val cart = cartOwnedBy(other)
@@ -177,6 +232,16 @@ class ClusterMessageSizeSpec extends AnyFeatureSpec with Matchers with Eventuall
         }
       }
       askFor[Try[Aggregate[ShoppingCart]]](other.carts, GetAggregate(cart)).get.version mustBe AggregateVersion(1)
+    }
+
+    Scenario("F329 a command of a class that cannot be sent is refused, however small it is and however often it comes") {
+      val cart = cartOwnedBy(other)
+      (1 to 2).foreach { _ =>
+        askFor[CustomCommandResponse[_]](other.carts, new AddUnsendable(UserId(1), cart, AggregateVersion(1))) match {
+          case FailureResponse(reasons) => reasons.head must include("cannot be sent between nodes")
+          case response => fail("Not refused: " + response)
+        }
+      }
     }
   }
 }

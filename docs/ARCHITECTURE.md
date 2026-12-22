@@ -8,7 +8,8 @@ to the library's behaviour.
 > the changes of milestones M1 (to `cc8925c`), M2 (the delivery module, to `v1.0.0-M2`), M3 (the
 > aggregate owner, to `v1.0.0-M3`), M4 (projection builds), M5 (the cluster), M6 (organizations and
 > the data lifecycle) and M7 (the saga runner, the release's findings), and checked against that
-> code at each milestone review, the last on 18/10/2026. Where a milestone changed the code, references name
+> code at each milestone review, the last on 18/10/2026; the parts changed for 1.0.9 (not released yet)
+> were read again on 22/12/2026. Where a milestone changed the code, references name
 > methods; the remaining line numbers are from `4b5060f` and may have drifted
 > by a few lines. Defaults and limits quoted below are the literal values in the code;
 > measured performance is in `docs/perf/`. How the library behaves under high volume and
@@ -31,21 +32,23 @@ unless the path says `api/` or `testdomain/`).
 | `AggregateCommandBusActor.scala`, `Owners.scala` (where a type's owners run, M5), `CommandResponseState.scala`, `Idempotency.scala` | `commandhandler/` |
 | `AggregateOwner.scala` (with `OwnerSettings`), `AggregateRestorer.scala`, `OutboxWriter.scala`, `SquashScheduler.scala` (M3) | `aggregate/` |
 | `PostgresEventStoreState.scala`, `PostgresEventStoreSchemaInitializer.scala`, `EventStoreState.scala` | `eventstore/` |
-| `EventsBusActor.scala` | `eventbus/` |
+| `EventsBusActor.scala`, `InFlight.scala` (its deliveries, F212), `FlowControl.scala` (its windows, F93) | `eventbus/` |
 | `UidGeneratorActor.scala`, `IdPool.scala` (ids from pools fetched ahead, M3) | `uid/` |
-| `BlockingDispatcher.scala` (F27) and `reference.conf` (`reactivecqrs.blocking-dispatcher`, the serializer's bindings) | `util/`, `core/src/main/resources/` |
-| `ClusterSerializer.scala` (with `ClusterSerialization` and `RemoteFailure`), `Singletons.scala` (actors that run once, M5) | `cluster/` |
+| `BlockingDispatcher.scala` (the threads for JDBC work, F27, A6; with `PoolCheck`, F272) and `reference.conf` (the dispatchers, the serializer's bindings) | `util/`, `core/src/main/resources/` |
+| `Errors.scala` (what a failure says, and whether it is transient), `DatabaseFailure.scala` (what the database refused work for, C8) | `util/` |
+| `ClusterSerializer.scala` (with `ClusterSerialization` and `RemoteFailure`), `MessageSize.scala` and `SizeEstimate.scala` (what fits a frame, F121, F329), `Singletons.scala` (actors that run once, M5), `Members.scala` (the nodes, and those lost, A5) | `cluster/` |
 | `SchemaLock.scala` (one schema initialization at a time, F63) | `util/` |
-| `SequenceGate.scala`, `RedeliveryPolicy.scala`, `OutboxPollerActor.scala`, `Republish.scala` (the delivery module, M2) | `delivery/` |
+| `SequenceGate.scala`, `RedeliveryPolicy.scala`, `OutboxPollerActor.scala`, `Republish.scala` (the delivery module, M2), `DeliveryContents.scala` (deliveries by reference, F365) | `delivery/` |
 | `OutboxDeletes.scala` (batched outbox deletes) | `eventstore/` |
 | `Backoff.scala` (retry waits, AR6) | `util/` |
 | `ProjectionActor.scala`, `SubscriptionsState.scala`, `SubscribableProjectionActor.scala`, `AggregateListenerActor.scala` | `projection/` |
-| `ProjectionBuilder.scala`, `ReplaySource.scala`, `Projections.scala` (the runtime and `ProjectionSupervisor`), `ProjectionRegistry.scala`, `ProjectionBuild.scala` (M4) | `rebuild/` |
+| `ProjectionBuilder.scala`, `ReplaySource.scala`, `Projections.scala` (the runtime and `ProjectionSupervisor`), `ProjectionRegistry.scala`, `ProjectionBuild.scala` (M4), `Retirement.scala` (drops replaced builds, B5), `UpdatePlan.scala` (what an update builds, O4) | `rebuild/` |
+| `Operations.scala`, `Problems.scala`, `DatabaseSessions.scala` (what is wrong now, and what to do; §16) | `operations/` |
 | `SagaDefinition.scala`, `SagaRunner.scala`, `SagaActor.scala` (deprecated), `PostgresSagaState.scala`, `PostgresSagaSchemaInitializer.scala` | `saga/` |
 | `PostgresDocumentStore.scala`, `DocumentStoreCache.scala` | `documentstore/` |
 | `AfterCommit.scala` (cache updates after commit) | `util/` |
 | `StoredDataCheck.scala` (dry run of stored JSON, D78) | `tools/` |
-| `Baseline.scala` (performance bench) | `bench/src/main/scala/io/reactivecqrs/bench/` |
+| `Baseline.scala`, `ProjectionUpdates.scala`, `ProjectionRebuilds.scala`, `Sustained.scala` (performance bench) | `bench/src/main/scala/io/reactivecqrs/bench/` |
 | `ShoppingCartAggregateContext.scala`, `ShoppingCartsListProjection.scala` | `testdomain/src/main/scala/io/reactivecqrs/testdomain/shoppingcart/` |
 | `ReactiveTestDomainSpec.scala` (full system wiring) | `testdomain/src/test/scala/io/reactivecqrs/testdomain/spec/` |
 
@@ -406,7 +409,12 @@ permanent delete (F244): an aggregate at the limit can still be rewritten, squas
   stream the rows (autocommit off and a fetch size, fixed F22). A read at an instant first
   finds the aggregate's version at that instant in SQL, then reads up to that version, with
   events undone later still counted as applied then (fixed F39; before, all events were read
-  and filtered in Scala, with today's undo flags). Measured before snapshots: about 230k
+  and filtered in Scala, with today's undo flags). A read at a version takes the aggregate's
+  squash point in the events' own statement, so the two are of one moment (B2, D51): a squash that
+  commits meanwhile gives either the state asked for or a refusal; a read of its own remains
+  only when that statement gave no row, and for a read at an instant. Projection builds restore with
+  `restoreAt(id, version)`: the same, without reading the type and the history generation, which a
+  caller that listed the aggregate by its type and keeps no snapshot does not need. Measured before snapshots: about 230k
   events/s, peak heap growing with the history (450 MB at 500k events, `baseline-M2.md`).
 - **Snapshots** (D30, opt-in per context: `snapshots = Some(SnapshotPolicy(every, onPassivation,
   schemaVersion))`). Table `snapshots(aggregate_id PK, version, context_version, schema_version,
@@ -441,8 +449,10 @@ permanent delete (F244): an aggregate at the limit can still be rewritten, squas
 - `GetAggregateMinVersion(id, v, maxMillis)` waits in the owner until the version is reached
   and is answered then; when `maxMillis` passes first, it is answered with
   `Failure(AggregateInIncorrectVersionException)` (fixed F81).
-- Queries never reload: a running owner does not see writes made around it (I1, one writer
-  per aggregate). Only a command that expects a newer version reloads it (F19).
+- A running owner does not see writes made around it (I1, one writer per aggregate). It reads
+  again for a command or query that names a newer version (F19), before a query of a `Local`
+  type on a node that is not alone (F131, §13.3), and after a write that was lost to another owner's or
+  whose outcome it does not know (F290, §4.4).
 
 ### 4.4 Owner lifecycle
 
@@ -464,17 +474,29 @@ permanent delete (F244): an aggregate at the limit can still be rewritten, squas
   squash of its base, or a detach) the bus sends `StopOwnerStale` instead, also to an owner
   stopping already: it writes no snapshot (F100). A sharded owner stops the same way through
   its shard (§13.3).
-- **Dispatchers (F27, since M3):** owners run on `reactivecqrs.blocking-dispatcher` (the
-  library's `reference.conf`: a fixed pool of 32 threads, throughput 1; size it near the JDBC
-  pool), so persisting stays synchronous on the owner's thread (F69) without holding up the
-  default dispatcher; command handlers, the application's code, run as futures on
-  `reactivecqrs.handler-dispatcher` (32 threads, since M5): one that holds its thread for long
-  then slows the commands only, not the buses, projections and sagas on the default dispatcher
-  (F127; measured in `docs/SCALING.md` §8). The command bus stays on the host's dispatcher and runs its JDBC (historical reads, the
-  permanent delete, expired responses) in futures on the blocking dispatcher, as do the uid
-  generator, the saga state, the outbox poller and the squash scheduler. Projections are made
-  by the host: `Props(...).withDispatcher(BlockingDispatcher.id)`; one left on the default
-  dispatcher logs a warning at start.
+- **When a write is not this owner's (F290).** Another writer that committed first (another node's
+  owner of a `Local` aggregate, or a change of the history) is seen by the refused append: the owner
+  looks up the stored version and history generation once, reads only the events after its
+  own version when the generation is the same, and restores otherwise; a concurrent command then runs
+  again. A write whose answer was lost (the connection ended while it ran) may be committed: its caller
+  gets `CommandHandlingError`, and the owner compares its version with the store's now, or before it next
+  answers when the store is out of reach (F253). As the database may finish such a commit later, it looks again
+  before each answer until `commandTimeout` has passed or a write of its own succeeds (F382). A command that got no connection stored nothing: its
+  caller is told so, and the owner reads nothing again.
+- **Dispatchers (F27, A6).** The library's `reference.conf` defines four, each a fixed number of
+  threads. JDBC work has the first three (throughput 1), so that work which waits for a lock or a slow
+  statement takes only its own kind's threads:
+
+  | Dispatcher | Threads | Who runs on it |
+  |---|---|---|
+  | `reactivecqrs.blocking-dispatcher` | 32 | the owners, so persisting stays synchronous on the owner's thread (F69); and the library's short reads and writes, in futures: the command bus's (historical reads, the permanent delete, expired responses), the uid generator's, the saga state's, the outbox poller's, the squash scheduler's, a purge's and a rewrite's |
+  | `reactivecqrs.projection-dispatcher` | 16 | the projections and their supervisors. Managed projections run there by themselves; the host makes the others with `Props(...).withDispatcher(BlockingDispatcher.projections)`, and one left on the default dispatcher logs a warning at start |
+  | `reactivecqrs.build-dispatcher` | 8 | what may run for long: the builders (full, targeted, catch-ups), the drops of replaced builds and the online jobs. It needs a few more threads than `buildsAtOnce` and `repairsAtOnce` together |
+  | `reactivecqrs.handler-dispatcher` | 32 | command handlers, the application's code, as futures: one that holds its thread for long slows the commands only, not the buses and sagas on the default dispatcher (F127; measured in `docs/SCALING.md` §8) |
+
+  The sizes of the first three are estimates, not measured optima. The JDBC pool needs a
+  connection for each of their threads, and for each of the `restoreThreads` of the builds that run
+  at once: `PoolCheck` warns once per actor system when it has fewer (F272).
 - **Reaping** of a `Local` type's owners (`LocalOwners.sweep`; a
   shard passivates the owners of a `Sharded` type itself): at most every 5
   minutes, and only when a message for some owner arrives. When more than `keepAliveLimit`
@@ -774,11 +796,15 @@ Lifecycle of one event:
    (§4.5). A live owner gets the acknowledgement too, to continue re-publishing its outbox.
 
 **Re-delivery** has a single owner, the `OutboxPollerActor` (D8). Every 30 s (the first poll
-10 s after start) it reads the aggregates with waiting rows in one query for all types
-(`readWaitingInOutbox`, F37), at most 100 000 of them, those waiting longest first, so what it
-holds no longer grows with the outbox (`maxTracked`, F122; the query still groups every row).
-When there are more, it reads the newest `maxTracked / 2` too, so aggregates that wait for a
-subscriber that stays away cannot hide a newer lost delivery (F260). The pure `RedeliveryPolicy`
+10 s after start) it reads the aggregates with waiting rows for all types at once (`readOutbox`,
+F37), at most 100 000 of them, those waiting longest first, so what it holds does not grow with the
+outbox (`maxTracked`, F122). Nor does the read (F300): it takes at most `outboxRowsRead`
+rows (1 000 000, a parameter of `PostgresEventStoreState`) from the outbox's old end, by primary key,
+and groups those. When there are more aggregates or rows, it reads the newest `maxTracked / 2` from
+as many rows at the new end too, so aggregates that wait for a subscriber that stays away cannot hide a
+newer lost delivery (F260). The database ends a read that is slow (each of its two statements
+may run half of `readTimeout`, 5 minutes); a read whose connection was lost and that never ends is
+given up after `readTimeout`, logged, and read again (F186). The pure `RedeliveryPolicy`
 decides (an aggregate first seen late, re-published once for all its attempts, is given up only as
 long after that as the last attempt gets, F268):
 
@@ -786,6 +812,7 @@ long after that as the last attempt gets, F268):
 |---|---|---|
 | written while the process runs (the live publication was the first attempt) | 3 and 6 minutes after it | at 10 minutes "undelivered", logged once; then every 30 minutes again, as the subscriber may be back without a restart (F123) |
 | written before the process started | at the first poll, then 3 and 6 minutes later | the same, 10 minutes after the first poll |
+| written before a node of the cluster was lost (removed without having left; its bus may have been delivering them), and not tried since (A5) | at the next poll, once, then 3 and 6 minutes later | the same, 10 minutes after that poll; one given up already stays so |
 | a newer oldest version (the older rows were delivered) | a fresh set of attempts | |
 
 At most 1 000 aggregates are re-published per poll, the longest waiting first, so a backlog
@@ -800,7 +827,8 @@ consistent range. A range longer than 1 000 events or 16 MB of stored events goe
 the next part of its outbox when the bus acknowledges the previous one, and a subscriber
 filling a gap asks for each next part itself; parts before the last carry the current state too.
 `GetOutboxStatus` reports the waiting and the given-up aggregates (the 100 waiting longest, and
-how many: an answer stays within a message between nodes, F228); the log names at most 10 of
+how many: an answer stays within a message between nodes, F228), and while the outbox cannot be read, why and
+since when (`unread`, F383); the log names at most 10 of
 them per poll.
 
 ### 5.2 `EventsBusActor`
@@ -809,7 +837,8 @@ them per poll.
 asks it for its subscriptions (`GetSubscriptionRequests` → `SubscriptionRequests`), and
 stashes everything else until all have answered, logging the missing ones on each tick. A
 publication is not stashed (F188): the bus keeps its aggregate only (at most 100 000), and once it
-starts has their owners re-publish their outboxes (`RepublishOutbox`), 1 000 a tick; the outbox
+starts has their owners re-publish their outboxes (`RepublishOutbox`), 200 a tick, so 40 a second
+(F299: each may have to restore its aggregate first); the outbox
 poller re-publishes what did not fit. One that answers with a failure is logged and asked again at
 the next tick, as one whose answer was lost. The bus does not wait forever (D87): a subscriber that
 has not answered within `registrationTimeout` (2 minutes) is left *unanswered* and the bus starts
@@ -858,9 +887,11 @@ cannot delete rows that others still wait for; a full publication of an event wh
 such a re-publication made adopts it, as a new event, so its owner is acknowledged (F264). Events nobody subscribed to are acknowledged
 at once. A delivery waiting longer than a minute is logged once (at most 10 lines per tick),
 and waiting deliveries are summed up every 5 minutes (F92). The deliveries are kept in first-sent
-order with a queue of their last sends and a count of the held ones (`eventbus/InFlight`), so a tick
-visits only what expires or stalls (F212). A managed projection's instances are named after the
-projection (`<name>-build-<n>-<k>`), which the status, gauges and logs use (F258). Timers are `Tick` messages to the
+order with their last sends, also in order, and a count of the held ones (`eventbus/InFlight`), so a tick
+visits only what expires or stalls (F212); a delivery that is answered leaves nothing behind (F330).
+A managed projection's instances are named after the
+projection (`<name>-build-<n>-<k>`), which the status and the logs use (F258); the gauges use the name it was
+started under, so a projection keeps one series across its builds (F335). Timers are `Tick` messages to the
 bus (F79).
 
 **Subscribers that come and go (M4).** After the start, a projection's supervisor adds the
@@ -886,27 +917,41 @@ counts as 1 KB. Each message sent is recorded by aggregate, first version and ki
 answer naming them takes it off. A record older than the deadline is presumed in the mailbox: it
 still counts until the subscriber answers a message sent after it, which it can only have reached
 past it (one sender's messages keep their order), so a subscriber that answers nothing gets no new
-window every deadline (F221). With nothing in flight, one publication goes whatever its size, so
-lost messages cannot keep the window shut: a stalled subscriber gets one message per deadline. To a
-state listener on another node, each message carries its own copy of the state, whose measured size
-counts in the window too (F222). A live publication that does not fit is **held** for that subscriber: its deliveries wait
-for it as held, not sent, and its aggregate is behind for it, so every later event of that
-aggregate is held too and the subscriber never sees a gap of the bus's making. Once at most
-half the window is in flight, the bus **pulls** the aggregates behind, oldest first: it sends
-`RepublishRange` to their owners for that subscriber, at most 100 at once and about as many
-events and bytes as the window has room for, counting each as a part of the owners' size
-(its share of the bytes held). What pulls asked for counts as in flight until it comes, and
-while aggregates are behind a live publication takes at most half the window, so the pulls
-always find the other half and the oldest held move however busy the rest is (F130). A
-part that ends before the last held version leaves the rest behind; a pull unanswered within
-a minute is asked again; an aggregate last held a deadline ago is dropped (its held deliveries
-have ended). A re-publication to one subscriber, a pull or a gap fill, goes whatever the window,
-in runs of consecutive versions (F128). A held delivery completes when the subscriber answers
-the pulled part, so the owner is acknowledged and its outbox rows go as soon as the slow
-subscriber has them; the payloads in between stay in the store, and the bus keeps keys only.
-`DeliveryStatus.held` and `.behind` show it, and the summary line names the subscribers behind.
-The window is one bus's: a subscriber that takes events from the buses of several nodes (a
-projection's singleton) can hold one window from each.
+window every deadline (F221). With nothing in flight one message goes whatever its size, a live
+publication or a pull of what is held (F298), so lost messages cannot keep the window shut: a stalled
+subscriber gets one message per deadline. To a state listener on another node, each message carries its own
+copy of the state, whose size counts in the window too (F222): an estimate (`SizeEstimate.likely`), counted no
+further than the limit of a message, so the bus never serializes a state on its own thread (F331). A
+live publication that does not fit is **held** for that subscriber: its deliveries wait for it as held,
+not sent, and its aggregate is behind for it, so every later event of that aggregate is held too and the
+subscriber never sees a gap of the bus's making. Once at most half the window is in flight, the bus
+**pulls** the aggregates behind, oldest first: it sends `RepublishRange` to their owners for that
+subscriber, at most 100 at once and about as many events and bytes as the window has room for, counting
+each as a part of the owners' size (its share of the bytes held). What pulls asked for counts as in
+flight until it comes, and while aggregates are behind a live publication takes at most half the window,
+so the pulls always find the other half and the oldest held move however busy the rest is (F130). A part
+that ends before the last held version leaves the rest behind; a pull unanswered within a minute is
+asked again; an aggregate last held a deadline ago is dropped (its held deliveries have ended). A
+re-publication to one subscriber, a pull or a gap fill, goes whatever the window, in runs of consecutive
+versions (F128). A held delivery completes when the subscriber answers the pulled part, so the owner is
+acknowledged and its outbox rows go as soon as the slow subscriber has them; the payloads in between
+stay in the store, and the bus keeps keys only. `DeliveryStatus.held` and `.behind` show it, and the
+summary line names the subscribers behind. The window is one bus's: a subscriber that takes events from
+the buses of several nodes (a projection's singleton) can hold one window from each.
+
+**Deliveries by reference (F365).** A state that would not fit a message between nodes (§13.1) is not sent to a
+subscriber on another node. The bus sends `DeliveryByReference(type, id, from, to, kind, startsAtSquash,
+oldestAt)` instead: which versions there are, not what is in them; it counts 1 KB in the window. The cluster
+serializer does the same for a delivery that is over the limit after all: a single large event, or a state the
+estimate took for a smaller one. The subscriber (a projection) reads the versions from the store, off its own thread and at most four
+aggregates at a time, with the state restored at the version delivered, and only for the last delivery of a batch.
+Later deliveries of the aggregate wait for the read; they are no gap. `DeliveryContents` knows how to read a type: each
+command bus registers its own on its node, and `Projections` those of `ProjectionsSettings.contexts`, so a node
+without the type's command bus reads it too. When the store no longer has the versions (a squash or a delete came
+between) the subscriber tells the bus so (`MessageGone`: its window is freed, the publication is not acknowledged,
+F379) and asks the owner for them again. A read the database refuses is tried again as any
+other work (§6.3, step 4); an aggregate that cannot be restored, or a type this node has no reader of, is a
+failed subscription that says so. A delivery that removes its aggregate always goes as it is.
 
 **Failures inside the bus (AR7).** A message the bus fails on (a malformed one) is logged and
 dropped. A restart would lose every delivery and the subscriptions.
@@ -996,7 +1041,9 @@ Draining a queue, with `applied` the subscription's stored version:
    listener kind (`lastVersions(..., cache = true)`, which caches them as `lastVersion`
    does), and their batches run in transactions of up to `maxBatchesPerTransaction`. A batch
    stays its queue's batch at work until its group runs. A group that fails runs again one
-   batch at a time, so only the failing aggregate retries and fails (step 4). A `noDBSession`
+   batch at a time, so only the failing aggregate retries and fails (step 4); one the database refuses
+   for a reason that holds for any work (no connection, say) waits whole instead, and no batch
+   of it is tried alone (F303). A `noDBSession`
    listener's batch runs alone: another aggregate's failure must not repeat its side effects.
    A gap check reads its version at once.
 3. A gap is asked from the owner: `RequestRepublish(self, type, id, from)` to the bus. An
@@ -1011,18 +1058,41 @@ Draining a queue, with `applied` the subscription's stored version:
    error, since); only then are the waiting deliveries and every later one of that aggregate
    and kind answered `MessageFailed`, and other aggregates keep flowing (D20a, R1). While the
    failure cannot be stored, nothing is answered and the batch is tried again every 30 s (F85).
-   A failure that is the database's (`Errors.transient`: SQLState classes 08, 40, 53, 57, as
-   the builder's F117) is not an attempt: the batch is tried again every 30 s, with a warning a
-   minute, and is never recorded as a failure (F254).
+   **Refused by the database** (C8, F254). A failure that is the database's (`DatabaseFailure.of`, the
+   table below) is not an attempt: the batch is tried again every `options.retries.max` (30 s), with a
+   warning at most once a minute. `GetProjectionStatus` shows the aggregate at once
+   (`waitingForDatabase`) and what the database says (`databaseFailure`: the kind, the error, since
+   when, how many aggregates). A batch that is still refused when it is tried after `databaseGiveUpAfter`
+   (1 hour, counted from the first refusal of its own work, F377) is recorded as the aggregate's failure, "the
+   database refused it for 1 hour: …" (F301); before,
+   a statement that always timed out was tried for good, and nothing said so. While the database takes
+   no work at all, that record cannot be stored either, and the batch waits on. A batch whose own
+   statement was refused does not keep the others waiting (F303): it goes alone from then on, and after three
+   refusals in a row, or one that holds for any work, the rest of that round waits for the next
+   one, which starts with those tried longest ago.
 5. A store that cannot be read (the version) is retried every 30 s without becoming a
    failure.
-6. F259: a gap found while the subscription has nothing of the aggregate (version 0: reset for
-   a targeted rebuild, or never had it) marks the first live version waiting (`liveFrom`); a
-   batch that starts below it is history (`rebuilding` true, so no pushes), though the owner's
-   re-publication runs up to its version and may hold that live version too.
+6. **History and live events** (F259, F302). When a subscription that has nothing of the aggregate gets
+   its history from the owner, the first version that was delivered live is kept (`historyBelow`): the
+   versions below it are applied as history (`rebuilding` true, so no pushes), and a re-publication that runs
+   past it is cut there, its live part applied next as live. Only a real history is one: the aggregate was
+   reset by this instance (a targeted rebuild), or, for an events listener of an unmanaged projection,
+   its first missing event was stored more than an hour before the instance started. An event that
+   overtook the one before it (two nodes publish), and a failure at the first version that is retried,
+   are applied as live.
+
+| `DatabaseFailure` | SQLState | Holds for any work |
+|---|---|---|
+| `NO_CONNECTION` | class 08, 57P, 53300, or none (the pool gave no connection) | yes |
+| `NO_SPACE` | 53100 | yes |
+| `READ_ONLY` | 25006 | yes |
+| `NO_RESOURCES` | the rest of class 53 | no |
+| `TIMEOUT` | 57014 and the rest of class 57 | no |
+| `LOCK` | 55P03, 40P01 | no |
+| `CONFLICT` | the rest of class 40 | no |
 
 **Failed subscriptions** (D20a). `GetProjectionStatus` → `ProjectionStatus(name, failures,
-retrying, waitingForGap, failuresTotal)`: the oldest 100 failures, errors cut to 500 characters,
+retrying, waitingForGap, failuresTotal, waitingForDatabase, databaseFailure)`: the oldest 100 failures, errors cut to 500 characters,
 and at most 1 000 aggregates per list, so the answer crosses nodes (F228; `DeliveryStatus` lists the
 latest 100 undelivered only, the log counting the rest). `RetryFailedSubscription(id)` asks the owner for each failed
 version again, repeated like a gap, and clears the failure once a batch reaches that version
@@ -1031,13 +1101,17 @@ version again, repeated like a gap, and clears the failure once a batch reaches 
 applying it, from the version the subscription has (below the one before the failure when it
 failed at a squash start, F113), and asks once for the versions after it; a failure of
 "versions from N are missing" marks nothing (they may not exist yet) and asks from N again
-(F201). Failures recorded before a start are loaded when the bus registers the projection (a
+(F201). A failure that is being retried is skipped too, unless a batch of it is being applied, when the answer is 0 (F401);
+a retried hole of the store that does not fill is recorded as that again, with its end (F402). Failures recorded before a start are loaded when the bus registers the projection (a
 load that fails is tried again) and retried the same way (`retryFailuresOnStart`). F201: a
 failure whose version the subscription has already applied (its record outlived the batch that
 applied it) is cleared when it is retried, and a retried failure keeps its place until its
 record is deleted; an owner asked for versions beyond its own answers `NothingToRepublish`,
 which closes the gap and clears a failure of versions that never existed. `ServeUnchanged`
 keeps the failures.
+
+A listener that overflows its stack fails its batch like any exception (F387); so does an event, a state or a message nested too
+deep to be written or read, which fails its command, its restore or itself (F395). Other fatal errors end the node, as Pekko does.
 
 **Failures of the actor itself** (AR7, F80). A message the projection fails on, a query
 included, is answered with `Status.Failure` and never rethrown, so the actor keeps its
@@ -1101,6 +1175,7 @@ not use the old build's stores), parked queries are answered with `None`, and it
 | `failureRetryInterval` | 50 ms | the pace of retrying many failures (at start, `RetryAllFailedSubscriptions`) |
 | `maxBatchesPerTransaction` | 100 | how many aggregates' batches one listener transaction applies when deliveries keep arriving (D61); 1 applies each alone |
 | `purgedDropWindow` | 30 minutes | how long, after a purge's last batch, deliveries of the aggregates it removed are acknowledged without being applied (R17) |
+| `databaseGiveUpAfter` | 1 hour | how long an aggregate's deliveries that the database refuses for a reason of its own are tried again before that is recorded as its failure (F301) |
 
 ### 6.5 Delayed queries (read-your-writes for queries)
 
@@ -1172,7 +1247,8 @@ refused at once (F118); a managed projection's tables carry their build's suffix
 unique on `(subscriber_type_id, subscription_type, aggregate_id)`, plus an index on
 `aggregate_id`. `subscriber_type_id = types_names id of the projection class name`;
 `subscription_type`: 1 = AGGREGATES, 2 = EVENTS, 3 = AGGREGATES_WITH_EVENTS (`:15-33`).
-One projection can therefore keep three independent cursors per aggregate.
+One projection can therefore keep three independent cursors per aggregate. A new table is made with room for updates in each
+page and an early autovacuum (S1); an older one gets the same by the statements in [SCALING §4](SCALING.md).
 
 **API.** `lastVersion(subscriber, subscriptionType, id)` and
 `newVersion(subscriber, subscriptionType, id, expectedLast, newVersion)(session)`, which is a
@@ -1201,7 +1277,9 @@ source of truth, and a failed compare-and-set in the database evicts the aggrega
 so the next attempt starts from the stored version (F77).
 
 **Clearing.** `clearSubscriptionsInfo(subscriber)` deletes that subscriber's version rows and
-failures and removes its cached versions (F6). `MemorySubscriptionsState` is a test double
+failures and removes its cached versions (F6). `clearVersions(subscriber, after, limit)` deletes the
+versions a page at a time, each page starting where the last one ended in the unique index, and is what
+a replaced build's drop uses (§8.2, B5). `MemorySubscriptionsState` is a test double
 with the same contract (F14).
 
 **Failures (D20a).** Table `subscription_failures(subscriber_type_id, subscription_type,
@@ -1229,7 +1307,7 @@ projection directly (§8.1), while the active version serves, and switches in on
 positions, reportTo, settings)` builds the projection `target` (D58: no bus, no other
 subscriber). `BuildPlan` lists its subscriptions (the projection answers `GetListeners`);
 `ReplaySource.of(contexts, eventStore)` gives each aggregate type's restorer and event
-handlers. It runs on the blocking dispatcher and reads synchronously on its own thread.
+handlers. It runs on the build dispatcher (§4.4) and reads synchronously on its own thread.
 
 1. **Bulk pass (D96).** The plan's types go one at a time, in the order of the projection's listeners (the order
    a projection may rely on, as 0.12's replayer had it; the order of aggregates it may never rely on, live or in a
@@ -1239,22 +1317,28 @@ handlers. It runs on the blocking dispatcher and reads synchronously on its own 
    through `events (aggregate_id, version)`, in parts of at most `chunkEvents` events and `chunkBytes`, its own
    events only (a duplicate's, not its base's), undone events and undo events included (D60); a state listener
    gets its final state instead (`ReplaySource.stateAt`: snapshot plus tail, D30, D62), and so does an events
-   listener with states, after the last part. D97: an aggregate whose versions fit one part, when its listeners take
-   events and a state, is read once (`ReplaySource.reading`: `AggregateRestorer.restoreReading` folds the history
-   `EventStoreState.readHistory` gives, with each event's undo mark at the listed version and its size, handing the
-   aggregate's own events on); a longer one gets its state first (snapshot plus tail, at the listed version) and its
-   parts after, a part a step, from `work` (`AggregateRead`, `Reading`), before the page's chunks go, so the build holds
-   a part of an aggregate, never its history; an aggregate whose state cannot be restored is read whole, as before.
-   `restoreThreads` (4) threads of the builder's own read a group of
-   aggregates at once, each with its connection; the items are made on the builder's thread, in the aggregates'
-   order, so a page is the same whatever the threads. A page is at most `pageSize` aggregates and `pageBytes`
-   (64 MB) of their events; a page its bytes cut short is not the type's last. A chunk is at most
-   `chunkEvents` (1 000) events and `chunkBytes` (16 MB), at least one event each (F126), and ends before an
-   item that would not fit (F140). Chunks go two in flight, so the next page is read while the projection applies
-   a chunk in one transaction (D61, §6.3). The projection acknowledges the bus's deliveries without applying them
-   meanwhile (`BuildFromStore`). Until D96 the pass followed commit order across types (D59), with a
-   cache of replay states and, from M6, event keys (F124, D95) to find a type's events; reading by aggregate needs
-   neither.
+   listener with states, after the last part. A state costs one read of the store beside the snapshot's
+   (B2: `restoreAt`, §4.3). D97: an aggregate whose versions fit one part, when its listeners take
+   events and a state, is read once (`ReplaySource.reading`: `AggregateRestorer.restoreReading` folds
+   the history `EventStoreState.readHistory` gives, with each event's undo mark at the listed version
+   and its size, handing the aggregate's own events on); a longer one gets its state first (snapshot
+   plus tail, at the listed version) and its parts after, a part a step, from `work` (`AggregateRead`,
+   `Reading`), before the page's chunks go, so the build holds a part of an aggregate, never its
+   history; an aggregate whose state cannot be restored is read whole, as before. `restoreThreads` (4)
+   threads of the builder's own read aggregates, each with its connection and each taking the next one
+   as it is free, so a long history holds up its own thread only (B3); the items are made on the
+   builder's thread, in the aggregates' order, so a page is the same whatever the threads. No read
+   begins once the page's bytes are reached, and none runs on after the page ended. A page is at most
+   `pageSize` aggregates and `pageBytes` (64 MB); a page its bytes cut short is not the type's last. A
+   chunk is at most `chunkEvents` (1 000) events and `chunkBytes` (16 MB), at least one event each
+   (F126), and ends before an item that would not fit (F140). In both, events count with their stored
+   sizes and a state with about its own (`SizeEstimate.likely`, B1), so large states no longer make a
+   chunk many times its limit; an item larger than a chunk goes alone, and the log says so. Chunks go
+   two in flight, so the next page is read while the projection applies a chunk in one transaction (D61,
+   §6.3). The projection acknowledges the bus's deliveries without applying them meanwhile
+   (`BuildFromStore`). Until D96 the pass followed commit order across types (D59), with a cache of
+   replay states and, from M6, event keys (F124, D95) to find a type's events; reading by aggregate
+   needs neither.
 2. **GoLive.** Once the pass is read and every chunk is answered, the builder sends `GoLive`;
    from the projection's `ProjectionLive` on, it applies the bus's deliveries.
 3. **Reconciliation.** `aggregatesOf` pages through every aggregate of the plan's types, and
@@ -1267,10 +1351,11 @@ handlers. It runs on the blocking dispatcher and reads synchronously on its own 
    sends `BuildCaughtUp` to `reportTo`.
 
 **Missing versions.** A part ends before a version the store does not hold (the read goes on from it, and versions
-the store has lost fail the subscription there, CR-6, D92); the projection reports a gap it finds anyway (`ChunkApplied.gaps`, or `RequestRepublish` from a queue while it is built), and the
-builder reads it again by version, ahead of everything else. The reconciliation and the gaps
-queue what is missing per aggregate and read it when nothing else is ready to send, a chunk's worth
-of aggregates at a time, so memory holds a few chunks, not every missing event of a page (F223).
+the store has lost fail the subscription there, CR-6, D92); the projection reports a gap it finds anyway
+(`ChunkApplied.gaps`, or `RequestRepublish` from a queue while it is built), and the builder reads it
+again by version, ahead of everything else. The reconciliation and the gaps queue what is missing per
+aggregate and read it when nothing else is ready to send, a chunk's worth of aggregates at a time, so
+memory holds a few chunks, not every missing event of a page (F223).
 
 **Resume (D61).** After each applied chunk of the bulk pass, its position (the type's index in the plan,
 `type_index`, and the last aggregate it holds whole; one cut in parts is read again) is saved through
@@ -1291,12 +1376,15 @@ that continued counts those before its position as read; the reconciliation coun
 the projection applied or page the builder read. `retrying`, `retryingSince`: the store could not be read, or the
 projection could not take a chunk, and the builder tries again after `retryAfter`; empty once it moved. Without a builder,
 the supervisor's `Waiting` status carries them when the builder or the build's instance stopped and starts again after
-`restartAfter`, with what the stopped child failed with.
+`restartAfter`, with what the stopped child failed with; `retryingKind` is the `DatabaseFailure` (§6.3) when it is the
+database's. What a build waits for otherwise is in `GetBuilds` (§8.2). How long each phase took is measured
+(`reactivecqrs.build.phase`, §14).
 
 ### 8.2 Managed projections: the registry and the supervisor (`rebuild/Projections.scala`, M4)
 
 **Wiring.** The host creates one `Projections(actorSystem, ProjectionsSettings(eventStore,
-subscriptionsState, registry, contexts, builder, buildsAtOnce = 2, restartAfter = 10 s))` and starts each managed projection with
+subscriptionsState, registry, contexts, builder, buildsAtOnce = 2, restartAfter = 10 s, holdBuilds = None, dropOrphans =
+true, dropRetryAfter = 10 minutes, repairsAtOnce = 2))` and starts each managed projection with
 `projections.start[P](name, version, actorName) { build => new P(...) }`. The result is the
 projection's **supervisor**, whose `ActorRef` the host uses where it used the projection's:
 queries, the REST layer, `RegisterSubscribers`. `create` makes an instance of the projection for
@@ -1310,13 +1398,16 @@ as before, it behaves as before, and no build delivers to it (D58).
 per projection name the active build and the build in progress; `projection_builds` holds each
 build's number, version, table suffix (`_v<version>`, then `_v<version>_b<build>` for a later
 build of the same version), subscriber identity (`projection:<name><suffix>`, independent of
-the class), the context versions of the types whose states it receives (D63) and its position
-(D61); `projection_build_objects` holds every table and sequence a build named. The switch is
+the class), the context versions (D63), the types it receives and of which its position
+(D61), how long its builder worked and how many records were skipped in it (`types`, `worked_ms`, `skipped`);
+`projection_build_objects` holds every table and sequence a build named; `projection_history` keeps one row per build that
+switched in, also after it is dropped: from which version, how many aggregates it read, how long it worked,
+its tables' size, when it began and ended (O4). The switch is
 one update of the projection's row. Build 0 is a projection 0.12 built, adopted as it is (no
 suffix, its class name as subscriber, D81): at the version `components_versions` recorded (the
 0.12 rebuild's bookkeeping), or at the code's version when only its subscription rows exist.
 
-**The supervisor** (on the blocking dispatcher) reads the registry at start and runs one
+**The supervisor** (on the projection dispatcher, §4.4) reads the registry at start and runs one
 instance (a child) per build it needs: the active build, and the build in progress. A build
 starts when the code's version differs from the active build's, when the version of a context
 whose states the projection receives differs from the one the active build recorded (D63), or
@@ -1331,9 +1422,11 @@ deliveries (`ConnectedTo`, answering the bus's `GetSubscriptionRequests`, or `Ad
 once the bus runs), puts the build in progress into `BuildFromStore`, and runs its
 `ProjectionBuilder` when one of the runtime's build slots is free (`buildsAtOnce`, 2; among the waiting ones the highest
 `priority` of `start` first, then the order they asked, D99) and no `BuildHold` holds full
-builds (D89: the slots grant none until its check, run on the blocking dispatcher every `checkEvery` while a build
+builds (D89: the slots grant none until its check, run on the build dispatcher every `checkEvery` while a build
 waits, answers None, such as the store's `buildReadiness`; the held supervisors keep the reason for `Builds` and
-`BuildStatus`; targeted rebuilds and the catch-up use no slot and are not held). Every
+`BuildStatus`). Rebuilds of a type or an organization in place and catch-ups wait for slots of their own
+(`repairsAtOnce`, 2, B4), an organization before a catch-up before a type; they are not held, and the rebuild of one
+aggregate waits for nothing. Every
 other message goes to the instance that **serves**: the active build, or a new projection's
 first build, which serves while it is built. While a new version builds, the active build keeps
 applying live events with the current code (`ServeLive`, so parked queries keep working) or
@@ -1349,7 +1442,42 @@ a retry or a skip), the registry switches, the new instance gets `Activate` (`re
 `onActivated()` runs), and the old instance leaves the bus (`RemoveSubscriber`: no delivery
 waits for it any more, so no outbox row does), is retired (`Retire`: its push subscriptions go
 to the new instance, its parked queries are answered with `None`) and stops; then its tables,
-subscription versions and failures are dropped (F94). `GetBuilds` reports the builds.
+subscription versions and failures are dropped (F94).
+
+**What replaced builds leave** (B5, F217, `rebuild/Retirement`). The supervisor passes every query of its projection on,
+so it never drops anything itself: a child on the build dispatcher does, one drop at a time in the order asked. The
+subscription versions go first, 10 000 a transaction (`clearVersions`), then the failures and the records of failed
+restores, then the tables with the registry's rows, in one transaction with a lock timeout. The registry refuses, by the build's number,
+to drop one that serves or is being built. A drop that fails (a view that depends on the table, a session
+that holds a lock on it) is reported and done again every `dropRetryAfter` (10 minutes); one a stop interrupts is done at the
+next start. The same child drops the tables named after the projection's stores that no build records (F353), where
+something proves they were its own.
+
+**What a projection is doing** (O1). `GetBuilds` → `Builds(name, active, building, caughtUp, heldBy, waitsFor, waitsSince,
+activeWork, notDropped)`. `waitsFor` names what a build in progress waits for; it is `None` while its builder works, and
+while something fails and is tried again, which the build's `BuildStatus` says (`retrying`):
+
+| `BuildWait` | The build |
+|---|---|
+| `Turn` | waits for one of the `buildsAtOnce` turns |
+| `Hold(why)` | is held by `holdBuilds` |
+| `BusConfirmation(nodes)` | waits for the event buses of these nodes to confirm its subscriptions |
+| `MissingContext(types)` | cannot be built: `Projections` was given no context of these types |
+| `FailedRecords(failed, retrying, database)` | caught up, and switches in once its failed records are retried or skipped |
+| `TargetedRebuilds(count, failure)` | caught up, and first does the targeted rebuilds asked for meanwhile; `failure`: why the last one failed |
+| `ChangedRegistry` | cannot switch in: the registry has another build in progress now |
+
+`activeWork` is what the serving build does beside live events: `CatchingUp` or `RebuildingPart(target, waiting, …)`,
+each with what it last failed on and whether it waits for a turn. `notDropped` lists the builds and tables that could not be
+dropped, with their size and why. `GetProblems` (§16) turns all of it into an operator's list.
+
+**What an update will build** (O4, `rebuild/UpdatePlan`). `UpdatePlan.read(code, contexts, recorded)`, with a `ProjectionCode(name,
+version, legacySubscriber)` for each managed projection (and in `recorded` the versions 0.12 left, for a host that
+completes them before the first start; else they are read from `components_versions`), answers which of them the next start builds and why, without
+starting anything and without writing: `BuildReason.First`, `OtherVersion(from)`, `ChangedContexts(types, certain)` or
+`Unfinished(build)`; with how many aggregates each has to read, its tables' size now, and its last build from
+`projection_history`, whose time per aggregate gives an estimate. The supervisors decide with the same functions. It reads a 0.12
+database, and one of an earlier 1.0, too; `certain` is false where the build recorded no types.
 
 **Failures.** A builder that stops before it caught up is started again after `restartAfter`
 (10 s) and continues from the saved position; a store that fails for a moment (a lost
@@ -1364,8 +1492,7 @@ supervisor itself never restarts (AR7): a message it fails on (the registry
 or the store unavailable) is logged and answered with `Status.Failure`, as a restart would
 stop its instances and lose what it holds. A switch that
 fails in the registry is tried again after `restartAfter`; a context check or a targeted rebuild
-the registry could not record waits for the next start. A retired build loses its subscription
-versions and failures before its registry row, and a supervisor drops at its start every build
+the registry could not record waits for the next start. A supervisor drops at its start every build
 of its projection that is neither active nor in progress, so a stop between a switch and the
 drop leaves nothing behind (F116). `Projections.retire(name)` drops every build the registry has
 of a projection removed from the code; while a member of the cluster runs an older app-version,
@@ -1381,19 +1508,30 @@ loses none, and those of a build no longer in progress are dropped at the start)
 job for the active build, and one for the build in progress, which runs once that build caught up
 and holds its switch until done: its bulk pass reads by event id and may have read the target's
 rows before they were rewritten in place. The requester is answered when the job of the build
-that serves is done. Under `ServeStale` the active build only clears the target (it is told
-`ServeUnchanged` first): the code may not fit its documents. A job sends its instance `ResetForRebuild`. The projection lists the target's aggregates then, once
-it applied every delivery taken before, so one made meanwhile is either listed or delivered after
-the reset (F112); in one transaction its `clearForRebuild(target)` removes what it derived (a
-document, a space's documents) and its versions and failures of those aggregates are reset
-(`SubscriptionsState.resetVersions`); the deliveries waiting for them are acknowledged, as the
-builder gives their events again.
-A builder scoped to the target (`AggregateScope.Only` or `InSpace`; no `BuildFromStore`, no
-`GoLive`, as the instance stays live) then delivers their events, a type at a time, and reconciles
-them; live events of those aggregates meanwhile find a gap and are asked from their owners, and
-the gate drops what comes twice. The answer is `AggregatesRebuilt(target, count)`. A projection
-that does not implement `clearForRebuild` refuses (`RebuildRefused`), and an organization is not
-rebuilt while aggregates of the projection's types have no space yet.
+that serves is done. Under `ServeStale`, while another build is in progress, the active build only clears the
+target (it is told `ServeUnchanged` first): the code may not fit its documents. In a first build the instance that
+serves is the one being built, and takes events on (F281); the job runs at once and again once the build caught up, as
+the builder may have read the target before it changed (F367). No job of the active build runs beside its catch-up.
+Jobs that a stop interrupted are read from the registry until it answers, and nothing is saved before (F370). A job sends its instance `ResetForRebuild`.
+The projection lists the target's aggregates then, once it applied every delivery taken before, so one
+made meanwhile is either listed or delivered after the reset (F112); in one transaction its
+`clearForRebuild(target)` removes what it derived (a document, a space's documents) and its versions and
+failures of those aggregates are reset (`SubscriptionsState.resetVersions`); the deliveries waiting for
+them are acknowledged, as the builder gives their events again. A builder scoped to the target
+(`AggregateScope.Only` or `InSpace`; no `BuildFromStore`, no `GoLive`, as the instance stays live) then
+delivers their events, a type at a time, and reconciles them; live events of those aggregates meanwhile
+find a gap and are asked from their owners, and the gate drops what comes twice. The answer is
+`AggregatesRebuilt(target, count)`. A projection that does not implement `clearForRebuild` refuses
+(`RebuildRefused`), and an organization is not rebuilt while aggregates of the projection's types have
+no space yet.
+
+A reset that fails has changed nothing (F283): the target keeps what it had, which for an erasure is the erased values.
+The build in progress tries its reset again every `restartAfter` until it succeeds, and does not switch in before; the active
+build does so while the database is what failed. On another failure the requester gets `RebuildRefused` with the
+reason, and asks again; a job a stop interrupted has no one to tell, so it is tried again (F371). After each failure one of the jobs
+that wait goes first, and `RebuildProjection` is accepted (F390). When a new build switches in, what was left for the
+one it replaces is dropped, as the new one has it, except what a requester still waits for: that is done again in the
+new build (F389).
 
 **Purge** (R17, §4.7). The supervisor answers `PurgeCheck` with a refusal while a build or a
 targeted rebuild runs, so no build reads the organization while it goes, and passes `PurgedAggregates`
@@ -1526,12 +1664,16 @@ path (F93) came in M5 (§5.2).
 | Flow control (F93) | `eventbus/FlowControl` (the window, holding, pulls), `EventsBusActor.publish`/`finish`/`pull`, `DeliveryOptions` | an aggregate behind stays held until pulled (no gaps of the bus's making); a held delivery completes only when the subscriber answers; records expire at the deadline |
 | Squash | `AggregateOwner.squashHistory`, `EventStoreState.squashBlocker`/`duplicatesReading`/`squash`/`squashCandidates`, `add_undo_event` and `add_duplication_event` (the guards), `SquashScheduler` | the preconditions run again inside the transaction under the chain lock; duplicates reading below the point are detached first; every reader of old history must start at the squash event or be refused (§10, 10) |
 | Non-blocking persistence | `AggregateOwner.persist` → a dedicated dispatcher, re-entering via message | keep one in-flight persist per aggregate; apply the events before the next message is handled (F69: persist synchronously or stash); the in-memory version check |
-| Re-delivery timing | `delivery/RedeliveryPolicy` (pure), `OutboxPollerActor`, `EventStoreState.readWaitingInOutbox` | one owner of retries (D8); the attempts at 3 and 6 minutes come after a subscriber's own retries (about 2 minutes, D20a); the per-poll limit |
+| Re-delivery timing | `delivery/RedeliveryPolicy` (pure), `OutboxPollerActor`, `EventStoreState.readOutbox` | one owner of retries (D8); the attempts at 3 and 6 minutes come after a subscriber's own retries (about 2 minutes, D20a); the per-poll limit; a node's loss starts them again (A5) |
 | Outbox deletes | `AggregateCommandBusActor.delivered`, `EventStoreState.deletePublished` / `deleteAggregatePermanently`, `OutboxDeletes` | only acked (or failed) versions; the acknowledgement goes to the command bus, never only to the owner, which may be reaped (F91); a permanent delete waits while a subscription of the aggregate is failed, or when duplicates changed after they were listed |
 | Delivery tracking | `EventsBusActor` (`publish`, `finish`, `checkDeadlines`, `subscriberStopped`) | a delivery that ends without every ack or failure must not ack the owner; re-publications to one subscriber never do; AR7 (no throws) |
 | New listener kind | `ProjectionActor` (listener class, map, `subscriptionRequests`, the delivery case in `receiveUpdate`, `appliedVersion`, `advance`, `workOf`), `EventsBusActor` (request + message type), `SubscriptionType` | a new `subscription_type` id; everything else goes through the one gate path |
 | Projection progress storage | `SubscriptionsState` | CAS semantics; same-session atomicity; the bounded cache and its eviction on a failed CAS (F29, F77); one transaction may move a subscription several times (D61); failures (D20a) |
-| Rebuild logic | `rebuild/ProjectionBuilder` (phases, types in listeners' order, chunks, reconciliation), `ReplaySource`, `Projections` (`ProjectionSupervisor`, `BuildSlots`), `ProjectionRegistry` | a build must deliver what live delivery delivers (undone events and undos included, D60); the switch is one update; a retired build's tables, versions and failures go together (F94) |
+| Rebuild logic | `rebuild/ProjectionBuilder` (phases, types in listeners' order, chunks, reconciliation), `ReplaySource`, `Projections` (`ProjectionSupervisor`, `BuildSlots`), `Retirement`, `ProjectionRegistry` | a build must deliver what live delivery delivers (undone events and undos included, D60); the switch is one update; a retired build's tables, versions and failures go together (F94), never on the supervisor's thread (B5) |
+| When a projection is built again | `rebuild/UpdatePlan` (the functions both the plan and the supervisors decide by) | a rule in one place only would make the plan lie (O4) |
+| Something a build waits for | `ProjectionSupervisor.waitsNow` and `BuildWait`, a `ProblemCode` and its place in `Operations` | a wait that nothing names looks like a build that stands still (O1) |
+| A new problem for operators | `operations/Problems` (`ProblemCode`, also in its `all`), its source in `Operations` | the name is stable, as hosts' guides are found by it; one cause is one problem; the cause names ids, never content |
+| What counts as the database's failure | `util/DatabaseFailure.of` | it decides whether a listener's failure is an attempt (§6.3), whether a build reads on (F117) and what an operator is told |
 | Idempotency rules | `commandhandler/Idempotency.scala`, `CommandResponseState` | the response is written in the persist transaction (I2); a taken key and a version conflict both answer with the stored response |
 | Retries and timeouts | `util/Backoff`; `AggregateOwner` (concurrent retries, command timeout), `SagaRunner` (write retries), `ProjectionActor` (listener retries), `RedeliveryPolicy`, `PostgresDocumentStore.updateWithRetries` | bounded everywhere; the document-store retry runs inside the listener transaction and must stay immediate (AR6) |
 | New message between nodes | `cluster/ClusterSerializer` (library classes by field name, the application's values through mpjsons, exceptions), the bindings in `reference.conf` | no functions, futures or mutable state in a message that leaves its node; a field added to a library message is an `Option` or has a default, a changed field type needs a new class (D68); a library exception keeps its class only with a field codec and a binding of its own |
@@ -1601,19 +1743,28 @@ wrote.
 (`pekko.remote.artery.advanced.maximum-frame-size`, 256 KiB by default) and only logs it; the
 sender is not told. `cluster/MessageSize` gives the library's limit, the frame (or the large
 frame when the host sets `large-message-destinations`) less 8 KiB for Artery's header, and
-measures a value with the serializer Pekko uses for it. Three things keep the library's own
-messages within it:
+measures a value with the serializer Pekko uses for it. `cluster/SizeEstimate` tells about how large a value
+is without writing it, reading it no further than the size asked about, for the actors whose one
+thread all of a node's messages pass (F329, F331): the likely size, one it does not reach, and one it has at least
+(the last two are bounds; a value they cannot tell counts as too large, and is measured, F381).
+Four things keep the library's own messages within the limit:
 - the bus sends a subscriber on another node several events in parts of at most half the limit
   (§13.4);
+- a delivery larger than the limit goes by reference, and the subscriber reads it from the store of its
+  own node (§5.2, F365): the bus decides for a state by its estimated size, and the serializer for any
+  delivery that is over the limit after all;
 - `GetEventsForAggregate` is answered on the asking node, from the store;
 - a command of a sharded type larger than the limit is refused by the command bus with
-  `FailureResponse`, wherever its owner runs, so the outcome does not depend on placement.
+  `FailureResponse`, wherever its owner runs, so the outcome does not depend on placement. The bus
+  estimates: a command that cannot reach the limit goes on, one that is certainly over four times as large is refused, and
+  only one between is serialized to be measured, and the first of each class, so a class that cannot
+  be sent is refused by name.
 
-What is still too large (a single event, a state, a query answer, a custom response) is written
+What is still too large (a query's answer, a custom response) is written
 as a marker that the receiving node reads as `Status.Failure(MessageTooLargeException)`: an asker
 fails at once instead of timing out, and the sending node logs the class and the size, at most
-once per class every 10 seconds. `ClusterMessageSizeSpec` covers each case; `docs/SCALING.md` §6
-gives the measured sizes and what to do about larger messages.
+once per class every 10 seconds. `ClusterMessageSizeSpec`, `DeliveryByReferenceSpec` and `SizeEstimateSpec` cover
+each case; `docs/SCALING.md` §6 gives the measured sizes and what to do about larger messages.
 
 ### 13.2 Schema initialization (F63, D69)
 
@@ -1712,6 +1863,11 @@ every event runs once in the cluster and is registered on every node's bus throu
   supervisor (with its instances and builder), so the `ActorRef` it returns is the node's proxy:
   the host registers it on its node's bus and sends it queries, as before (D55). The host starts
   the outbox poller, the squash scheduler and each saga runner the same way.
+- **Nodes for them** (A2): with `pekko.cluster.singleton.role` set, the same on every node, the singletons run
+  on the oldest node that has that role in `pekko.cluster.roles`, so the oldest node of all no longer carries the commands of
+  its share and every projection as well. The other nodes start only the proxies, which look among the role's nodes
+  (that one setting is enough). At least two nodes need the role: a node that leaves hands its
+  singletons over only to another one that has it.
 - **Registration names the ref asked:** a bus asks `GetSubscriptionRequests(registered)`, and the
   answer, `SubscriptionRequests(requests, registered)`, may come from another actor: the
   supervisor behind the proxy answers for the proxy. A bus asks again every tick until a
@@ -1732,8 +1888,8 @@ every event runs once in the cluster and is registered on every node's bus throu
   its command bus and on to the owner, wherever it runs.
 - **Deliveries in parts** (F121): a subscriber on another node (its ref has a host) that takes
   several events of a publication gets them in parts whose events, plus the state for the kind
-  that carries both, stay within half of `MessageSize.limit`. Each event is measured once per
-  publication, and only then; one event, or the state alone, goes as it is. Only the first part
+  that carries both, stay within half of `MessageSize.limit`. An event counts with its stored size, the state with
+  an estimated one (F331); one event goes as it is, and what is over the limit goes by reference (§5.2, F365). Only the first part
   may start at the squash event. The parts go at once, in version order, and the subscriber
   acknowledges each, so the bus's bookkeeping per event is unchanged.
 - **Sagas** store their caller as `Serialization.serializedActorPath`, with its node's address, and
@@ -1749,7 +1905,10 @@ owners on every node and answers queries on any node, with one instance in the c
 rebuild switches across every bus; a saga runner answers a caller on another node; and when
 the oldest node leaves, the projection, the poller and the saga runner move, and what was
 published meanwhile reaches the projection. `EventsBusActorSpec` covers the protocol with a
-proxy and a supervisor of probes; `ProjectionsSpec` the retirement with two buses.
+proxy and a supervisor of probes; `ProjectionsSpec` the retirement with two buses. `ClusterFaultsSpec` (C10) runs a
+rebuild while messages between the supervisor and a bus are lost, late or repeated, a node joins, the supervisor moves before the
+switch or its node crashes right after, and a network is lost and comes back; `SingletonRolesSpec` a
+cluster where only some nodes have the singletons' role.
 
 ### 13.5 Aggregate ids across installations (D39)
 
@@ -1819,9 +1978,23 @@ or after the library's actors start. `metrics/RecordingMetrics` keeps them in me
 | `reactivecqrs.restore` | time | `type`, `from` (`snapshot` or `events`) | an owner read its aggregate |
 | `reactivecqrs.bus.waiting` | gauge | | every tick of a bus: its deliveries in flight |
 | `reactivecqrs.bus.held` | gauge | | its deliveries held for subscribers behind their window (F93) |
-| `reactivecqrs.bus.behind` | gauge | `subscriber` | the aggregates held for each subscriber, 0 when it is not behind |
-| `reactivecqrs.projection.applied` | count | `projection` | versions a projection applied from live deliveries |
+| `reactivecqrs.bus.behind` | gauge | `subscriber` | the aggregates held for each subscriber, by the name it was started under (a projection's builds together, F335), 0 when it is not behind |
+| `reactivecqrs.message.by.reference` | count | `class` (of the delivery) | deliveries sent to another node as references to their versions (F365) |
+| `reactivecqrs.projection.applied` | count | `projection` | versions applied one aggregate at a time or in groups: live deliveries, and what a builder's chunk handed over; not the chunks themselves |
+| `reactivecqrs.projection.age` | time | `projection` | at the commit of a batch of live deliveries: how long ago its oldest event was stored, so how far the read model was behind |
+| `reactivecqrs.projection.mailbox` | time | `projection` | every 5 s: how long a message waited in the projection's mailbox |
+| `reactivecqrs.projection.query` | time | `projection` | how long a query held the projection's thread (not the rest of an asynchronous one) |
+| `reactivecqrs.projection.transaction` | time | `projection`, `work` (`live` or `build`) | each transaction that applies batches |
+| `reactivecqrs.projection.batches` | count | `projection`, `work` | the batches in it, one per aggregate and listener kind |
+| `reactivecqrs.projection.retries` | count | `projection`, `cause` (`listener` or `database`) | batches that failed and are tried again (§6.3, step 4) |
+| `reactivecqrs.projection.fallbacks` | count | `projection` | groups and chunks that failed and were applied one batch at a time |
 | `reactivecqrs.projection.failed` | count | `projection` | subscriptions a projection gave up on (D20a) |
+| `reactivecqrs.build.phase` | time | `projection`, `phase` (`Bulk`, `GoingLive`, `Reconciling`; `Targeted` for a rebuild in place and a catch-up) | when a phase of a builder ends; one a stop interrupted counts from where it went on |
+| `reactivecqrs.build.retired` | time | `projection` | when a replaced or abandoned build is dropped: since it was replaced (B5) |
+| `reactivecqrs.saga.step.retried` | count | `saga` | a saga's step that failed and runs again (F205) |
+| `reactivecqrs.saga.write.failed` | count | `saga` | a saga's write that failed every attempt and is tried on (F206) |
+| `reactivecqrs.ephemeral.dropped` | count | `type` | ephemeral aggregates dropped as nobody used them (§4.10) |
+| `reactivecqrs.ephemeral.materialized` | count | `type` | ephemeral aggregates stored by a materialization |
 | `reactivecqrs.outbox.waiting` | gauge | | at each poll: aggregates waiting in the outbox, at most `maxTracked` |
 | `reactivecqrs.outbox.given.up` | gauge | | aggregates the poller reported undelivered |
 | `reactivecqrs.outbox.republished` | count | | re-publications the poller asked for |
@@ -1861,3 +2034,46 @@ as configured, and `Errors` logs each described failure in full on `io.reactivec
 
 A proposal to mark personal and loggable fields in the application classes, so that more can be shown
 and checked, is in [`design/personal-data-annotations.md`](design/personal-data-annotations.md).
+
+## 16. What an operator is told (O1, O2, O3, O5)
+
+The parts of a system know what is wrong with them, each in its own status: a projection (`GetProjectionStatus`), its
+supervisor (`GetBuilds`, `GetBuildStatus`), a node's event bus (`GetDeliveryStatus`), the outbox poller (`GetOutboxStatus`),
+the online jobs, the store's `restore_failures`, the cluster. `operations/Operations` asks all of them and answers one list.
+
+**Wiring.** Every node starts it under the same name: `Operations.start(system, OperationsSources(eventBus, managed, unmanaged,
+outboxPoller, onlineJobs, eventStore))`, where `managed` gives what `Projections.start` returned and `unmanaged` the other
+projections. Any node answers `GetProblems` for the whole cluster: it asks what runs once itself, and the `Operations` of each node
+for that node's bus. The answer is `Problems(at, answeredBy, nodes, problems)`; askers that come while one is
+collected share it. Each source is waited for `answerWithin` (5 s), and one that does not answer is a problem of its own
+(`NO_ANSWER`, `NODE_SILENT`), so an empty list means that everything answered and nothing is wrong. A read of the
+database that outlasts an answer is not started a second time.
+
+**A problem** is `Problem(code, subject, cause, since, affects, record, node)`: a stable code, what it is about (a type and an id, a
+read model, a node, the database), one line of cause without content (§15; at most 400 characters), since when, the read
+models it stops (and whether the one that serves or its build in progress), the aggregate, and the node that saw it. One cause is listed
+once: an aggregate that several read models fail on is one problem that affects them all. At most 100 aggregates that
+cannot be restored are listed. The most urgent come first:
+
+| Severity | Codes |
+|---|---|
+| `NeedsOperator`: stays until someone acts | `DATABASE_NO_SPACE`, `DATABASE_READ_ONLY`, `NODE_LOST`, `READ_MODEL_DOWN`, `SUBSCRIBER_STOPPED`, `REGISTRY_CHANGED`, `BUILD_LACKS_CONTEXT`, `BUILD_FAILS`, `ONLINE_JOB_FAILED`, `RECORD_HAS_A_GAP`, `RECORD_FAILS`, `MORE_RECORDS`, `EVENTS_UNDELIVERED` |
+| `RetriesItself`: ends by itself once its cause does | `DATABASE_NO_CONNECTION`, `DATABASE_LOCK`, `DATABASE_TIMEOUT`, `DATABASE_NO_RESOURCES`, `DATABASE_CONFLICT`, `DATABASE_OTHER`, `NODE_SILENT`, `NO_ANSWER`, `BUILD_WAITS_FOR_BUS`, `BUILD_STANDS_STILL`, `PART_REBUILD_FAILS` |
+| `Information`: nothing waits for it | `VERSIONS_DIFFER`, `READ_MODEL_CATCHES_UP`, `SUBSCRIBER_BEHIND`, `BUILD_HELD`, `RECORD_NOT_RESTORED`, `ONLINE_JOB_LEFT_SOME`, `TABLES_NOT_DROPPED`, `TABLES_OF_NO_ONE` |
+
+Each code names what can be done, the usual first (`ProblemAction`: `Retry`, `SkipGap`, `Skip`, `RestartNode`, `CheckDatabase`,
+`CallSupport`); the host has the commands for them, and a guide with an entry per code.
+
+**Locks** (O3, `DatabaseSessions`). `blocking(atLeast)` finds the sessions at the head of a queue in which one of the
+application's own has waited for a lock for `lockWait` (1 minute): the process number, its state and since when, how many wait, and on which
+tables; `holding(tables)` those that keep tables from being dropped. Only sessions that wait are looked into, as finding out who blocks one
+briefly locks the server's lock table. A session's query is never read, as it can hold a customer's data, and a state
+that the application's database user may not see is said to be so.
+
+**The cluster** (O5, A5). `Members` lists the nodes with their app-versions, and the lost ones: a node removed without having left stays
+listed until one joins under its address, or another in its place, also when that one joined while the lost one was
+out of reach but not removed yet (F380). Nodes of different versions are a rolling upgrade
+under way, so `VERSIONS_DIFFER` is information.
+
+`OperationsSpec` covers the list from each source, `DatabaseSessionsSpec` the locks against PostgreSQL, and
+`ClusterOperationsSpec` the answer for several nodes and a lost one.

@@ -96,7 +96,7 @@ co dzieje się dalej:
    wciąż mówi „nic nie zastosowano”. W logu pojawia się ostrzeżenie:
 
    ```
-   Projection CartsList failed on ShoppingCart 43 versions 1-1 (attempt 1), retrying: org.postgresql.util.PSQLException: ERROR: duplicate key value violates unique constraint ...
+   Projection CartsList failed on ShoppingCart 43 versions 1-1 (attempt 1), retrying: org.postgresql.util.PSQLException: SQLState 23505, constraint projection_unique_carts_idx_1, table projection_unique_carts
    ```
 
 2. Projekcja próbuje ponownie po 1, 2, 4, 8, 16, 30, 30 i 30 sekundach: dziewięć prób w mniej więcej
@@ -109,7 +109,7 @@ co dzieje się dalej:
    błąd:
 
    ```
-   Projection CartsList gave up on ShoppingCart 43 at version 1 (PSQLException: ERROR: duplicate key value ...); deliveries of it fail until it is retried or skipped
+   Projection CartsList gave up on ShoppingCart 43 at version 1 (org.postgresql.util.PSQLException: SQLState 23505, constraint projection_unique_carts_idx_1, table projection_unique_carts); deliveries of it fail until it is retried or skipped
    ```
 
 5. Od teraz na każde dostarczenie koszyka 43 odpowiada od razu `MessageFailed`, nawet nie próbując.
@@ -117,12 +117,16 @@ co dzieje się dalej:
    outboxu koszyka 43 są usuwane jak zwykle. Teraz to wiersz w `subscription_failures` przypomina o
    tym, co zostało do zrobienia.
 
-Jeszcze jeden przypadek: jeśli nie da się zapisać nawet samej awarii, bo nie działa baza danych,
-projekcja nic nie odpowiada i co 30 sekund próbuje jeszcze raz z tą samą paczką, aż albo ją zastosuje,
-albo zapisze awarię. A błąd, który jest winą bazy danych, a nie listenera (utracone albo odrzucone
-połączenie, transakcja wycofana przez serwer, serwerowi brakuje zasobów), w ogóle nie liczy się jako
-próba: paczka jest ponawiana co 30 sekund, dopóki bazy nie ma, z jednym ostrzeżeniem na minutę, i
-restart bazy danych nie zostawia żadnego zapisu awarii.
+A gdy winny jest nie listener, tylko baza danych? Utracone albo odrzucone połączenie, polecenie SQL,
+które przekroczyło limit czasu, blokada trzymana przez kogoś innego, pełny dysk: nic z tego nie liczy się
+jako próba. Projekcja ponawia paczkę co 30 sekund, zapisuje w logu jedno ostrzeżenie na minutę i od razu
+pokazuje, które koszyki czekają i dlaczego (`waitingForDatabase` niżej). Restart bazy danych nie zostawia
+więc żadnego zapisu awarii. Dopiero gdy baza odmawia temu samemu koszykowi przez godzinę
+(`databaseGiveUpAfter`), projekcja zapisuje to jako awarię, taką jak każda inna: coś jest tam nie tak i
+samo czekanie tego nie wyleczy, na przykład polecenie SQL twojego listenera, które zawsze trwa za długo.
+
+Jeśli nie da się zapisać nawet samej awarii, bo baza danych wciąż nie działa, projekcja nic nie odpowiada
+i próbuje dalej, aż albo zastosuje paczkę, albo zapisze awarię.
 
 > **Pamiętaj:** awaria dotyczy jednej projekcji, jednego rodzaju listenera i jednego agregatu. Koszyk
 > 43 utknął w `CartsList`; ten sam koszyk w innych projekcjach i wszystkie inne koszyki w tej projekcji
@@ -144,22 +148,26 @@ val status = Await.result((cartsList ? GetProjectionStatus).mapTo[ProjectionStat
 status.failures.foreach { f =>
   println(f.aggregateType.simpleName + " " + f.aggregateId.asLong + " stuck at version " + f.version.asInt + ": " + f.error)
 }
-// ShoppingCart 43 stuck at version 1: PSQLException: ERROR: duplicate key value violates unique constraint ...
+// ShoppingCart 43 stuck at version 1: org.postgresql.util.PSQLException: SQLState 23505, constraint projection_unique_carts_idx_1, ...
 ```
 
-Odpowiedź to `ProjectionStatus(projectionName, failures, retrying, waitingForGap)`:
+Odpowiedź to `ProjectionStatus`, z nazwą projekcji oraz:
 
 - **`failures`**: po jednym `SubscriptionFailure` na każdą subskrypcję, która utknęła, z jej
   `subscriptionType` (który rodzaj listenera), `aggregateType`, `aggregateId`, `version` (pierwsza
   niezastosowana wersja), `error` i `since`;
 - **`retrying`**: koszyki, których listener zawiódł i jest właśnie ponawiany (krok 2 powyżej);
-- **`waitingForGap`**: koszyki czekające na brakujące wersje (dalej w tym rozdziale).
+- **`waitingForGap`**: koszyki czekające na brakujące wersje (dalej w tym rozdziale);
+- **`waitingForDatabase`**: koszyki, których dostarczeniom baza danych odmawia z własnego powodu.
+  `databaseFailure` mówi wtedy dlaczego: `text` prostymi słowami („it cannot be reached, or has no free
+  connection”), `kind` dla twojego kodu (`NO_CONNECTION`), co powiedziała baza (`error`), od kiedy
+  (`since`) i ile koszyków czeka (`aggregates`).
 
-Trzy puste listy znaczą, że wszystko w porządku. Awarie są przechowywane w tabeli
+Puste listy znaczą, że wszystko w porządku. Awarie są przechowywane w tabeli
 `subscription_failures`, więc przetrwają restart: koszyk, który utknął, stoi w miejscu, dopóki ktoś
 czegoś z tym nie zrobi. Żeby odpowiedź zawsze mogła do ciebie dotrzeć, także z innego węzła klastra,
 zawiera 100 najstarszych awarii, z błędem każdej przyciętym do 500 znaków, a `failuresTotal` mówi, ile
-ich jest; dwie pozostałe listy mają najwyżej po 1 000 koszyków.
+ich jest; pozostałe listy mają najwyżej po 1 000 koszyków.
 
 > **Wskazówka:** podepnij `GetProjectionStatus` każdej projekcji pod panel administracyjny albo health
 > check. Więcej o obserwowaniu działającego systemu znajdziesz w rozdziale 18.
@@ -186,7 +194,9 @@ projekcji:
 | `RetryAllFailedSubscriptions` | `FailedSubscriptionsRetried(count)` | to samo dla każdej awarii projekcji, 20 na sekundę |
 | `SkipFailedVersion(cartId)` | `FailedSubscriptionsHandled(cartId, count)` | oznacza wersję, na której projekcja utknęła, jako zastosowaną, choć jej nie stosuje, usuwa wpis i raz prosi o wersje po niej; przy awarii „brakuje wersji” niczego nie oznacza (tych wersji może jeszcze nie być) i prosi o nie ponownie, chyba że wyślesz `SkipFailedVersion(cartId, pastMissing = true)`, dla wersji, które istnieją, ale nie mogą dotrzeć (zdarzenie większe, niż może być komunikat między węzłami) |
 
-`count` mówi, ile nieudanych subskrypcji obsłużono; 0 znaczy, że nie było nic do zrobienia.
+`count` mówi, ile nieudanych subskrypcji obsłużono; 0 znaczy, że nie było nic do zrobienia. Pominąć możesz też
+awarię, która jest właśnie ponawiana. Tylko gdy akurat stosowana jest porcja zdarzeń tego koszyka,
+odpowiedzią jest 0, choć status wymienia awarię: wyślij wtedy komunikat jeszcze raz.
 
 <!-- snippet: cart/FailuresSpec.scala#retry -->
 ```scala
@@ -236,8 +246,10 @@ mówi rozdział 18.
 Gdy projekcja nie ma jeszcze nic z koszyka (jej przebudowa celowana go wyzerowała albo dodano ją
 później), a przychodzi zdarzenie na żywo, właściciel najpierw daje jej historię koszyka. Ta historia
 jest stosowana tak, jak stosuje ją przebudowa: `rebuilding` jest prawdą, więc projekcja subskrybowalna
-niczego za nią nie wypycha (rozdział 11). Zdarzenie na żywo, które przyszło razem z nią, jest
-stosowane tak samo; zdarzenia po nim są już na żywo.
+niczego za nią nie wypycha (rozdział 11). Zdarzenie na żywo, od którego wszystko się zaczęło, jest
+stosowane jako zdarzenie na żywo, z `rebuilding` równym false, nawet gdy przychodzi w jednym dostarczeniu z
+historią: projekcja przecina takie dostarczenie na dwie części. Dla projekcji dodanej później historia
+to zdarzenia zapisane co najmniej godzinę przed jej startem.
 
 ## Opcje na wypadek awarii
 
@@ -250,6 +262,7 @@ Wszystko powyższe kształtują te opcje `ProjectionActorOptions` z rozdziału 8
 | `failureRetryInterval` (50 milisekund) | tempo ponawiania prób, gdy awarii jest wiele: przy starcie i dla `RetryAllFailedSubscriptions` |
 | `gapRequestRepeat` (10 sekund) | ile prośba o brakujące wersje czeka, zanim zostanie wysłana ponownie; ten czas podwaja się aż do 5 minut |
 | `gapGiveUpAfter` (10 minut) | jak długo projekcja prosi o brakujące wersje, zanim luka zostanie zapisana jako awaria |
+| `databaseGiveUpAfter` (1 godzina) | jak długo ponawiane są dostarczenia koszyka, którym baza danych odmawia z własnego powodu, zanim zostanie to zapisane jako awaria |
 
 <!-- snippet: cart/FailuresSpec.scala#retries -->
 ```scala
@@ -319,7 +332,9 @@ wiersze, najwyżej 100 000 agregatów, zaczynając od tych, które czekają najd
 | dawniej | prosi znowu co 30 minut, na wypadek gdyby subskrybent wrócił |
 
 Wiersze zapisane przed startem procesu są publikowane przy pierwszym przebiegu pollera, a potem po 3 i
-6 minutach. Subskrybenci, którzy już mają te zdarzenia, po prostu potwierdzają je jeszcze raz. W
+6 minutach. Gdy klaster traci węzeł ([rozdział 17](17-cluster.md)), tak samo dzieje się z wierszami
+zapisanymi przed tą chwilą: być może to właśnie utracony węzeł je dostarczał. Subskrybenci, którzy już
+mają te zdarzenia, po prostu potwierdzają je jeszcze raz. W
 jednym przebiegu ponownie publikuje się co najwyżej 1 000 agregatów, najpierw te, które czekają
 najdłużej, żeby zaległości po awarii nie obudziły naraz wszystkich właścicieli.
 
@@ -445,6 +460,8 @@ złamałyby tę obietnicę, czekają, aż wpis zniknie:
   osobnych, idempotentnych listenerach.
 - Listener, który rzuca wyjątek, jest **ponawiany przez około dwie minuty**; potem awaria zostaje
   **zapisana**, ta projekcja odpowiada na dostarczenia tego koszyka awarią, a cała reszta płynie dalej.
+- Wina **bazy danych** nie liczy się jako próba: ponawianie trwa godzinę, a `waitingForDatabase` pokazuje
+  to od razu.
 - **`GetProjectionStatus`** pokazuje awarie, ponowienia i luki; **`RetryFailedSubscription`**,
   **`RetryAllFailedSubscriptions`** i **`SkipFailedVersion`** je naprawiają, a przy każdym starcie
   projekcja ponawia próby dla zapisanych awarii.

@@ -42,7 +42,7 @@ object ProjectionsSetup {
     // #start
     val store = new PostgresDocumentStore[CartActivity]("e3_cart_activity", mpjsons, new NoopDocumentStoreCache)
     val activity = system.actorOf(Props(new CartActivityProjection(subscriptions, store,
-      ProjectionActorOptions.DEFAULT.withRetries(retries))).withDispatcher(BlockingDispatcher.id), "cartActivity")
+      ProjectionActorOptions.DEFAULT.withRetries(retries))).withDispatcher(BlockingDispatcher.projections), "cartActivity")
     eventBus ! EventsBusActor.RegisterSubscribers(List(activity))
     // #start
     system.actorOf(Props(new OutboxPollerActor(eventStore, eventBus)), "outboxPoller")

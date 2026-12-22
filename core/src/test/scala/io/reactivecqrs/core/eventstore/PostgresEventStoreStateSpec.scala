@@ -7,6 +7,7 @@ import io.mpjsons.MPJsons
 import io.reactivecqrs.api.{AggregateSquashedException, AggregateType, AggregateVersion, CustomSuccessResponse, Event, EventMetadata, EventTooLargeException, EventWithVersion, FirstEvent, TooManyEventsException}
 import io.reactivecqrs.api.id.{AggregateId, SpaceId, UserId}
 import io.reactivecqrs.core.commandhandler.PostgresCommandResponseState
+import io.reactivecqrs.core.projection.PostgresSubscriptionsState
 import io.reactivecqrs.core.types.PostgresTypesNamesState
 import io.reactivecqrs.testkit.TestDatabase
 import scalikejdbc._
@@ -222,6 +223,30 @@ class PostgresEventStoreStateSpec extends EventStoreStateSpec(PostgresEventStore
     eventStoreState.readNewestWaitingInOutbox(2) mustBe all.reverse.take(2) // F260
   }
 
+  Scenario("F300 the poller's read takes a bounded number of rows at both ends of the outbox, and ends by its timeout") {
+    val busy = new TestFixture(eventStoreState)
+    val newer = new TestFixture(eventStoreState)
+    def store(f: TestFixture, version: Int, time: String): Unit = eventStoreState.localTx(session => eventStoreState.persistEvents(f.aggregateId,
+      NewEvents(f.userId, AggregateVersion(version), Instant.parse(time), Seq(EventA("waiting"))))(session)).get
+    DB.autoCommit(implicit session => sql"DELETE FROM events_to_publish".update())
+    (0 until 5).foreach(version => store(busy, version, "2026-02-02T10:00:00Z"))
+    store(newer, 0, "2026-02-02T10:00:01Z")
+    val small = new PostgresEventStoreState(new MPJsons, new PostgresTypesNamesState(), outboxRowsRead = 3)
+
+    small.readOutbox(limit = 10, newest = 5, 10.seconds).map(w => (w.aggregateId, w.oldestVersion.asInt)) mustBe
+      Seq(busy.aggregateId -> 1, newer.aggregateId -> 1) // 3 rows from the start are the first's alone; the newest rows show the second
+    small.readOutbox(limit = 1, newest = 0, 10.seconds).map(_.aggregateId) mustBe Seq(busy.aggregateId)
+    eventStoreState.readOutbox(limit = 10, newest = 5, 10.seconds) mustBe eventStoreState.readWaitingInOutbox()
+
+    DB.localTx { implicit session =>
+      sql"LOCK TABLE events_to_publish IN ACCESS EXCLUSIVE MODE".execute()
+      val started = System.nanoTime()
+      val refused = the[java.sql.SQLException] thrownBy eventStoreState.readOutbox(limit = 10, newest = 5, 1.second)
+      refused.getSQLState mustBe "57014"
+      (System.nanoTime() - started).nanos must be < 5.seconds
+    }
+  }
+
   Scenario("F252 a negative version, and store limits that are not positive, are refused where they are made") {
     an[IllegalArgumentException] must be thrownBy AggregateVersion(-1)
     an[IllegalArgumentException] must be thrownBy new PostgresEventStoreState(new MPJsons, new PostgresTypesNamesState(), fetchSize = 0)
@@ -233,6 +258,14 @@ class PostgresEventStoreStateSpec extends EventStoreStateSpec(PostgresEventStore
     try initializer.installProcedures() mustBe false
     finally DB.autoCommit(implicit session => sql"DELETE FROM schema_steps WHERE name = 'procedures:999'".update())
     initializer.installProcedures() mustBe true
+  }
+
+  Scenario("S1 the tables that every event updates are made with room for it in each page, and vacuumed early") {
+    new PostgresSubscriptionsState(new PostgresTypesNamesState().initSchema()).initSchema()
+    DB.readOnly { implicit session =>
+      sql"SELECT relname, array_to_string(reloptions, ',') FROM pg_class WHERE oid IN ('subscriptions'::regclass, 'aggregates'::regclass)"
+        .map(rs => rs.string(1) -> rs.string(2)).list().toMap
+    } mustBe Seq("aggregates", "subscriptions").map(_ -> "fillfactor=85,autovacuum_vacuum_scale_factor=0.02").toMap
   }
 
   // F38, D69: the restore index is built online, once; running it again does nothing. F198: it is unique, replacing the
@@ -332,6 +365,23 @@ class PostgresEventStoreStateSpec extends EventStoreStateSpec(PostgresEventStore
     Await.result(holding, 10.seconds)
     Await.result(squashing, 10.seconds) mustBe Right(())
     Await.result(duplication, 10.seconds).failed.get.getMessage must include("Duplication cannot read the squashed history")
+  }
+
+  // B2: the events and the squash point come from one statement, so they are of one moment.
+  Scenario("a read at a version is whole when a squash above it commits while it reads, and refused from then on") {
+    val f = new TestFixture(eventStoreState)
+    f.storeEvents(Seq(EventA("one"), EventB(2), EventC(true)))
+    published(f.aggregateId)
+    var read = Vector[Int]()
+    def readAtTwo(onEvent: () => Unit): Unit =
+      eventStoreState.readAndProcessEvents[SomeAggregate](f.aggregateId, Some(Left(AggregateVersion(2)))) { (_, _, _, _, version, _) =>
+        read :+= version
+        onEvent()
+      }
+
+    readAtTwo(() => if (read.size == 1) squash(f, 3) mustBe Right(()))
+    read mustBe Vector(1, 2)
+    intercept[AggregateSquashedException](readAtTwo(() => ()))
   }
 
   // D51: an instant before the squash point cannot be answered, not even as "the aggregate did not exist yet".

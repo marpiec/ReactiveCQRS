@@ -186,6 +186,26 @@ A few things work slightly differently once something has moved to another node:
   ([chapter 11](11-subscribable-projections.md)) are lost when the projection's singleton moves. A
   renewal is then answered with `ProjectionSubscriptionsCancelled`: subscribe again.
 
+### Giving what runs once nodes of its own
+
+Everything that runs once shares one node, the oldest. In a big cluster you may want that work away from
+the nodes that take the commands, the way a restaurant gives the bakery a kitchen of its own. Give some
+nodes a **role**, and tell the library to use it:
+
+```hocon
+# On every node, the same value
+pekko.cluster.singleton.role = "projections"
+# Only on the nodes that should run what runs once
+pekko.cluster.roles = ["projections"]
+```
+
+What runs once then runs on the oldest node *with the role*, and moves only among the nodes that have it.
+The other nodes start only the proxies, so your code stays the same on every node. Two things to know:
+
+- **Give the role to at least two nodes.** With one, nothing takes over when that node leaves.
+- **It does not divide the projections among nodes.** They still all run together, on one node at a time;
+  the role only chooses which nodes that may be.
+
 > **Under the hood:** a bus asks each registered subscriber for its subscriptions with
 > `GetSubscriptionRequests(registered)`, and the supervisor behind a proxy answers for it. When the
 > singleton moves, its instances stop; the bus asks the proxy again, and what was published meanwhile
@@ -355,10 +375,19 @@ list caught up with every cart. The timings tell you what to expect:
   other two that it was on the smaller side, stopped its singletons and ended its process; the
   singletons started on the next oldest node 21 seconds later. At no moment did two of them run.
 - **The outbox covers what a vanished node had not delivered.** A node killed right after its commits
-  left two or three events stored but not delivered. The outbox poller re-published them about three
-  and a half minutes later (it waits 3 minutes, and polls every 30 seconds). When the killed node was
-  the oldest, the poller moved with the other singletons, and a new poller re-publishes at its first
-  poll what it finds waiting: about a minute after the kill.
+  left two or three events stored but not delivered. In these runs the outbox poller re-published them
+  about three and a half minutes later. When the killed node was the oldest, the poller moved with the
+  other singletons, and a new poller re-publishes at its first poll what it finds waiting: about a minute
+  after the kill.
+
+The library has become quicker at that last point since those runs. When a node is lost, the poller no
+longer waits its usual 3 minutes for what was stored before the loss: it re-publishes it at its next
+poll, at most 30 seconds after the node is removed from the cluster.
+
+The library's own specs crash nodes too, inside one JVM: `ClusterFaultsSpec` loses, repeats and delays
+the messages between a new build and the other nodes' buses, moves a projection to another node just before a
+switch and crashes its node right after one, and cuts the network between two nodes during a rebuild; `SingletonRolesSpec` crashes a node of
+the role. [Chapter 19](19-testing.md) shows how to crash a node in a test of yours.
 
 > **Remember:** with the default settings, a client that keeps sending a command again with its key
 > for a minute rides out the loss of a node. Give up sooner, and you get errors for aggregates that
@@ -420,12 +449,20 @@ The library's limit, `MessageSize(system).limit`, is that frame less 8 KiB for P
 | a command's answer, a `GetAggregate` answer (the state) | the owner runs on another node | the asker fails at once with `MessageTooLargeException` |
 | a projection's query answer | the projection runs on another node | the asker fails at once with `MessageTooLargeException` |
 | a delivery of several events | the subscriber runs on another node | split into parts of at most half the limit |
-| a single event, or a state alone, in a delivery | the subscriber runs on another node | fails at the subscriber |
+| a delivery whose single event, or whose state, is too large | the subscriber runs on another node | sent **by reference**: only the versions travel, and the subscriber's node reads the rest from the store |
 | `GetEventsForAggregate` (the whole history) | never | read on the asking node, from the store |
 
-Every message that is too large is logged on the sending node with its class and size (at most once
-per class every 10 seconds), and counted in the metric `reactivecqrs.message.too.large`
-([chapter 18](18-production.md)).
+Every message refused as too large is logged on the sending node with its class and size (at most once
+per class every 10 seconds), and counted in the metric `reactivecqrs.message.too.large`; deliveries sent
+by reference are counted in `reactivecqrs.message.by.reference` ([chapter 18](18-production.md)).
+
+A delivery by reference is like a parcel too big for the letterbox: the courier leaves a card, and you
+fetch the parcel yourself. To fetch it, the subscriber's node must know how to read that aggregate type.
+It does when the node runs the type's command bus, or when the type's context is in
+`ProjectionsSettings.contexts`. Give every node the contexts of all the types its projections listen to,
+and you never have to think about it. If neither is there, the subscription fails with "this node has no
+command bus of ..., nor its context in ProjectionsSettings.contexts", like any other failure
+([chapter 9](09-projection-failures.md)): add the context and retry it.
 
 For a feel of the sizes, measured on 17/10/2026 (the `load-M5` report in `docs/perf/`): one event's
 delivery took 561 bytes; a re-publication part of 1 000 events with 200-character notes took
@@ -434,7 +471,8 @@ delivery took 561 bytes; a re-publication part of 1 000 events with 200-characte
 What to do about it:
 
 - **Keep commands, answers, states and query answers well under 248 KiB.** A state that subscribers
-  take with every event travels with every event.
+  take with every event travels with every event, and one that is too large is read from the store for
+  each delivery, which costs the database.
 - **Read a large state on the asking node** with `GetAggregateAtInstant(id, Instant.now)`: the
   command bus restores it from the store right there, instead of the owner sending it across.
 - **If larger messages are unavoidable**, raise `pekko.remote.artery.advanced.maximum-frame-size`.
@@ -445,7 +483,7 @@ What to do about it:
 [Chapter 18](18-production.md) has more on large events and documents.
 
 > **Under the hood:** the serializer, its tolerant reading, and the size guard are described in
-> [ARCHITECTURE.md, section 13.1](../ARCHITECTURE.md) (D45, D68, F121, F135); the measured sizes
+> [ARCHITECTURE.md, section 13.1](../ARCHITECTURE.md) (D45, D68, F121, F135, F365); the measured sizes
 > and recommendations are in [SCALING.md, section 6](../SCALING.md).
 
 ## Is this node ready?
@@ -712,7 +750,8 @@ it halfway.
 - Every installation runs as a Pekko cluster, of one node or many, and all nodes share one
   PostgreSQL database whose version check guards every write.
 - There is an event bus per node. What must see every event runs once (`Singletons.start`,
-  `Projections.start`), and its proxy is registered on every node's bus.
+  `Projections.start`), and its proxy is registered on every node's bus. A role
+  (`pekko.cluster.singleton.role`) chooses the nodes it may run on.
 - A type's owners are `Local` (one per node, the database decides) or `Sharded` (one in the cluster);
   make busy types `Sharded` in a cluster of several nodes, and change placement only with a full stop.
 - A leaving node waits up to 90 seconds for the commands at work; your process manager must wait
@@ -721,7 +760,8 @@ it halfway.
   singletons start elsewhere within a minute, and the outbox delivers what it had not. E2's fault
   tests show it under load: every acknowledged command stored once, nothing lost.
 - Messages between nodes go through one serializer: keep your classes mpjsons-friendly, add fields as
-  `Option`s, and keep messages well under 248 KiB.
+  `Option`s, and keep messages well under 248 KiB. A larger delivery goes by reference, and the
+  subscriber's node reads it from the store with the type's context.
 - Rolling upgrades: an app-version per release, the oldest node last, and `writtenFrom` with
   `everyNodeRuns` for new event classes.
 

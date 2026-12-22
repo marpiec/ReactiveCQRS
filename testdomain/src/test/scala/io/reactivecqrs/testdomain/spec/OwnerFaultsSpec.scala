@@ -9,6 +9,7 @@ import io.reactivecqrs.core.commandhandler.{AggregateCommandBusActor, MemoryComm
 import io.reactivecqrs.core.eventbus.EventsBusActor
 import io.reactivecqrs.core.eventbus.EventsBusActor.RegisterSubscribers
 import io.reactivecqrs.core.eventstore.{NewEvents, PostgresEventStoreState}
+import io.reactivecqrs.core.metrics.{ReactiveMetrics, RecordingMetrics}
 import io.reactivecqrs.core.types.PostgresTypesNamesState
 import io.reactivecqrs.core.uid.{PostgresUidGenerator, UidGeneratorActor}
 import io.reactivecqrs.testdomain.shoppingcart._
@@ -50,10 +51,30 @@ class SlowResponses extends MemoryCommandResponseState() {
 /** The store, whose look-ups of an aggregate's version fail `failures` times, and whose writes of events `persistFailures`
   * times: a connection reset. */
 class FailingLookupStore(mpjsons: MPJsons, typesNamesState: PostgresTypesNamesState) extends PostgresEventStoreState(mpjsons, typesNamesState) {
+  val checkoutFailures = new AtomicInteger() // the pool gives no connection
+  val lostCommits = new AtomicInteger() // the transaction commits, and its answer is lost
+  val lateCommits = new AtomicInteger() // the connection is lost before the commit, which the database makes later: `commitLate`
+  @volatile private var late = Option.empty[scalikejdbc.DB]
+  def commitLate(): Unit = late.foreach { db => db.commit(); db.close(); late = None }
+  override def localTx[A](block: scalikejdbc.DBSession => A): A =
+    if (lateCommits.getAndUpdate(n => math.max(n - 1, 0)) > 0) {
+      val db = scalikejdbc.DB(scalikejdbc.ConnectionPool.borrow())
+      db.begin()
+      db.withinTx(block)
+      late = Some(db)
+      throw new java.sql.SQLException("connection reset", "08006")
+    } else if (checkoutFailures.getAndUpdate(n => math.max(n - 1, 0)) > 0) throw new java.sql.SQLException("Cannot get a connection, pool error")
+    else {
+      val result = super.localTx(block)
+      if (lostCommits.getAndUpdate(n => math.max(n - 1, 0)) > 0) throw new java.sql.SQLException("connection reset", "08006")
+      result
+    }
   val failures = new AtomicInteger()
   val persistFailures = new AtomicInteger()
+  val overflows = new AtomicInteger() // an event nested deeper than the stack holds is written
   override def persist[AGGREGATE_ROOT](aggregateId: AggregateId, eventsEnvelope: NewEvents[AGGREGATE_ROOT])(implicit session: scalikejdbc.DBSession) =
-    if (persistFailures.getAndDecrement() > 0) throw new java.sql.SQLException("connection reset", "08006") else super.persist(aggregateId, eventsEnvelope)
+    if (overflows.getAndDecrement() > 0) throw new StackOverflowError()
+    else if (persistFailures.getAndDecrement() > 0) throw new java.sql.SQLException("connection reset", "08006") else super.persist(aggregateId, eventsEnvelope)
   override def storedVersion(aggregateId: AggregateId): Option[(AggregateVersion, Int)] =
     if (failures.getAndDecrement() > 0) throw new java.sql.SQLException("connection reset", "08006") else super.storedVersion(aggregateId)
 }
@@ -102,12 +123,61 @@ class OwnerFaultsSpec extends CommonSpec {
       bus.askFor[CustomCommandResponse[_]](AddItemConcurrently(user, cart, "shallow")) mustBe SuccessResponse(cart, AggregateVersion(2))
     }
 
+    Scenario("F395 an event that overflows the stack while it is written fails its command, and the node goes on") {
+      val bus = carts(new ShoppingCartAggregateContext)
+      val cart = created(bus)
+      eventStore.overflows.set(1)
+      bus.askFor[CustomCommandResponse[_]](AddItemConcurrently(user, cart, "deep")) mustBe a[EventHandlingError]
+      bus.askFor[CustomCommandResponse[_]](AddItemConcurrently(user, cart, "shallow")) mustBe SuccessResponse(cart, AggregateVersion(2))
+    }
+
     Scenario("F253 a write whose connection fails is answered as of unknown outcome, not as nothing stored") {
       val bus = carts(new ShoppingCartAggregateContext)
       val cart = created(bus)
       eventStore.persistFailures.set(1)
       bus.askFor[CustomCommandResponse[_]](AddItem(user, cart, AggregateVersion(1), "lost")) mustBe a[CommandHandlingError]
       bus.askFor[CustomCommandResponse[_]](AddItem(user, cart, AggregateVersion(1), "next")) mustBe SuccessResponse(cart, AggregateVersion(2))
+    }
+
+    Scenario("F290 a command that gets no connection is answered as nothing stored, and its owner reads nothing again") {
+      val bus = carts(new ShoppingCartAggregateContext)
+      val cart = created(bus)
+      val restores = new RecordingMetrics
+      ReactiveMetrics(system).use(restores)
+      eventStore.checkoutFailures.set(1)
+      bus.askFor[CustomCommandResponse[_]](AddItem(user, cart, AggregateVersion(1), "refused")) mustBe an[EventHandlingError]
+      bus.askFor[CustomCommandResponse[_]](AddItem(user, cart, AggregateVersion(1), "next")) mustBe SuccessResponse(cart, AggregateVersion(2))
+      restores.timed("reactivecqrs.restore") mustBe empty
+    }
+
+    Scenario("F290 a write whose answer is lost, with the store out of reach after it, is seen by the next read") {
+      val bus = carts(new ShoppingCartAggregateContext)
+      val cart = created(bus)
+      eventStore.lostCommits.set(1)
+      eventStore.failures.set(1) // the look-up that follows
+      bus.askFor[CustomCommandResponse[_]](AddItem(user, cart, AggregateVersion(1), "stored")) mustBe a[CommandHandlingError]
+      val read = bus.askFor[Try[Aggregate[ShoppingCart]]](GetAggregate(cart)).get
+      read.version mustBe AggregateVersion(2)
+      read.aggregateRoot.get.items.map(_.name) mustBe Vector("stored")
+    }
+
+    Scenario("F382 a write that the database finishes only after the owner looked for it is seen by the next read") {
+      val bus = carts(new ShoppingCartAggregateContext)
+      val cart = created(bus)
+      eventStore.lateCommits.set(1)
+      bus.askFor[CustomCommandResponse[_]](AddItem(user, cart, AggregateVersion(1), "late")) mustBe a[CommandHandlingError]
+      bus.askFor[Try[Aggregate[ShoppingCart]]](GetAggregate(cart)).get.version mustBe AggregateVersion(1) // not stored yet
+      eventStore.commitLate()
+      bus.askFor[Try[Aggregate[ShoppingCart]]](GetAggregate(cart)).get.version mustBe AggregateVersion(2)
+    }
+
+    Scenario("F378 an owner that lost a race to another writer, with the store out of reach after it, does not answer with its old state") {
+      val (bus, other) = (carts(new ShoppingCartAggregateContext), carts(new ShoppingCartAggregateContext))
+      val cart = created(bus)
+      other.askFor[CustomCommandResponse[_]](AddItemConcurrently(user, cart, "by another")) mustBe SuccessResponse(cart, AggregateVersion(2))
+      eventStore.failures.set(1) // the look-up that follows the conflict
+      bus.askFor[CustomCommandResponse[_]](AddItemConcurrently(user, cart, "mine")) mustBe a[CommandHandlingError]
+      bus.askFor[Try[Aggregate[ShoppingCart]]](GetAggregate(cart)).get.version mustBe AggregateVersion(2)
     }
 
     Scenario("F251 at most 1 000 queries wait for a version, a further one is answered at once") {

@@ -34,13 +34,13 @@ class LiveUpdatesSpec extends CartSpec {
     AggregateCommandBusActor(new ShoppingCartAggregateContext, uidGenerator, eventStore, responseState, eventBus), "pagedCarts")
   private val subscriptionsState = new PostgresSubscriptionsState(typesNames).initSchema()
   private val cartsList = system.actorOf(Props(new CartsListProjection(subscriptionsState, new PostgresDocumentStore[CartSummary](
-    "carts_list", mpjsons, new NoopDocumentStoreCache, Seq(MultipleTextIndex(1, Seq("name")))))).withDispatcher(BlockingDispatcher.id), "CartsList")
+    "carts_list", mpjsons, new NoopDocumentStoreCache, Seq(MultipleTextIndex(1, Seq("name")))))).withDispatcher(BlockingDispatcher.projections), "CartsList")
 
   // #start
   val liveCarts = system.actorOf(
     Props(new LiveCartsProjection(subscriptionsState,
       new PostgresDocumentStore[CartSummary]("live_carts", mpjsons, new NoopDocumentStoreCache)))
-      .withDispatcher(BlockingDispatcher.id),
+      .withDispatcher(BlockingDispatcher.projections),
     "LiveCarts")
 
   eventBus ! EventsBusActor.RegisterSubscribers(List(cartsList, liveCarts))
@@ -99,7 +99,7 @@ class LiveUpdatesSpec extends CartSpec {
         Props(new LiveCartsProjection(subscriptionsState,
           new PostgresDocumentStore[CartSummary]("cached_live_carts", mpjsons, new NoopDocumentStoreCache),
           updatesCacheTTL = java.time.Duration.ofSeconds(30)))
-          .withDispatcher(BlockingDispatcher.id),
+          .withDispatcher(BlockingDispatcher.projections),
         "CachingLiveCarts")
       // #cache
       val cachedCarts = cartsOf(new ShoppingCartAggregateContext, "cachedCarts", subscribers = List(cachingLiveCarts))

@@ -61,11 +61,13 @@ case class OrphanAggregate(aggregateId: AggregateId, events: Long, eventClasses:
   * @param eventSizeLimit the longest event, in characters of JSON
   * @param aggregateVersionLimit the highest version an aggregate may reach
   * @param eventSizeLimitPerClassName limits of their own for some event classes, by class name
-  * @param outboxDeleteDelay how long delivered outbox rows wait, at most, to be deleted together with others (F26) */
+  * @param outboxDeleteDelay how long delivered outbox rows wait, at most, to be deleted together with others (F26)
+  * @param outboxRowsRead how many rows the outbox poller's read takes at most at each end of the outbox (F300) */
 class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState, fetchSize: Int = 1000,
                               eventSizeLimit: Int = 100000, aggregateVersionLimit: Int = 10000,
                               eventSizeLimitPerClassName: Map[String, Int] = Map.empty,
-                              outboxDeleteDelay: FiniteDuration = 20.millis) extends EventStoreState {
+                              outboxDeleteDelay: FiniteDuration = 20.millis,
+                              outboxRowsRead: Int = 1000000) extends EventStoreState {
 
   require(fetchSize > 0 && eventSizeLimit > 0 && aggregateVersionLimit > 0 && eventSizeLimitPerClassName.values.forall(_ > 0),
     "fetchSize, eventSizeLimit, aggregateVersionLimit and the limits per class must be positive (F252)")
@@ -269,11 +271,11 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
         case Some(v) =>
           sql"""SELECT user_id, event_time, event_type_id, event_type_version, event, events.version, events.aggregate_id, events.metadata::text,
                 noop_events.id IS NOT NULL AND (events.aggregate_id != ? AND noop_events.from_version <= aggregates.base_version OR events.aggregate_id = ? AND noop_events.from_version <= ?) as noop, events.id,
-                octet_length(events.event)
+                octet_length(events.event), (SELECT squashed_version FROM aggregates own WHERE own.id = ? AND own.base_id = own.id)
              FROM events
              JOIN aggregates ON events.aggregate_id = aggregates.base_id AND (events.aggregate_id != ? AND events.version <= aggregates.base_version OR events.aggregate_id = ? AND events.version <= ?)
              LEFT JOIN noop_events ON events.id = noop_events.id AND noop_events.from_version <= aggregates.base_version
-             WHERE aggregates.id = ? ORDER BY aggregates.base_order, version""".stripMargin.bind(aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong)
+             WHERE aggregates.id = ? ORDER BY aggregates.base_order, version""".stripMargin.bind(aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong, aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong)
         case None =>
           sql"""SELECT user_id, event_time, event_type_id, event_type_version, event, events.version, events.aggregate_id, events.metadata::text,
                 noop_events.id IS NOT NULL AND noop_events.from_version <= aggregates.base_version as noop, events.id,
@@ -283,17 +285,21 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
              LEFT JOIN noop_events ON events.id = noop_events.id AND noop_events.from_version <= aggregates.base_version
              WHERE aggregates.id = ? ORDER BY aggregates.base_order, version""".stripMargin.bind(aggregateId.asLong)
       }
+      // B2: the squash point as the statement that read the events saw it; unknown when it gave no row.
+      var squashPoint = Option.empty[Option[Int]]
       query.fetchSize(fetchSize).foreach { rs =>
+        if (version.isDefined && squashPoint.isEmpty) squashPoint = Some(rs.intOpt(12))
         val event = readStored[AGGREGATE_ROOT](rs, AggregateId(rs.long(7)), rs.int(6), rs.long(10))
         eventHandler(UserId(rs.long(1)), utcTime(rs.underlying, 2), event, AggregateId(rs.long(7)), rs.int(6), rs.boolean(9),
           if (withMetadata) metadataOf(rs.string(8)) else None, rs.int(11))
       }
-      // D51: the history below the squash point is gone, and a read of it fails instead of giving a wrong state. Checked
-      // after the read, so a squash committed while it ran is seen too; an instant before the squash event's time fails
-      // as well, as the store cannot tell what the aggregate was then (nor whether it existed).
+      // D51: the history below the squash point is gone, and a read of it fails instead of giving a wrong state. The point
+      // comes from the events' own statement, so the two are of one moment: a squash committed before it is seen in both, a
+      // later one in neither. Only a read that gave no event asks for it, after the read. An instant before the squash
+      // event's time fails as well, as the store cannot tell what the aggregate was then (nor whether it existed).
       for {
         v <- version
-        squashed <- squashedPoint(aggregateId.asLong)
+        squashed <- squashPoint.getOrElse(squashedPoint(aggregateId.asLong))
         if v.asInt < squashed && (v > AggregateVersion.ZERO || versionOrInstant.exists(_.isRight))
       } throw new AggregateSquashedException(aggregateId, AggregateVersion(squashed), v, versionOrInstant.flatMap(_.toOption))
     }
@@ -937,6 +943,33 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
       .list()
   }
 
+  // F300: the rows' ids grow with time, so each end is read by the primary key, however large the outbox is. Of the oldest
+  // rows, an aggregate's first is its oldest; of the newest, its oldest is looked up. Each statement gets half the time.
+  override def readOutbox(limit: Int, newest: Int, timeout: FiniteDuration): Seq[WaitingInOutbox] = DB.localTx { implicit session =>
+    SQL("SET LOCAL statement_timeout = " + math.max(timeout.toMillis / 2, 1)).execute()
+    def waiting(rs: WrappedResultSet) = WaitingInOutbox(AggregateType(typesNamesState.classNameById(rs.short(1))), AggregateId(rs.long(2)),
+      AggregateVersion(rs.int(3)), utcTime(rs.underlying, 4))
+    val oldest =
+      sql"""SELECT aggregates.type_id, o.aggregate_id, o.version, o.since, o.rows FROM
+           |   (SELECT aggregate_id, MIN(version) AS version, MIN(event_time) AS since, COUNT(*) AS rows FROM
+           |     (SELECT aggregate_id, version, event_time FROM events_to_publish ORDER BY event_id LIMIT $outboxRowsRead) r
+           |    GROUP BY aggregate_id) o
+           | JOIN aggregates ON aggregates.id = o.aggregate_id AND aggregates.base_id = aggregates.id
+           | ORDER BY o.since, o.aggregate_id LIMIT $limit""".stripMargin
+        .map(rs => waiting(rs) -> rs.long(5)).list()
+    if (oldest.size < limit && oldest.map(_._2).sum < outboxRowsRead || newest <= 0) oldest.map(_._1)
+    else {
+      val known = oldest.map(_._1.aggregateId).toSet
+      oldest.map(_._1) ++
+        sql"""SELECT aggregates.type_id, n.aggregate_id, o.version, o.event_time FROM
+             |   (SELECT aggregate_id, MAX(event_id) AS last FROM (SELECT aggregate_id, event_id FROM events_to_publish ORDER BY event_id DESC LIMIT $outboxRowsRead) r
+             |    GROUP BY aggregate_id ORDER BY last DESC LIMIT $newest) n
+             | CROSS JOIN LATERAL (SELECT version, event_time FROM events_to_publish p WHERE p.aggregate_id = n.aggregate_id ORDER BY version LIMIT 1) o
+             | JOIN aggregates ON aggregates.id = n.aggregate_id AND aggregates.base_id = aggregates.id""".stripMargin
+          .map(waiting).list().filterNot(w => known.contains(w.aggregateId))
+    }
+  }
+
   // F126: the rows are chosen by their stored sizes first (`octet_length`, which PostgreSQL takes from a TOAST pointer
   // without reading the value), so a part never reads more than `maxBytes` of events, but at least one.
   override def readPart[AGGREGATE_ROOT](aggregateId: AggregateId, from: AggregateVersion, to: AggregateVersion,
@@ -1065,7 +1098,9 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
       .map(rs => VersionGap(AggregateId(rs.long(1)), AggregateVersion(rs.int(2)), rs.int(3))).list()
   }
 
-  override def restoreFailuresCount(): Long = DB.readOnly { implicit session =>
+  // For at most a minute: the outbox poller counts them at each poll.
+  override def restoreFailuresCount(): Long = DB.localTx { implicit session =>
+    sql"SET LOCAL statement_timeout = 60000".execute()
     sql"""SELECT count(DISTINCT aggregate_id) FROM restore_failures""".map(_.long(1)).single().getOrElse(0L)
   }
 

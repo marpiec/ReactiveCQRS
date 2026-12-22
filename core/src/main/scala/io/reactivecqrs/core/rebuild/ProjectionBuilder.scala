@@ -2,15 +2,18 @@ package io.reactivecqrs.core.rebuild
 
 import io.reactivecqrs.api._
 import io.reactivecqrs.api.id.AggregateId
+import io.reactivecqrs.core.cluster.SizeEstimate
 import io.reactivecqrs.core.delivery.NothingToRepublish
 import io.reactivecqrs.core.eventbus.EventsBusActor.{MessageAck, MessageFailed, RequestRepublish}
 import io.reactivecqrs.core.eventstore.{AggregateScope, EventStoreState, RestoreFailedAtEventException, RestoreFailureSeen, RestoreFailureSource, StoredAggregate}
+import io.reactivecqrs.core.metrics.ReactiveMetrics
 import io.reactivecqrs.core.projection._
 import io.reactivecqrs.core.rebuild.ProjectionBuilder._
-import io.reactivecqrs.core.util.MyActorLogging
+import io.reactivecqrs.core.util.{DatabaseFailure, MyActorLogging}
 import org.apache.pekko.actor.{Actor, ActorRef, Status, Terminated}
 
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 import scala.collection.mutable
 import scala.concurrent.{Await, ExecutionContext, Future}
@@ -49,7 +52,10 @@ object ProjectionBuilder {
     * @param chunkEvents events per chunk, one transaction of the projection, and at most `chunkBytes` of events (F126)
     * @param chunksInFlight chunks sent and not yet applied: the next page is read while the projection applies them
     * @param retryAfter the wait after the store or the projection failed
-    * @param pageBytes the events a page of the bulk pass reads at most (F126); a page that reaches them ends early
+    * @param chunkBytes the size a chunk may have, events by their stored size and states by an estimate (B1); an event or a
+    *                   state larger than that goes in a chunk of its own
+    * @param pageBytes the events and states a page of the bulk pass holds at most (F126, B1), in the same sizes; a page
+    *                  that reaches them ends early
     * @param restoreThreads D96: how many aggregates the bulk pass reads at once, their events and states, each on a thread
     *                       of the builder's own and with a database connection while it reads; 1 reads them on its thread */
   case class BuilderSettings(pageSize: Int = 1000, chunkEvents: Int = 1000, chunksInFlight: Int = 2,
@@ -77,13 +83,14 @@ object ProjectionBuilder {
     * without a builder). `lastProgressAt`: when the projection last applied a chunk or the builder last read a page.
     * `retrying`, since `retryingSince`: why it does not move now, while it tries again by itself: the store cannot be
     * read, the projection cannot apply a chunk, or, from the supervisor, the builder or the build's instance stopped
-    * and starts again; None once it moved. */
+    * and starts again; None once it moved. `retryingKind`: the code of the `DatabaseFailure` it was refused with; None
+    * when the failure is not the database's, so waiting alone may not end it. */
   case class BuildStatus(phase: String, position: Long, eventsSent: Long, gapsFilled: Long, handedOver: Long, unreadable: Long,
                          heldBy: Option[String] = None, reportedAt: Option[java.time.Instant] = None,
                          readingMillis: Long = 0, replayingMillis: Long = 0, waitingMillis: Long = 0, typeIndex: Int = 0,
                          types: Int = 0, aggregatesTotal: Long = 0, aggregatesRead: Long = 0,
                          lastProgressAt: Option[java.time.Instant] = None, retrying: Option[String] = None,
-                         retryingSince: Option[java.time.Instant] = None)
+                         retryingSince: Option[java.time.Instant] = None, retryingKind: Option[String] = None)
   object BuildStatus {
     /** No build runs. */
     val NoBuild: BuildStatus = BuildStatus("NoBuild", 0, 0, 0, 0, 0)
@@ -120,7 +127,7 @@ object ProjectionBuilder {
   * Missing versions the projection reports (`ChunkApplied.gaps`, `RequestRepublish`) are read again by version. The
   * position of the bulk pass is saved after each chunk the projection applied, so a build continues after a crash
   * and repeats at most the chunks in flight; the projection's own versions make that repetition harmless. Reads are
-  * synchronous: create the builder on the blocking dispatcher. Only the bulk pass's reads of aggregates run on threads of
+  * synchronous: create the builder on the builds' dispatcher. Only the bulk pass's reads of aggregates run on threads of
   * its own, and it waits for them; everything else stays on the builder's thread.
   *
   * CR-4: with `restoreFailures` (the build it builds), an aggregate it cannot restore or read is recorded in the store
@@ -196,7 +203,18 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
   private var passStart = (0, 0L) // the type and the position the bulk pass began or continued at
   // When the build last moved, and why it does not move now, since when (the store or the projection failed; it retries)
   private var lastProgressAt = java.time.Instant.now
-  private var retrying = Option.empty[(String, java.time.Instant)]
+  private var retrying = Option.empty[(String, java.time.Instant, Option[String])] // why, since when, the database's kind
+
+  // M1: the time of each phase; a targeted rebuild and a catch-up, which have the reconciliation alone, apart. A phase a
+  // stop interrupted is measured from where it went on.
+  private var phaseSince = System.nanoTime()
+  private def enter(next: Phase): Unit = {
+    val now = System.nanoTime()
+    ReactiveMetrics(context.system).metrics.time("reactivecqrs.build.phase", Map("projection" -> restoreFailures.fold(subscriberName)(_.projection),
+      "phase" -> (if (targeted.isDefined) "Targeted" else phase.toString)), now - phaseSince)
+    phaseSince = now
+    phase = next
+  }
 
   override def postStop(): Unit = {
     reports.foreach(_.cancel())
@@ -211,7 +229,8 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
       waitingMillis = waiting / 1000000, typeIndex = math.min(typeIndex, plan.types.size), types = plan.types.size,
       // Aggregates created since the count are read too: the total never falls behind what was read
       aggregatesTotal = aggregatesTotal.fold(0L)(math.max(_, read)), aggregatesRead = if (aggregatesTotal.isDefined) read else 0L,
-      lastProgressAt = Some(lastProgressAt), retrying = retrying.map(_._1), retryingSince = retrying.map(_._2))
+      lastProgressAt = Some(lastProgressAt), retrying = retrying.map(_._1), retryingSince = retrying.map(_._2),
+      retryingKind = retrying.flatMap(_._3))
   }
 
   // Once a pass; a store that cannot count now is asked again at the next status, and the build goes on meanwhile.
@@ -233,7 +252,7 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
   }
 
   private def stuck(what: String, e: Throwable): Unit =
-    retrying = Some((what + ": " + Errors.describe(e), retrying.fold(java.time.Instant.now)(_._2)))
+    retrying = Some((what + ": " + Errors.describe(e), retrying.fold(java.time.Instant.now)(_._2), DatabaseFailure.of(e).map(_.code)))
 
   private def reads[T](body: => T): T = timed(body)(reading += _)
   private def replays[T](body: => T): T = timed(body)(replaying += _)
@@ -330,7 +349,7 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
     if (readAll && nothingToSend && inFlight.isEmpty && outstanding == 0) phase match {
       case Bulk => goLive()
       case Reconciling =>
-        phase = CaughtUp
+        enter(CaughtUp)
         log.info("Projection " + subscriberName + " is built: " + eventsSent + " events delivered, " + gapsFilled + " gaps filled, " +
           handedOver + " items applied one at a time, " + unreadable + " unreadable")
         report()
@@ -385,14 +404,14 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
   private def goLive(): Unit = {
     save(BuildPosition(bulkDone = true, 0L))
     if (targeted.isDefined) reconcile() else {
-      phase = GoingLive
+      enter(GoingLive)
       report()
       target ! GoLive
     }
   }
 
   private def reconcile(): Unit = {
-    phase = Reconciling
+    if (targeted.isDefined) phase = Reconciling else enter(Reconciling)
     // The reconciliation walks every aggregate again: counted anew, as some were created since
     aggregatesTotal = None
     aggregatesRead = 0L
@@ -442,39 +461,52 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
 
   // D96: each aggregate whole, for each of its listener kinds, from its first version: its final state for a state
   // listener (D62), its events in parts for the others, with what cannot be read failing its subscription. Read on
-  // `restoreThreads` threads, a group at a time, until the items reach `pageBytes`; the items are made here, in the
-  // aggregates' order. D97: an aggregate longer than one part goes to `work` after its first part, to be read a part at
-  // a time before the page's chunks go. Returns the items, those aggregates, the last aggregate read, how many were read
-  // and whether the bytes ended the page.
+  // `restoreThreads` threads until the items reach `pageBytes`; the items are made here, in the aggregates' order. B3: a
+  // long history holds up only its own thread: the others read on past it, and what they read waits, within `pageBytes`.
+  // D97: an aggregate longer than one part goes to `work` after its first part, to be read a part at a time before the
+  // page's chunks go. Returns the items, those aggregates, the last aggregate read, how many were read and whether the
+  // bytes ended the page.
   private def wholeAggregates(aggregates: Seq[StoredAggregate]): (Seq[(ChunkItem, Long)], Seq[Work], Long, Int, Boolean) = {
     val items = Vector.newBuilder[(ChunkItem, Long)]
     val long = Vector.newBuilder[Work]
-    var bytes = 0L
     var done = 0
-    val groups = aggregates.grouped(math.max(settings.restoreThreads, 1))
-    while (groups.hasNext && bytes < settings.pageBytes) {
-      val group = groups.next().map(a => new AggregateRead(a.aggregateType, a.aggregateId, plan.kindsOf(a.aggregateType), AggregateVersion(1),
-        a.squashedUpTo, Some(a.version)))
-      val stepped = inParallel(group)(read => read.at -> Try(read.step()))
-      group.zip(stepped).foreach { case (read, (at, step)) =>
-        val made = settledStep(read, at, step)
-        if (read.done) {
-          // A chunk with only some of an aggregate's items reaches the aggregate before it: a build resumed from it reads
-          // this one again whole, and the projection skips the versions it has.
-          items ++= made.init.map(_ -> (read.id.asLong - 1)) ++ made.lastOption.map(_ -> read.id.asLong)
-        } else long += new Reading(read, made)
-        bytes += made.map(_.bytes).sum
-      }
-      done += group.size
+    firstSteps(aggregates) { (read, at, step) =>
+      val made = settledStep(read, at, step)
+      if (read.done) {
+        // A chunk with only some of an aggregate's items reaches the aggregate before it: a build resumed from it reads
+        // this one again whole, and the projection skips the versions it has.
+        items ++= made.init.map(_ -> (read.id.asLong - 1)) ++ made.lastOption.map(_ -> read.id.asLong)
+      } else long += new Reading(read, made)
+      done += 1
     }
     (items.result(), long.result(), aggregates.take(done).lastOption.map(_.aggregateId.asLong).getOrElse(position), done, done < aggregates.size)
   }
 
-  private def inParallel[A, B](as: Seq[A])(read: A => B): Seq[B] = restoring match {
-    case Some(pool) if as.size > 1 =>
-      implicit val ec: ExecutionContext = pool
-      Await.result(Future.traverse(as)(a => Future(read(a))), Duration.Inf)
-    case _ => as.map(read)
+  // Takes the first step of each aggregate and hands it to `taken` on this thread, in the aggregates' order, from the first
+  // one on, until what was read reaches `pageBytes`. No step runs any more once it returns or throws.
+  private def firstSteps(aggregates: Seq[StoredAggregate])(taken: (AggregateRead, AggregateVersion, Step) => Unit): Unit = {
+    val bytes = new AtomicLong()
+    // None: not read, as the page was full.
+    def stepOf(a: StoredAggregate): Option[(AggregateRead, AggregateVersion, Step)] = if (bytes.get >= settings.pageBytes) None else {
+      val read = new AggregateRead(a.aggregateType, a.aggregateId, plan.kindsOf(a.aggregateType), AggregateVersion(1), a.squashedUpTo, Some(a.version))
+      val at = read.at
+      // F375: a fatal error too, which would leave this thread's future without an end, and the builder waiting for it for
+      // ever; the builder's thread throws it.
+      val step: Step = try Success(read.step()) catch { case e: Throwable => Failure(e) }
+      bytes.addAndGet(step.toOption.toSeq.flatten.flatMap(_._2.toOption).flatMap(_.items).map(_.bytes).sum)
+      Some((read, at, step))
+    }
+    def takeInOrder(steps: Iterator[Option[(AggregateRead, AggregateVersion, Step)]]): Unit =
+      steps.takeWhile(_.isDefined).flatten.foreach { case (read, at, step) => taken(read, at, step) }
+    restoring match {
+      case Some(pool) if aggregates.size > 1 =>
+        val steps = aggregates.map(a => Future(stepOf(a))(pool))
+        try takeInOrder(steps.iterator.map(Await.result(_, Duration.Inf))) finally {
+          bytes.set(Long.MaxValue / 2) // those not begun begin no more
+          steps.foreach(Await.ready(_, Duration.Inf))
+        }
+      case _ => takeInOrder(aggregates.iterator.map(stepOf))
+    }
   }
 
   // F117: a store that cannot be read now (the connection lost, the database restarting or short of resources) is read
@@ -562,6 +594,12 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
   private case class Read(items: Seq[ChunkItem], missing: Option[(AggregateVersion, AggregateVersion)] = None,
                           unreadableAt: Option[(AggregateVersion, Throwable)] = None)
 
+  // A step of an `AggregateRead`: what it gave for each kind.
+  private type Step = Try[Seq[(SubscriptionType, Try[Read])]]
+
+  // B1: a state is held in memory as an event is, so it counts: about its size as JSON, up to a page's.
+  private def sizeOf(root: Option[Any]): Long = root.fold(0L)(SizeEstimate.likely(_, settings.pageBytes))
+
   // ************** Reading an aggregate (D97)
 
   // What `work` holds: the items it gives next, until it is done. A read that fails for a moment leaves it as it was, to
@@ -636,6 +674,7 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
     private var squashed = squashedUpTo
     private var next = squashed.filter(_ > from).getOrElse(from)
     private var state = Option.empty[(AggregateVersion, Option[Any])] // the version the parts reach, and the state then
+    private var stateSize = -1L // its size, once known: each part of a long aggregate carries the same state
     private var started = false
     private var stateGiven = false
     private var finished = false
@@ -728,7 +767,7 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
         else {
           val upTo = AggregateVersion((next.asInt.toLong + settings.chunkEvents - 1).min(reach.map(_.asInt.toLong).getOrElse(Int.MaxValue.toLong)).toInt)
           var unreadableAt = Option.empty[(AggregateVersion, Throwable)]
-          val read = try eventStore.readPart[Any](id, next, upTo, settings.chunkBytes) catch {
+          val read = try storedPart(id, next, upTo, settings.chunkBytes) catch {
             case NonFatal(e) if !Errors.transient(e) =>
               // F82: an event that cannot be read ends the range: those before it are read one at a time and delivered,
               // and the subscription fails at it.
@@ -759,12 +798,17 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
 
     private def partItem(kind: SubscriptionType, read: Seq[(EventInfo[Any], Int)], root: Option[Any]): ChunkItem = {
       val events = read.map(_._1)
-      item(kind, aggregateType, id, events, if (kind == SubscriptionType.AGGREGATES_WITH_EVENTS) root else None, squashed.contains(events.head.version))
-        .copy(bytes = read.map(_._2.toLong).sum)
+      val carried = if (kind == SubscriptionType.AGGREGATES_WITH_EVENTS) root else None
+      item(kind, aggregateType, id, events, carried, squashed.contains(events.head.version)).copy(bytes = read.map(_._2.toLong).sum + sizeOfState(carried))
     }
 
     private def stateItem(version: AggregateVersion, root: Option[Any]): ChunkItem =
-      ChunkItem(SubscriptionType.AGGREGATES, aggregateType, id, from, version, Nil, root, startsSequence = true)
+      ChunkItem(SubscriptionType.AGGREGATES, aggregateType, id, from, version, Nil, root, startsSequence = true, bytes = sizeOfState(root))
+
+    private def sizeOfState(root: Option[Any]): Long = if (root.isEmpty) 0L else {
+      if (stateSize < 0) stateSize = sizeOf(root)
+      stateSize
+    }
   }
 
   // An aggregate whose state cannot be restored, as it was read before D97: its versions from `from` on, whole, and the
@@ -775,7 +819,10 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
                         squashedUpTo: Option[AggregateVersion], version: Option[AggregateVersion]): Read =
     if (kind == SubscriptionType.AGGREGATES) {
       val current = version.orElse(eventStore.aggregatesOf(Seq(aggregateType), AggregateId(id.asLong - 1), 1).find(_.aggregateId == id).map(_.version))
-      Read(current.toSeq.map(v => ChunkItem(kind, aggregateType, id, from, v, Nil, Option(sources(aggregateType).stateAt(id, Some(v))), startsSequence = true)))
+      Read(current.toSeq.map { v =>
+        val root = Option(sources(aggregateType).stateAt(id, Some(v)))
+        ChunkItem(kind, aggregateType, id, from, v, Nil, root, startsSequence = true, bytes = sizeOf(root))
+      })
     } else {
       // In parts of at most a chunk's events and bytes (F126, F140), one item each. Nothing is stored below the squash
       // point: the range starts at it, and goes on from it when a squash since then left a part empty.
@@ -787,7 +834,7 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
       var more = true
       while (more) {
         val upTo = AggregateVersion((next.asInt.toLong + settings.chunkEvents - 1).min(Int.MaxValue).toInt)
-        val read = try eventStore.readPart[Any](id, next, upTo, settings.chunkBytes) catch {
+        val read = try storedPart(id, next, upTo, settings.chunkBytes) catch {
           case NonFatal(e) if !Errors.transient(e) =>
             // F82: an event that cannot be read ends the range: those before it are read one at a time and delivered,
             // and the subscription fails at it.
@@ -820,10 +867,14 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
       // Every part carries the state after the last, restored once, as an owner's re-published parts do.
       val delivered = if (kind == SubscriptionType.AGGREGATES_WITH_EVENTS && parts.nonEmpty) {
         val state = Option(sources(aggregateType).stateAt(id, Some(parts.last.last)))
-        parts.map(_.copy(aggregateRoot = state))
+        val size = sizeOf(state)
+        parts.map(part => part.copy(aggregateRoot = state, bytes = part.bytes + size))
       } else parts
       Read(delivered, missing, unreadableAt)
     }
+
+  private def storedPart(id: AggregateId, from: AggregateVersion, upTo: AggregateVersion, bytes: Long): Seq[(EventInfo[Any], Int)] =
+    Errors.contained(eventStore.readPart[Any](id, from, upTo, bytes)) // F375: deeply nested JSON
 
   // F82: the events from `from` to `upTo` read one at a time, up to the first that cannot be read (with why), or to the
   // first not stored.
@@ -833,7 +884,7 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
     var failed = Option.empty[(AggregateVersion, Throwable)]
     var more = true
     while (more && at.asInt <= upTo.asInt) {
-      Try(eventStore.readPart[Any](id, at, at, Long.MaxValue)) match {
+      Try(storedPart(id, at, at, Long.MaxValue)) match {
         case Success(one) if one.nonEmpty =>
           readable ++= one
           at = at.increment
@@ -851,7 +902,7 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
   // than a part, or missing versions at the end (then the stored version, past which nothing is).
   private def storedFrom(id: AggregateId, from: AggregateVersion): Option[AggregateVersion] =
     eventStore.storedVersion(id).map(_._1).filter(_ >= from).map { stored =>
-      eventStore.readPart[Any](id, from, stored, 1L).headOption.map(_._1.version).getOrElse(stored.increment)
+      storedPart(id, from, stored, 1L).headOption.map(_._1.version).getOrElse(stored.increment)
     }
 
   // CR-6: the versions `start` to `end` of the aggregate cannot be delivered: the subscription fails there (D20a), with a
@@ -879,8 +930,9 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
     }
   }
 
-  // Items in chunks of at most `chunkEvents` events and `chunkBytes` of them (F126, F140), each with the position reached
-  // once it is applied. An item fits a chunk (parts are cut so), except one event larger than its bytes.
+  // Items in chunks of at most `chunkEvents` events and `chunkBytes` of events and states (F126, F140, B1), each with the
+  // position reached once it is applied. An item fits a chunk (parts are cut so), except one with an event or a state
+  // larger than its bytes, which goes alone.
   private def chunked(items: Seq[(ChunkItem, Long)], reached: Long): Seq[(ApplyChunk, Long)] = {
     val chunks = Vector.newBuilder[(ApplyChunk, Long)]
     var current = Vector[(ChunkItem, Long)]()
@@ -896,6 +948,8 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
     items.foreach { case (item, at) =>
       val itemEvents = math.max(item.events.size, 1)
       if (events + itemEvents > settings.chunkEvents || bytes + item.bytes > settings.chunkBytes) endChunk()
+      if (item.bytes > settings.chunkBytes) log.info("Building " + subscriberName + ": " + item.aggregateType.simpleName + " " + item.aggregateId.asLong +
+        " takes about " + item.bytes / 1024 + " KB, more than a chunk may (chunkBytes); it goes alone")
       current :+= item -> at
       events += itemEvents
       bytes += item.bytes

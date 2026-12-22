@@ -45,7 +45,7 @@ class FailuresSpec extends CartSpec {
     Scenario("a deleted cart gets one mail") {
       val sent = new ConcurrentHashMap[String, String]()
       val mailer = new Mailer { def sendOnce(key: String, text: String): Unit = sent.putIfAbsent(key, text) }
-      val mails = system.actorOf(Props(new CartDeletedMailer(subscriptionsState, mailer)).withDispatcher(BlockingDispatcher.id), "mailer")
+      val mails = system.actorOf(Props(new CartDeletedMailer(subscriptionsState, mailer)).withDispatcher(BlockingDispatcher.projections), "mailer")
       val mailedCarts = cartsOf(new ShoppingCartAggregateContext, "mailedCarts", subscribers = List(mails))
       val cartId = succeeds(mailedCarts, CreateShoppingCart(None, alice, "Groceries")).aggregateId
       succeeds(mailedCarts, DeleteShoppingCart(None, alice, cartId, AggregateVersion(1)))
@@ -63,7 +63,7 @@ class FailuresSpec extends CartSpec {
         Seq(UniqueTextIndex(1, Seq("name"))))
       // #uniqueStore
       val cartsList = system.actorOf(Props(new CartsListProjection(subscriptionsState, cartsStore,
-        ProjectionActorOptions.DEFAULT.withRetries(Backoff(10.millis, 50.millis, maxAttempts = 3)))).withDispatcher(BlockingDispatcher.id),
+        ProjectionActorOptions.DEFAULT.withRetries(Backoff(10.millis, 50.millis, maxAttempts = 3)))).withDispatcher(BlockingDispatcher.projections),
         "UniqueCartsList")
       val namedCarts = cartsOf(new ShoppingCartAggregateContext, "namedCarts", subscribers = List(cartsList))
       val groceries = succeeds(namedCarts, CreateShoppingCart(None, alice, "Groceries")).aggregateId
@@ -82,7 +82,7 @@ class FailuresSpec extends CartSpec {
       status.failures.foreach { f =>
         println(f.aggregateType.simpleName + " " + f.aggregateId.asLong + " stuck at version " + f.version.asInt + ": " + f.error)
       }
-      // ShoppingCart 43 stuck at version 1: PSQLException: ERROR: duplicate key value violates unique constraint ...
+      // ShoppingCart 43 stuck at version 1: org.postgresql.util.PSQLException: SQLState 23505, constraint projection_unique_carts_idx_1, ...
       // #status
       status.failures.map(f => (f.aggregateType.simpleName, f.aggregateId, f.version)) mustBe
         Seq(("ShoppingCart", cartId, AggregateVersion(1)))

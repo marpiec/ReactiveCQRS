@@ -125,6 +125,33 @@ class RedeliveryPolicySpec extends AnyFeatureSpec with Matchers {
     }
   }
 
+  Feature("Rows from before a node was lost (A5)") {
+
+    Scenario("are re-published at the next poll, also those tracked and given up, once, and then as fresh ones") {
+      val lost = at(20.minutes)
+      val (_, _, memory) = pollEvery30Seconds(Seq(waiting(1, 4, at(1.minute)), waiting(2, 1, at(18.minutes))), 1.minute, 20.minutes)
+      memory(AggregateId(1)).gaveUp mustBe true
+      val rows = Seq(waiting(1, 4, at(1.minute)), waiting(2, 1, at(18.minutes)), waiting(3, 1, at(19.minutes)), waiting(4, 1, at(20.minutes + 5.seconds)))
+
+      val first = decide(rows, memory, startedAt, at(20.minutes + 10.seconds), options, nodeLostAt = Some(lost))
+      first.republish.map(_.aggregateId.asLong) mustBe Seq(1, 2, 3) // the fourth was written after it
+      val second = decide(rows, first.memory, startedAt, at(20.minutes + 40.seconds), options, nodeLostAt = Some(lost))
+      second.republish mustBe empty
+      second.gaveUp mustBe empty
+      decide(rows, second.memory, startedAt, at(23.minutes + 40.seconds), options, nodeLostAt = Some(lost)).republish.map(_.aggregateId.asLong) mustBe Seq(2, 3, 4)
+    }
+
+    Scenario("beyond a poll's budget go at the polls after it") {
+      val lost = at(20.minutes)
+      val rows = (1 to 5).map(i => waiting(i.toLong, 1, at(19.minutes + i.seconds)))
+      val limited = options.copy(maxRepublishPerPoll = 2)
+      val first = decide(rows, Map.empty, startedAt, at(20.minutes + 10.seconds), limited, nodeLostAt = Some(lost))
+      val second = decide(rows, first.memory, startedAt, at(20.minutes + 40.seconds), limited, nodeLostAt = Some(lost))
+      val third = decide(rows, second.memory, startedAt, at(21.minutes + 10.seconds), limited, nodeLostAt = Some(lost))
+      Seq(first, second, third).map(_.republish.map(_.aggregateId.asLong)) mustBe Seq(Seq(1, 2), Seq(3, 4), Seq(5))
+    }
+  }
+
   Feature("Memory") {
 
     Scenario("a newer oldest version, after the older rows were delivered, gets a fresh set of attempts") {

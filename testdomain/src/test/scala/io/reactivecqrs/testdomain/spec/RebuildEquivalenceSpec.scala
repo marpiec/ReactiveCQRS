@@ -203,7 +203,7 @@ class RebuildEquivalenceSpec extends CommonSpec {
       new EqOverview(subscriptions, spacesStore(build.documentStore("m4e_spaces"), new MapDocumentCache), indexStore(build.documentStore("m4e_index"), new MapDocumentCache))
     }
     private val referenceProjection = if (reference) {
-      Seq(system.actorOf(Props(new EqOverviewReference(subscriptions, referenceSpaces, referenceIndex)).withDispatcher(BlockingDispatcher.id)))
+      Seq(system.actorOf(Props(new EqOverviewReference(subscriptions, referenceSpaces, referenceIndex)).withDispatcher(BlockingDispatcher.projections)))
     } else Nil
     bus ! RegisterSubscribers(supervisor +: referenceProjection)
 

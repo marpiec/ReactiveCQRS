@@ -20,14 +20,17 @@ Sizes: 64 MB is 64 × 1 024 × 1 024 bytes; times are written as Scala's `Finite
 |---|---|---|---|
 | `reactivecqrs.installation-number` | `0` | The installation's range of aggregate ids: installation *n* makes them from *n* × 10^12 on. Every node of an installation sets the same number. | [5](05-command-flavors.md) |
 | `reactivecqrs.aggregate-type-check` | `"refuse"` | An aggregate of another type than its command bus's is not restored: queries, commands and squashes sent to the wrong bus are refused. `"log"` only logs it, for a store whose type names differ from the contexts' (check with `StoredDataCheck` first). | [18](18-production.md) |
-| `reactivecqrs.blocking-dispatcher.thread-pool-executor.fixed-pool-size` | `32` | Threads for aggregate owners and the library's database work; projections run here too (`BlockingDispatcher.id`). Keep it near the size of the JDBC pool. | [2](02-setting-up.md), [8](08-projections.md) |
-| `reactivecqrs.handler-dispatcher.thread-pool-executor.fixed-pool-size` | `32` | Threads for your command handlers. | [5](05-command-flavors.md) |
+| `reactivecqrs.blocking-dispatcher.thread-pool-executor.fixed-pool-size` | `32` | Threads for aggregate owners and the library's short reads and writes; commands wait for them. | [2](02-setting-up.md), [18](18-production.md) |
+| `reactivecqrs.projection-dispatcher.thread-pool-executor.fixed-pool-size` | `16` | Threads for projections, managed ones and yours (`BlockingDispatcher.projections`): applying events and answering queries, one thread at a time each. | [8](08-projections.md), [18](18-production.md) |
+| `reactivecqrs.build-dispatcher.thread-pool-executor.fixed-pool-size` | `8` | Threads for builds, the drops of retired ones, and the online jobs. Keep it a few above `buildsAtOnce` + `repairsAtOnce`. | [10](10-rebuilding-projections.md), [18](18-production.md) |
+| `reactivecqrs.handler-dispatcher.thread-pool-executor.fixed-pool-size` | `32` | Threads for your command handlers. They need no JDBC connection. | [5](05-command-flavors.md) |
 | `pekko.actor.serialization-bindings { "java.io.Serializable" = reactivecqrs }` | set by the library's `reference.conf` | Messages between nodes go through the library's serializer. Set it in your own `application.conf` too: depending on the order of the classpath, Pekko's binding may win otherwise, and the node stays not ready (F178). | [17](17-cluster.md) |
 | `pekko.cluster.app-version` | Pekko's `0.0.0` | The release a node runs. Give every release its own, for rolling upgrades and `writtenFrom`. | [17](17-cluster.md) |
+| `pekko.cluster.singleton.role` | none | The role of the nodes that run what runs once (projections, the poller, saga runners). Set the same on every node; the nodes that have it name it in `pekko.cluster.roles`. | [17](17-cluster.md) |
 | `pekko.cluster.sharding.handoff-timeout` | `90 s` (set by the library) | How long a hand-over of sharded owners may take; above the default command timeout. | [17](17-cluster.md) |
 | `pekko.coordinated-shutdown.phases.cluster-sharding-shutdown-region.timeout` | `90 s` (set by the library) | How long a leaving node may take to hand its shards over. | [17](17-cluster.md) |
 | `pekko.cluster.sharding.passivation.default-idle-strategy.idle-entity.timeout` | Pekko's `120 s` | When an idle sharded owner is stopped. | [17](17-cluster.md) |
-| `pekko.remote.artery.advanced.maximum-frame-size` | Pekko's `256 KiB` | The largest message between nodes; the library refuses one larger than this less 8 KiB. | [17](17-cluster.md) |
+| `pekko.remote.artery.advanced.maximum-frame-size` | Pekko's `256 KiB` | The largest message between nodes; the library refuses one larger than this less 8 KiB, except a delivery, which then goes by reference. | [17](17-cluster.md) |
 
 The cluster's own settings (the provider, the split brain resolver and its lease, Cluster Bootstrap)
 are Pekko's, and [chapter 17](17-cluster.md) shows them with E2.
@@ -41,6 +44,7 @@ are Pekko's, and [chapter 17](17-cluster.md) shows them with E2.
 | `eventSizeLimitPerClassName` | none | A limit per event class, in place of `eventSizeLimit`. | [6](06-events.md) |
 | `aggregateVersionLimit` | `10000` | The most events one aggregate may hold; a squash does not lower a version. | [6](06-events.md), [13](13-snapshots.md) |
 | `outboxDeleteDelay` | `20 ms` | How long delivered outbox rows wait, at most, to be deleted together with others. | — |
+| `outboxRowsRead` | `1000000` | The most rows of the outbox the poller's read takes at each end, the oldest and the newest. | [18](18-production.md) |
 | `PostgresCommandResponseState(mpjsons, typesNames, retention)` | `30 days` | How long the answers of idempotent commands are kept. | [5](05-command-flavors.md) |
 | `PostgresSubscriptionsState(typesNames, eventsLogger, maxCachedAggregates)` | no logger, `10000` | The projections' notebook: a debug logger of its writes, and how many aggregates' versions it keeps in memory. | [8](08-projections.md) |
 | `PostgresDocumentStore[T](name, mpjsons, cache, indexes)` | no indexes | A read model's table, `projection_<name>`, its cache (`NoopDocumentStoreCache` keeps nothing) and its JSON indexes. | [8](08-projections.md) |
@@ -90,11 +94,16 @@ Members of your `AggregateContext`; override the ones you need.
 | `pullPartEvents`, `pullPartBytes` | `1000`, `16 MB` | The size of the parts an owner sends a pull in. | — |
 | `OutboxPollerActor(eventStore, eventBus, options, clock)` | `OutboxPollerOptions()`, the system clock | The poller's timing; a `TestClock` in tests. | [9](09-projection-failures.md), [19](19-testing.md) |
 | `OutboxPollerOptions` `firstPollAfter`, `pollInterval` | `10 s`, `30 s` | The first poll, and the polls after it. | [4](04-first-command.md) |
-| `OutboxPollerOptions` `readTimeout` | `5 minutes` | A read of the outbox that runs longer is given up, logged and done again (a connection that no longer answers). | [18](18-production.md) |
+| `OutboxPollerOptions` `readTimeout` | `5 minutes` | How long a read of the outbox may run: the database ends it by then, and one whose connection no longer answers is given up, logged and done again. | [18](18-production.md) |
 | `maxTracked` | `100000` | The most waiting aggregates a poll reads. | — |
 | `RedeliveryPolicy.Options` `attemptsAfter` | `3 minutes`, `6 minutes` | When a waiting event is published again. | [9](09-projection-failures.md) |
 | `giveUpAfter`, `retryGivenUpEvery` | `10 minutes`, `30 minutes` | When it is reported undelivered, and how often it is tried after that. | [9](09-projection-failures.md) |
 | `maxRepublishPerPoll` | `1000` | The most aggregates published again per poll. | [9](09-projection-failures.md) |
+| `Operations.start(system, sources, name)` | none, `reactivecqrs-operations` | Starts what answers `GetProblems`, on every node under the same name. | [18](18-production.md) |
+| `OperationsSources` `eventBus`, `managed`, `unmanaged`, `outboxPoller`, `onlineJobs`, `eventStore` | the first two required | What it asks: this node's bus, and the projections, poller, jobs and store of the system. | [18](18-production.md) |
+| `answerWithin` | `5 s` | A source that does not answer by then is a problem in the list. | [18](18-production.md) |
+| `lockWait`, `standstill` | `1 minute`, `5 minutes` | How long others must have waited for a session's lock, and how long a build may take no step, before it is listed. | [18](18-production.md) |
+| `readTimeout` | `5 minutes` | A read of the database that takes longer is given up, and the next question reads again. | [18](18-production.md) |
 
 ## Projections
 
@@ -108,13 +117,14 @@ Members of your `AggregateContext`; override the ones you need.
 | `retries` | `Backoff(1 s, 30 s, maxAttempts = 9)`, about 2 minutes | How a failing listener is retried before its failure is recorded. | [9](09-projection-failures.md) |
 | `retryFailuresOnStart`, `failureRetryInterval` | `true`, `50 ms` | Recorded failures are retried at start, one every 50 ms. | [9](09-projection-failures.md) |
 | `gapRequestRepeat`, `gapGiveUpAfter` | `10 s`, `10 minutes` | How often missing versions are asked for, and when the gap becomes a recorded failure. | [9](09-projection-failures.md) |
+| `databaseGiveUpAfter` | `1 hour` | How long the deliveries of a cart that the database refuses for a reason of its own (no connection, a statement timeout, a lock) are tried again before a failure is recorded. | [9](09-projection-failures.md) |
 | `maxBatchesPerTransaction` | `100` | The most aggregates whose updates share one transaction. | [8](08-projections.md) |
 | `purgedDropWindow` | `30 minutes` | After a purge, how long deliveries of the purged aggregates are acknowledged without being applied. | [16](16-organizations.md) |
 | `SubscribableProjectionActor(updatesCacheTTL, subscriptionTTL, options)` | `Duration.ZERO`, `600000` ms, `DEFAULT` | How long sent updates are kept for new subscribers; how long a subscription lives without renewal. | [11](11-subscribable-projections.md) |
 | `OnlineJobsSettings(eventStore, spaceOf, longStatementTimeout, checkEvery)` | none, `6 hours`, `10 s` | The online jobs run in the background (`OnlineJobs.start`): the space function, the timeout of the index builds' own connection, how often it looks again while it waits. | [18](18-production.md) |
-| `ProjectionsSettings(eventStore, subscriptionsState, registry, contexts, builder, buildsAtOnce, restartAfter, holdBuilds, dropOrphans)` | `BuilderSettings()`, `2`, `10 s`, `None`, `true` | Managed projections: how builds read the store, how many run at once, how long the supervisor waits after a failure, what full builds wait for (`BuildHold.untilStoreReady(eventStore)`, checked every 30 s), and whether tables named after a projection's stores that no build records are dropped ([chapter 21](21-rebuilds-and-repairs.md)). | [10](10-rebuilding-projections.md) |
-| `BuilderSettings` `pageSize`, `pageBytes` | `1000` events, `64 MB` | How much of the store a build reads at a time. | [10](10-rebuilding-projections.md), [18](18-production.md) |
-| `chunkEvents`, `chunkBytes`, `chunksInFlight` | `1000`, `16 MB`, `2` | The parts a build hands its projection, and how many are on their way at once. | [10](10-rebuilding-projections.md) |
+| `ProjectionsSettings(eventStore, subscriptionsState, registry, contexts, builder, buildsAtOnce, restartAfter, holdBuilds, dropOrphans, dropRetryAfter, repairsAtOnce)` | `BuilderSettings()`, `2`, `10 s`, `None`, `true`, `10 minutes`, `2` | Managed projections: how builds read the store, how many run at once, how long the supervisor waits after a failure, what full builds wait for (`BuildHold.untilStoreReady(eventStore)`, checked every 30 s), whether tables named after a projection's stores that no build records are dropped ([chapter 21](21-rebuilds-and-repairs.md)), when a failed drop of a retired build is tried again, and how many projections may at once rebuild a type or an organization in place. | [10](10-rebuilding-projections.md) |
+| `BuilderSettings` `pageSize`, `pageBytes` | `1000` aggregates, `64 MB` | How much of the store a build reads at a time; events and states count. | [10](10-rebuilding-projections.md), [18](18-production.md) |
+| `chunkEvents`, `chunkBytes`, `chunksInFlight` | `1000`, `16 MB`, `2` | The parts a build hands its projection, and how many are on their way at once. An event or state larger than a part goes alone. | [10](10-rebuilding-projections.md) |
 | `retryAfter` | `5 s` | The wait after the store or the projection failed. | — |
 | `restoreThreads` | `4` | How many aggregates of a type a build reads at once (their events or states), each thread with a database connection while it reads. | [10](10-rebuilding-projections.md) |
 | `Projections.start(name, version, actorName, whileBuilding)` | `ServeLive` | Whether the active build keeps taking deliveries while a new one is built (`ServeStale`: it does not). | [10](10-rebuilding-projections.md) |
@@ -142,6 +152,7 @@ Members of your `AggregateContext`; override the ones you need.
 |---|---|---|---|
 | `StoredDataCheck.run(mpjsons, typesNames, projections, examplesPerClass, fetchSize)` | none, `5`, `1000` | Reads every stored value; lists up to 5 unreadable rows per class. | [6](06-events.md), [18](18-production.md) |
 | `StoredDataCheck.usersOf(className, limit)` | `100` | The aggregates that still have events of a class. | [6](06-events.md), [14](14-squash.md) |
+| `UpdatePlan.read(code, contexts, recorded)` | none | What this code will build in this database, why, and about how long; it only reads. | [21](21-rebuilds-and-repairs.md) |
 | `eventStore.backfillSpaces(spaceOf, batchSize)` | none, `1000` | Gives aggregates stored before spaces their space. | [16](16-organizations.md) |
 
 ## System properties

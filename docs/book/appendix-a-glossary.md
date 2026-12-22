@@ -58,12 +58,17 @@ that entry has the full story.
 - **Base aggregate**: the aggregate a duplicate was copied from. See *Duplication*.
   ([chapter 6](06-events.md))
 - **Blocking dispatcher** (`reactivecqrs.blocking-dispatcher`): the pool of 32 threads where
-  aggregate owners and the library's database work run. Create your projections on it with
-  `Props(...).withDispatcher(BlockingDispatcher.id)`. ([chapter 8](08-projections.md),
-  [chapter 18](18-production.md))
+  aggregate owners and the library's short database work run; commands wait for it. Projections and
+  builds have pools of their own. ([chapter 18](18-production.md))
 - **Build**: one version of a managed projection, with its own tables and its own progress. A new
   build is filled from the event store while the active build keeps serving, then replaces it in
   one switch. ([chapter 10](10-rebuilding-projections.md))
+- **Build dispatcher** (`reactivecqrs.build-dispatcher`): the pool of 8 threads where projections are
+  built from the store, retired builds are dropped, and the online jobs run.
+  ([chapter 18](18-production.md))
+- **By reference**: in a cluster, how a delivery too large for one message is sent: only the versions
+  travel, and the subscriber's node reads the events and the state from the store.
+  ([chapter 17](17-cluster.md))
 - **Build hold** (`BuildHold`, `ProjectionsSettings.holdBuilds`): what full builds of managed projections wait for
   before they start, such as a store that is ready for them (`BuildHold.untilStoreReady`). ([chapter 10](10-rebuilding-projections.md))
 
@@ -248,6 +253,8 @@ that entry has the full story.
 
 ## O
 
+- **Operations** (`Operations`, `GetProblems`): one per node; any of them answers, for the whole
+  system, what is wrong now, how urgent it is and what can be done. ([chapter 18](18-production.md))
 - **Optimistic locking**: nobody locks anything up front; a write that expected an older version is
   refused when it is stored. ([chapter 1](01-cqrs-without-the-headache.md),
   [chapter 5](05-command-flavors.md))
@@ -259,8 +266,9 @@ that entry has the full story.
   halfway. ([chapter 1](01-cqrs-without-the-headache.md), [chapter 9](09-projection-failures.md))
 - **Outbox poller** (`OutboxPollerActor`): one per system. Every 30 seconds it looks at the outbox
   and has the owners publish waiting events again: 3 and 6 minutes after the first try; at 10
-  minutes it reports them undelivered, then tries every 30 minutes. ([chapter 4](04-first-command.md),
-  [chapter 9](09-projection-failures.md))
+  minutes it reports them undelivered, then tries every 30 minutes. After a node is lost, it does not
+  wait with what was stored before. ([chapter 4](04-first-command.md),
+  [chapter 9](09-projection-failures.md), [chapter 17](17-cluster.md))
 - **Outbox writer** (`WithOutboxWriter`, `OutboxWriter`): lets an aggregate context write rows of
   its own (jobs, messages to send) in the same transaction as its events.
   ([chapter 18](18-production.md))
@@ -277,6 +285,9 @@ that entry has the full story.
 - **Projection** (`ProjectionActor`): an actor that listens to events, keeps a read model up to
   date, and answers queries about it. ([chapter 1](01-cqrs-without-the-headache.md),
   [chapter 8](08-projections.md))
+- **Projection dispatcher** (`reactivecqrs.projection-dispatcher`): the pool of 16 threads where
+  projections run. Create yours on it with `Props(...).withDispatcher(BlockingDispatcher.projections)`;
+  managed ones run there by themselves. ([chapter 8](08-projections.md), [chapter 18](18-production.md))
 - **Pull**: under flow control, the event bus asking owners to publish held events again to a
   subscriber, once half of its window is free. ([chapter 9](09-projection-failures.md))
 - **Push subscription**: a client's subscription to a subscribable projection's updates; it

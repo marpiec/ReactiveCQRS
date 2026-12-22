@@ -9,9 +9,9 @@ import io.reactivecqrs.api._
 import io.reactivecqrs.api.id.{AggregateId, CommandId}
 import io.reactivecqrs.core.aggregate.AggregateOwner._
 import io.reactivecqrs.core.aggregate.{AggregateOwner, OwnerSettings}
-import io.reactivecqrs.core.cluster.{Members, MessageSize}
+import io.reactivecqrs.core.cluster.{Members, MessageSize, SizeEstimate}
 import io.reactivecqrs.core.commandhandler.AggregateCommandBusActor._
-import io.reactivecqrs.core.delivery.RepublishRequest
+import io.reactivecqrs.core.delivery.{DeliveryContents, RepublishRequest}
 import io.reactivecqrs.core.eventbus.EventsBusActor.{PublishEventsAck, RegisterPublisher}
 import io.reactivecqrs.core.eventbus.EventsBusActor
 import io.reactivecqrs.core.eventstore.{EphemeralEventStoreState, EventStoreState}
@@ -162,6 +162,7 @@ class AggregateCommandBusActor[AGGREGATE_ROOT](aggregateContext: AggregateContex
   private val settings = new OwnerSettings[AGGREGATE_ROOT](aggregateContext, eventStoreState, idempotency, events, self, failedRestoreRetryAfter,
     materializeTo = ephemeral.map(_.persistentBus), ephemeralStart = start,
     refuseOtherTypes = context.system.settings.config.getString("reactivecqrs.aggregate-type-check") != "log") // F197
+  if (ephemeral.isEmpty) DeliveryContents(context.system).register(aggregateType, eventStoreState, settings.restorer) // F365
 
   private def ownerProps(id: Option[AggregateId]): Props =
     Props(new AggregateOwner[AGGREGATE_ROOT](settings, id)).withDispatcher(BlockingDispatcher.id)
@@ -340,15 +341,24 @@ class AggregateCommandBusActor[AGGREGATE_ROOT](aggregateContext: AggregateContex
 
   // F121: a command of a sharded type may go to an owner on another node, so it must fit a message between nodes; it is
   // refused wherever its owner runs, so the outcome does not depend on where that is. The envelope adds under 1 KiB.
+  // F329: serialized to be measured, on this actor's only thread, only when an estimate cannot tell: a command well below
+  // the limit passes and one far above it is refused by what its strings hold. The first of each class is measured
+  // whatever its size, as a class that cannot be sent at all shows there.
   private def tooLarge(command: Any): Option[String] = messageSize.flatMap { sizes =>
     val limit = sizes.frameLimit - 1024 // F249: an owner is never a large-message destination
-    Try(sizes.of(command.asInstanceOf[AnyRef])) match {
-      case Success(size) if size <= limit => None
-      case Success(size) => Some("Command " + command.getClass.getSimpleName + " of " + size + " bytes is too large to be sent between " +
-        "nodes; the limit is " + limit + " bytes (from pekko.remote.artery.advanced.maximum-frame-size)")
+    def refusal(size: String): Option[String] = Some("Command " + command.getClass.getSimpleName + " of " + size + " bytes is too large to be sent between " +
+      "nodes; the limit is " + limit + " bytes (from pekko.remote.artery.advanced.maximum-frame-size)")
+    val farAbove = 4L * limit
+    if (SizeEstimate.atLeast(command, farAbove) > farAbove) refusal("more than " + farAbove)
+    else if (sendable.contains(command.getClass) && SizeEstimate.atMost(command, limit) <= limit) None
+    else Try(sizes.of(command.asInstanceOf[AnyRef])) match {
+      case Success(size) =>
+        sendable += command.getClass
+        if (size <= limit) None else refusal(size.toString)
       case Failure(e) => Some("Command " + command.getClass.getSimpleName + " cannot be sent between nodes: " + Errors.describe(e))
     }
   }
+  private val sendable = scala.collection.mutable.HashSet[Class[_]]() // the command classes measured before
 
   private def serveWaiting(): Unit =
     while (waitingForIds.nonEmpty && route(waitingForIds.head._1, waitingForIds.head._2)) waitingForIds = waitingForIds.tail

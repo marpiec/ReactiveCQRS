@@ -23,7 +23,7 @@ import scala.concurrent.duration._
 
 /** The benchmark database: its own schema in the configured database, dropped at the end unless kept. */
 object BenchDatabase {
-  val poolSize = 40
+  val poolSize = 64
 
   val url: String = sys.props.getOrElse("bench.url", "jdbc:postgresql://localhost:5432/reactivecqrs")
   private val user = sys.props.getOrElse("bench.user", "reactivecqrs")
@@ -111,9 +111,9 @@ class BenchSystem(name: String, stores: BenchStores, projections: Boolean, manag
       }, state)
   } else {
     List(system.actorOf(Props(new CountingProjection(subscriptionsState, progressStore(name + "_progress"), name + "Progress", failing))
-      .withDispatcher(BlockingDispatcher.id), "progressProjection"),
+      .withDispatcher(BlockingDispatcher.projections), "progressProjection"),
       system.actorOf(Props(new CounterStateProjection(subscriptionsState, stateStore(name + "_state"), name + "State"))
-        .withDispatcher(BlockingDispatcher.id), "stateProjection"))
+        .withDispatcher(BlockingDispatcher.projections), "stateProjection"))
   }
   eventBus ! EventsBusActor.RegisterSubscribers(subscribers)
 

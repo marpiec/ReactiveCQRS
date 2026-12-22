@@ -11,6 +11,7 @@ import io.mpjsons.{MPJsons, NullPolicy}
 import io.reactivecqrs.api._
 import io.reactivecqrs.api.id.{AggregateId, UserId}
 import io.reactivecqrs.core.commandhandler.IdempotencyKeyTakenException
+import io.reactivecqrs.core.eventbus.EventsBusActor.DeliveryByReference
 import io.reactivecqrs.core.metrics.ReactiveMetrics
 import org.apache.pekko.actor.{ActorRef, ActorSystem, ExtendedActorSystem, Extension, ExtensionId, ExtensionIdProvider, Status}
 import org.apache.pekko.event.Logging
@@ -64,7 +65,8 @@ object ClusterSerialization extends ExtensionId[ClusterSerialization] with Exten
   *
   * F121: a message larger than `MessageSize.limit`, which Artery would drop unseen, is written as a marker that the
   * receiving node reads as `Status.Failure(MessageTooLargeException)`: an asker fails at once instead of timing out, and
-  * this node logs what it was.
+  * this node logs what it was. F365: in place of a delivery to a subscriber goes a `DeliveryByReference`, whose content
+  * the subscriber reads from the store.
   */
 class ClusterSerializer(system: ExtendedActorSystem) extends SerializerWithStringManifest {
 
@@ -78,13 +80,21 @@ class ClusterSerializer(system: ExtendedActorSystem) extends SerializerWithStrin
 
   // F227: the writing stops once it passes the limit, so an oversized message is not kept whole before the marker.
   override def toBinary(o: AnyRef): Array[Byte] =
-    try written(o) catch { case ClusterSerializer.PastLimit => tooLarge(o.getClass.getName, limit + 1) }
+    try Errors.contained(written(o)) catch { // F395: a fatal error would end the JVM
+      case ClusterSerializer.PastLimit => DeliveryByReference.of(o) match {
+        case Some(reference) =>
+          ReactiveMetrics(system).metrics.count("reactivecqrs.message.by.reference", Map("class" -> o.getClass.getName), 1L)
+          written(reference)
+        case None => tooLarge(o.getClass.getName, limit + 1)
+      }
+    }
 
-  override def fromBinary(bytes: Array[Byte], manifest: String): AnyRef =
+  override def fromBinary(bytes: Array[Byte], manifest: String): AnyRef = Errors.contained {
     new ClusterSerializer.Reader(new DataInputStream(new ByteArrayInputStream(bytes)), system, ClusterSerialization(system).mpjsons).read().asInstanceOf[AnyRef]
+  }
 
   /** How many bytes `o` takes, written without keeping them (F121). */
-  def sizeOf(o: AnyRef): Int = {
+  def sizeOf(o: AnyRef): Int = Errors.contained {
     val out = new DataOutputStream(OutputStream.nullOutputStream())
     new ClusterSerializer.Writer(out, ClusterSerialization(system).mpjsons).write(o)
     out.size()

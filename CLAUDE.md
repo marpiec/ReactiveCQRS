@@ -158,10 +158,13 @@ AggregateOwner → EventsBusActor → subscribers (ProjectionActor, sagas,
   not yet answered; what does not fit is held (its aggregate stays held until pulled) and
   pulled from the owners (RepublishRange) once half the window is free, so the outbox is
   the queue and a slow projection's mailbox stays bounded (`FlowControl`).
+  What is too large for a message to another node goes as DeliveryByReference: the
+  subscriber reads the versions from the store of its own node (F365).
   OutboxPollerActor (one per system) alone re-delivers: every 30 s it reads the oldest
-  100 000 waiting aggregates of the outbox and has owners re-publish (Republish via the
-  bus) at 3 and 6 minutes, reports "undelivered" at 10, then retries every 30 minutes
-  (F123); rows from before the start go out at the first poll.
+  100 000 waiting aggregates of the outbox (at most 1 000 000 rows at each end, F300) and
+  has owners re-publish (Republish via the bus) at 3 and 6 minutes, reports "undelivered"
+  at 10, then retries every 30 minutes (F123); rows from before the start, or from before
+  a node was lost (A5), go out at the next poll.
   ProjectionActor updates a DocumentStore and records progress in subscriptions.
 ```
 Design of the delivery work in M2: `docs/design/M2-delivery.md`.
@@ -187,7 +190,8 @@ Design of the delivery work in M2: `docs/design/M2-delivery.md`.
 - **`EventsBusActor`** — in-memory routing and delivery tracking (deadline, stall
   logging, `GetDeliveryStatus`); routes re-publish requests to the type's command bus;
   adds and removes the subscriptions of managed builds (M4). Flow control per subscriber
-  (`FlowControl`, F93): a window of events and bytes, held deliveries, pulls.
+  (`FlowControl`, F93): a window of events and bytes, held deliveries, pulls. It estimates sizes
+  (`SizeEstimate`) and serializes nothing (F331).
 - **`OutboxPollerActor`** (`core/.../delivery/`) — the single owner of re-deliveries
   (D8); its timing lives in the pure `RedeliveryPolicy`. The host creates one per system.
 - **`SquashScheduler`** (`core/.../aggregate/`) — squashes aggregates by their contexts'
@@ -201,18 +205,23 @@ Design of the delivery work in M2: `docs/design/M2-delivery.md`.
   listener is retried about 2 minutes, then recorded in `subscription_failures` and
   answered `MessageFailed` (D20a); `GetProjectionStatus`, `RetryFailedSubscription`,
   `SkipFailedVersion`; failures are retried at start, twenty per second, and a cleared one has the
-  owner re-publish its outbox (F166). Work a listener must do only after its transaction commits
+  owner re-publish its outbox (F166). What the database refuses (`DatabaseFailure`: no connection, a lock, a
+  timeout, ...) is no failure of the listener: it shows in the status at once, is retried, and is recorded
+  only after `databaseGiveUpAfter` (1 hour, F301). Work a listener must do only after its transaction commits
   (the pushes of subscribable projections) goes through `afterCommit` (F161).
 - **`Projections` / `ProjectionSupervisor`** (`core/.../rebuild/`, M4) — managed projections: the host starts
   each read model through `Projections.start`, whose supervisor (the `ActorRef` the host queries) runs one
   instance per build (tables named by the build, D57), builds a new version from the store with
   `ProjectionBuilder` (a type at a time in the order of the projection's listeners, each aggregate whole, read on
   several threads, D96; once when it fits a part, else a part at a time with its state first, D97; chunks, then GoLive and a reconciliation) while the
-  active build serves, switches in one registry update (D70) and drops the retired build (also, at start, any
-  build a stop left undropped). It never restarts (AR7); an instance that stops is replaced, a failing build
+  active build serves, switches in one registry update (D70) and has a child, `Retirement`, drop the retired build
+  (B5; also, at start, any build a stop left undropped). `GetBuilds` says what a build waits for (`BuildWait`), what
+  the serving one does and what was not dropped (O1). It never restarts (AR7); an instance that stops is replaced, a failing build
   alone while the active one serves, and the bus keeps what the stopped one did not take in the outbox for its
   replacement (F110). Targeted rebuilds (`RebuildAggregates`) reset and rebuild one aggregate, type or
-  organization in place. Projections with side effects stay unmanaged. Design: `docs/design/M4-rebuild.md`.
+  organization in place, the wide ones and catch-ups at most `repairsAtOnce` (2) at a time (B4). `UpdatePlan.read`
+  says what the next start would build and why (O4). Projections with side effects stay unmanaged. Design:
+  `docs/design/M4-rebuild.md`.
 - **`SagaRunner` / `SagaDefinition`** — process managers (AR5, D86): the author writes a
   `SagaDefinition` (name, steps, reverts), the library's `SagaRunner` runs it; `CONTINUES`/`REVERTING`/
   `ERROR` phases. `SagaActor` (the 0.12 way, subclassing the runner) is deprecated and runs on the same
@@ -221,6 +230,9 @@ Design of the delivery work in M2: `docs/design/M2-delivery.md`.
   lock): the online jobs in order (indexes, spaces, leftovers: 0.12's unused tables, F360), saved in `online_jobs`
   and skipped once done; long statements on its own connection with `longStatementTimeout`. `BuildHold.untilStoreReady` in
   `ProjectionsSettings.holdBuilds` holds full builds until the store's `buildReadiness` (or `releaseBuildHold()`).
+- **`Operations`** (`core/.../operations/`, 1.0.9) — opt-in (`Operations.start`, on every node): `GetProblems` answers
+  with everything that is wrong in the whole cluster, each `Problem` with a stable `ProblemCode`, a severity and the
+  actions that solve it; `DatabaseSessions` names the sessions that block the library's (ARCHITECTURE §16).
 - **`UidGeneratorActor`** — hands out id pools (`PostgresUidGenerator` reads
   `NEXTVAL`/`increment_by` from a sequence; pool size = sequence step).
 
@@ -289,7 +301,9 @@ procedures** (`add_event`, `add_undo_event`, `add_duplication_event`) defined in
   in `info`/`info_type_id` (F64), rows removed after a retention period.
 - **`projections`, `projection_builds`, `projection_build_objects`** (`ProjectionRegistry.scala`, M4) — per
   projection name the active build and the build in progress; per build its version, table suffix,
-  subscriber identity, context versions and position; the tables and sequences each build named.
+  subscriber identity, context versions, position, types, time worked and records skipped; the tables and sequences
+  each build named.
+- **`projection_history`** (1.0.9, O4) — a row per finished build: versions, records, time worked, skipped, bytes.
 - **`projection_<name>`** (`PostgresDocumentStore.scala`) — read models stored as
   `JSONB` with `space_id, id PK, version, document`. Supports dynamically created
   GIN/expression indices over JSON paths. Auto-migrates (adds `space_id`, drops
@@ -306,8 +320,10 @@ procedures** (`add_event`, `add_undo_event`, `add_duplication_event`) defined in
   dispatcher thread, not the actor thread, so they must **not** touch the actor's
   `var`s/mutable maps. Several places use fire-and-forget Futures — check whether
   they close over actor state.
-- **Blocking work** (JDBC) runs on `reactivecqrs.blocking-dispatcher` (`BlockingDispatcher`, F27): owners
-  run on it; other actors run their JDBC in futures on it and get the result back as a message.
+- **Blocking work** (JDBC) runs on three dispatchers (`BlockingDispatcher`, F27, A6): owners and the library's short
+  JDBC on `reactivecqrs.blocking-dispatcher` (32 threads), projections on `projection-dispatcher` (16), builds, drops
+  and online jobs on `build-dispatcher` (8). Other actors run their JDBC in futures there and get the result back as a
+  message. The pool needs a connection per thread, and those of the builds' readers (`PoolCheck` warns).
   Command handlers run on `reactivecqrs.handler-dispatcher` (F127), off the default one. Never touch `context` from a callback.
 - **`sender()` capture**: never call `sender()` inside a `Future`/callback; capture
   it into a val first.
@@ -374,10 +390,11 @@ each area's working notes are in `docs/risk-assessment/`. The second assessment 
 | Process managers | `core/.../saga/*` |
 | Full wiring of a system | `testdomain/.../spec/ReactiveTestDomainSpec.scala` |
 | Replay / rebuild | `core/.../rebuild/*` (M4), `docs/design/M4-rebuild.md` |
+| What an operator is told, and the metrics | `core/.../operations/*`, ARCHITECTURE §14 and §16 |
 | Limits, throttling and failure under load | `docs/SCALING.md`, `docs/perf/load-M5.md` |
 | Purging an organization | `core/.../space/SpacePurge.scala`, ARCHITECTURE §4.7 |
 | Moving an organization between installations | `core/.../space/{SpaceExport,SpaceImport,SpaceFormat}.scala`, ARCHITECTURE §4.8 |
 | Ephemeral aggregates (drafts in memory) | `AggregateCommandBusActor.ephemeral`, `core/.../eventstore/EphemeralEventStoreState.scala`, `AggregateOwner.materialize`, ARCHITECTURE §4.10 |
 | Erasure: the complete rewrite | `core/.../rewrite/HistoryRewriter.scala`, `AggregateOwner.rewriteHistory`, `PostgresEventStoreState.rewriteEverywhere`, ARCHITECTURE §4.9 |
 | How a user uses the library (the user docs) | `docs/book/` (a step-by-step book; how to write for it: `docs/book/STYLE.md`) |
-| The cluster: placement, members, singletons, messages between nodes | `core/.../cluster/*` (`Members`, `Singletons`, `ClusterSerializer`, `MessageSize`), `ARCHITECTURE.md` §13, `docs/design/M5-cluster.md`; multi-node tests on the test kit's `TestCluster` (`testdomain/.../spec/CartCluster.scala`); a deployment: E2 (`examples/.../e2`, `examples/deploy/e2`) |
+| The cluster: placement, members, singletons and their role (A2), messages between nodes | `core/.../cluster/*` (`Members`, `Singletons`, `ClusterSerializer`, `MessageSize`, `SizeEstimate`), `ARCHITECTURE.md` §13, `docs/design/M5-cluster.md`; multi-node tests on the test kit's `TestCluster` (`testdomain/.../spec/CartCluster.scala`); a deployment: E2 (`examples/.../e2`, `examples/deploy/e2`) |

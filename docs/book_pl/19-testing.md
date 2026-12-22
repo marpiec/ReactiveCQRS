@@ -580,14 +580,19 @@ override def afterAll(): Unit = TestCluster.stop(systems)
   `name` nadaje nazwę systemom aktorów.
 - `TestCluster.join(to, 2, appVersion = _ => "2.0.0")` dodaje później węzły w innej wersji, na
   potrzeby aktualizacji kroczących; `TestCluster.stop(systems)` je wyłącza.
+- `TestCluster.crash(system)` kończy węzeł tak, jak robi to zanik prądu: od razu, bez opuszczania klastra
+  i bez przekazywania czegokolwiek. Pozostałe węzły widzą, że jest nieosiągalny, a split brain resolver
+  usuwa go po kilku sekundach. Takie węzły uruchamiaj z `extra = TestCluster.crashable`; innych to
+  wywołanie nie przyjmie. W jednym jest łagodniejsze od prawdziwej awarii: w jednej JVM wątki węzła
+  kończą to, co zaczęły.
 - Konfiguracja każdego węzła to provider klastra na `127.0.0.1` z portem 0, split brain resolver z
   krótkim `stable-after` i ustawienia, dzięki którym kilka węzłów może dzielić jedną JVM
   (`pekko.cluster.jmx.multi-mbeans-in-same-jvm = on`, `pekko.coordinated-shutdown.exit-jvm = off`).
 
 Własny `CartCluster` biblioteki (w źródłach testów modułu testdomain) buduje na każdym z nich
 `TestNode`: magazyny, szynę zdarzeń i szynę poleceń koszyków. Dzięki niemu `ShardedOwnersSpec`,
-`ClusterDeliverySpec`, `LocalOwnersSpec`, `ClusterMessageSizeSpec` i `RollingUpgradeSpec` sprawdzają
-zachowanie opisane w [rozdziale 17](17-cluster.md).
+`ClusterDeliverySpec`, `LocalOwnersSpec`, `ClusterMessageSizeSpec`, `ClusterFaultsSpec` i
+`RollingUpgradeSpec` sprawdzają zachowanie opisane w [rozdziale 17](17-cluster.md).
 
 Jest też tani trik: uruchom wszystkie pozostałe specy na **klastrze z jednego węzła**.
 `TestSystems.newSystem()` tworzy taki klaster, gdy testy działają z

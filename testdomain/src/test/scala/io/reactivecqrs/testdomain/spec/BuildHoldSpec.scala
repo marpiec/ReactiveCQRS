@@ -104,6 +104,7 @@ class BuildHoldSpec extends CommonSpec {
         Then("its build waits, held, and says why, in Builds and in BuildStatus")
         awaitAssert(builds(second.supervisor).heldBy.getOrElse("") must include("events by aggregate and version"), 10.seconds, 100.millis)
         builds(second.supervisor).building.map(_.number) mustBe Some(2)
+        builds(second.supervisor).waitsFor.exists(_.isInstanceOf[BuildWait.Hold]) mustBe true // O1
         val status = second.supervisor.askFor[BuildStatus](GetBuildStatus, 5.seconds)
         (status.phase, status.eventsSent) mustBe (("Waiting", 0L))
         status.heldBy.getOrElse("") must include("aggregates_own_type_idx")

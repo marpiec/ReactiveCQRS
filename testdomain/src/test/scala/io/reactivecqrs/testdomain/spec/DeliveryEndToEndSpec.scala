@@ -72,7 +72,7 @@ class DeliveryEndToEndSpec extends CommonSpec {
 
       When("a new system with the projection adds a fourth event")
       val bus = system.actorOf(Props(new EventsBusActor()))
-      val projection = system.actorOf(Props(new DeliveredCartsProjection(new MemorySubscriptionsState)).withDispatcher(BlockingDispatcher.id))
+      val projection = system.actorOf(Props(new DeliveredCartsProjection(new MemorySubscriptionsState)).withDispatcher(BlockingDispatcher.projections))
       bus ! RegisterSubscribers(Seq(projection))
       val commands = commandBusOn(bus)
       val added = commands.askFor[CustomCommandResponse[_]](AddItem(userId, cartId, AggregateVersion(3), "plum"))
@@ -94,7 +94,7 @@ class DeliveryEndToEndSpec extends CommonSpec {
     Scenario("a projection slower than the commands gets at most its window; the rest is pulled from the owners, every event once") {
       Given("a projection that takes 20 ms per delivery, and a bus with a window of 5 events")
       val bus = system.actorOf(Props(new EventsBusActor(DeliveryOptions(window = 5))))
-      val projection = system.actorOf(Props(new SlowCartsProjection(new MemorySubscriptionsState, 20.millis)).withDispatcher(BlockingDispatcher.id))
+      val projection = system.actorOf(Props(new SlowCartsProjection(new MemorySubscriptionsState, 20.millis)).withDispatcher(BlockingDispatcher.projections))
       bus ! RegisterSubscribers(Seq(projection))
       val commands = commandBusOn(bus)
 

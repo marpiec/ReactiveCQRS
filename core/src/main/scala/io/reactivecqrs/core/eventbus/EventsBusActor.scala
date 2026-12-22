@@ -6,7 +6,7 @@ import org.apache.pekko.actor.{Actor, ActorRef, CoordinatedShutdown, Stash, Stat
 import org.apache.pekko.cluster.Cluster
 import io.reactivecqrs.api._
 import io.reactivecqrs.api.id.AggregateId
-import io.reactivecqrs.core.cluster.{MessageSize, Readiness, Singletons}
+import io.reactivecqrs.core.cluster.{MessageSize, Readiness, Singletons, SizeEstimate}
 import io.reactivecqrs.core.delivery.{RepublishOutbox, RepublishRange}
 import io.reactivecqrs.core.eventbus.EventsBusActor._
 import io.reactivecqrs.core.eventbus.FlowControl.SentKey
@@ -16,7 +16,6 @@ import org.slf4j.Logger
 
 import scala.collection.mutable
 import scala.concurrent.duration._
-import scala.util.Try
 import scala.util.control.NonFatal
 import io.reactivecqrs.core.util.Errors
 
@@ -98,10 +97,36 @@ object EventsBusActor {
   // From subscribers: a delivery of one kind applied (or applied before), a delivery the subscriber gave up on (D20a),
   // or a request to re-publish from a version, for a gap or a retry (D20c).
 
+  /** F365: in place of a delivery too large for a message between nodes: the consecutive versions `from` to `to` of one
+    * aggregate, whose events and state (by `kind`) the subscriber reads from the store of its own node. Projections do;
+    * another actor that subscribes on the bus of another node must handle it too. `oldestAt`: when `from` was stored. */
+  case class DeliveryByReference(aggregateType: AggregateType, aggregateId: AggregateId, from: AggregateVersion, to: AggregateVersion, kind: DeliveryKind,
+                                 startsAtSquash: Boolean = false, oldestAt: Option[Instant] = None)
+
+  object DeliveryByReference {
+    /** The reference in place of a delivery; none for another message, and none for a delivery that removes its aggregate
+      * (small by itself), whose events are not in the store for long. */
+    private[core] def of(message: Any): Option[DeliveryByReference] = message match {
+      case a: AggregateWithType[_] if a.aggregateRoot.isDefined && consecutive(a.events) =>
+        Some(DeliveryByReference(a.aggregateType, a.id, a.events.head, a.events.last, AggregatesDelivery, a.startsAtSquash, a.oldestAt))
+      case e: IdentifiableEvents[_] if stays(e.events) =>
+        Some(DeliveryByReference(e.aggregateType, e.aggregateId, e.events.head.version, e.events.last.version, EventsDelivery, e.startsAtSquash, Some(e.events.head.timestamp)))
+      case ae: AggregateWithTypeAndEvents[_] if stays(ae.events) => // also one whose events leave no state: they are what it brings
+        Some(DeliveryByReference(ae.aggregateType, ae.id, ae.events.head.version, ae.events.last.version, AggregatesWithEventsDelivery, ae.startsAtSquash,
+          Some(ae.events.head.timestamp)))
+      case _ => None
+    }
+    private def stays(events: Seq[EventInfo[_]]): Boolean = consecutive(events.map(_.version)) && !events.exists(_.event.isInstanceOf[PermanentDeleteEvent[_]])
+    private def consecutive(versions: Seq[AggregateVersion]): Boolean = versions.nonEmpty && versions.last.asInt - versions.head.asInt + 1 == versions.size
+  }
+
   /** The subscriber applied these versions (or had applied them before). */
   case class MessageAck(subscriber: ActorRef, aggregateId: AggregateId, versions: Seq[AggregateVersion], kind: DeliveryKind)
   /** The subscriber gave up on these versions, for `error`. */
   case class MessageFailed(subscriber: ActorRef, aggregateId: AggregateId, versions: Seq[AggregateVersion], error: String, kind: DeliveryKind)
+  /** The store has the versions of a `DeliveryByReference` no more (a squash came after it): the subscriber did not apply
+    * them, and asks for what there is instead (`RequestRepublish`). */
+  case class MessageGone(subscriber: ActorRef, aggregateId: AggregateId, versions: Seq[AggregateVersion], kind: DeliveryKind)
   /** The subscriber misses the aggregate's versions from `from` on: the owner re-publishes them to it. */
   case class RequestRepublish(subscriber: ActorRef, aggregateType: AggregateType, aggregateId: AggregateId, from: AggregateVersion)
 
@@ -119,6 +144,15 @@ object EventsBusActor {
   case class Undelivered(aggregateType: AggregateType, aggregateId: AggregateId, version: AggregateVersion, subscriber: String, kind: DeliveryKind, at: Instant)
 
   private case object Tick
+
+  private val InstanceName = ".+-build-[0-9]+-[0-9]+"
+
+  /** The name the host gave a subscriber: of a build's instance, its projection's (`Projections.start`'s `actorName`). */
+  private[core] def nameOf(subscriber: ActorRef): String =
+    Singletons.nameOf(if (subscriber.path.name.matches(InstanceName)) subscriber.path.parent else subscriber.path)
+
+  // In the log the build's number stays in it.
+  private def logName(subscriber: ActorRef): String = Singletons.nameOf(subscriber.path)
 }
 
 /**
@@ -196,7 +230,7 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
   private val toRepublish = mutable.LinkedHashSet[(AggregateType, AggregateId)]()
   private var toRepublishOverflowed = false
   private val MaxToRepublish = 100000
-  private val RepublishedPerTick = 1000
+  private val RepublishedPerTick = 200 // 40 a second, about the poller's own pace: each may start and restore an owner (F299)
 
   private val undelivered = mutable.Queue[Undelivered]()
   private val undeliveredKept = 100
@@ -271,12 +305,12 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
     case _ => stash()
   }
 
-  private def names(subscribers: Set[ActorRef]): String = subscribers.map(_.path.name).toSeq.sorted.mkString(", ")
+  private def names(subscribers: Set[ActorRef]): String = subscribers.map(logName).toSeq.sorted.mkString(", ")
 
   // F255: a registered subscriber that stopped before it answered never subscribed: nothing tells which events it takes, so
   // every event keeps its outbox row until it is removed or the node restarts.
   private def neverSubscribed(subscriber: ActorRef): Unit = {
-    log.error("Subscriber " + subscriber.path.name + " stopped before it answered: it never subscribed. Every event keeps its " +
+    log.error("Subscriber " + logName(subscriber) + " stopped before it answered: it never subscribed. Every event keeps its " +
       "outbox row until it is removed (RemoveSubscriber) or the node restarts")
     unanswered += subscriber
   }
@@ -319,7 +353,7 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
   // F162: a subscriber that cannot answer (a projection's supervisor whose registry is unavailable) is asked again at the
   // next tick, like one whose answer was lost.
   private def failedToAnswer(e: Throwable): Unit =
-    log.warning("Event bus asked " + sender().path.name + " for its subscriptions and got a failure, asks again: " + Errors.describe(e))
+    log.warning("Event bus asked " + logName(sender()) + " for its subscriptions and got a failure, asks again: " + Errors.describe(e))
 
   private def startIfRegistered(): Unit = {
     if (registrationRequested && awaitingRegistration.isEmpty) {
@@ -384,6 +418,7 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
       publish(sender(), aggregateType, aggregateId, events, aggregate, onlyTo, startsAtSquash, sizes)
     case MessageAck(subscriber, aggregateId, versions, kind) => finish(Target(subscriber, kind), aggregateId, versions, failed = None)
     case MessageFailed(subscriber, aggregateId, versions, error, kind) => finish(Target(subscriber, kind), aggregateId, versions, failed = Some(error))
+    case MessageGone(subscriber, aggregateId, versions, kind) => ended(Target(subscriber, kind), aggregateId, versions, incomplete = true)
     case RequestRepublish(subscriber, aggregateType, aggregateId, from) =>
       routeToPublisher(aggregateType, RepublishRange(aggregateId, from, subscriber))
     case Republish(aggregateType, aggregateId) => routeToPublisher(aggregateType, RepublishOutbox(aggregateId))
@@ -391,7 +426,7 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
     case RegisterSubscribers(subscribers) =>
       val late = register(subscribers)
       asking ++= late
-      if (late.nonEmpty) log.warning("Event bus registered " + late.map(_.path.name).toSeq.sorted.mkString(", ") + " after its start: " +
+      if (late.nonEmpty) log.warning("Event bus registered " + late.map(logName).toSeq.sorted.mkString(", ") + " after its start: " +
         "what was published before they answer is not delivered to them. Register every subscriber in the first " +
         "RegisterSubscribers, or start a new projection with Projections.start, which builds it from the stored events")
     case SubscriptionRequests(requests, registeredSubscriber) => answered(registeredSubscriber, requests)
@@ -416,14 +451,15 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
       republishKept()
   }
 
-  // R19: the bus's levels, every tick; each subscriber's aggregates held, 0 for one not behind.
+  // R19: the bus's levels, every tick; each subscriber's aggregates held, 0 for one not behind. F335: a managed
+  // projection's under the projection's name, the instances of its builds together, so a new build adds no series.
   private def sampleLevels(): Unit = {
     val metrics = ReactiveMetrics(context.system).metrics
     metrics.gauge("reactivecqrs.bus.waiting", Map.empty, deliveries.size)
     metrics.gauge("reactivecqrs.bus.held", Map.empty, deliveries.heldSize)
     val behind = flow.status
-    subscriptions.valuesIterator.flatten.map(_.subscriber).toSet.foreach { (subscriber: ActorRef) =>
-      metrics.gauge("reactivecqrs.bus.behind", Map("subscriber" -> subscriber.path.name), behind.get(subscriber).map(_.aggregatesBehind.toLong).getOrElse(0L))
+    subscriptions.valuesIterator.flatten.map(_.subscriber).toSet.groupBy(nameOf).foreach { case (name, subscribers) =>
+      metrics.gauge("reactivecqrs.bus.behind", Map("subscriber" -> name), subscribers.toSeq.flatMap(behind.get).map(_.aggregatesBehind.toLong).sum)
     }
   }
 
@@ -449,10 +485,14 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
     val forEach = live.map(s => s -> events.filter(e => wanted(s, e))).filter(_._2.nonEmpty)
 
     // F222: a message to a subscriber on another node carries its own copy of the state, which its window counts too;
-    // on this node the messages share one.
-    val measured = new Measured(aggregateRoot)
+    // on this node the messages share one. F365: a state too large for a message is not sent, but read there.
+    val measured = new Measured(aggregateRoot, events.indices.collect { case i if i < sizes.size && sizes(i) > 0 => events(i).version.asInt -> sizes(i) }.toMap)
+    def byReference(s: SubscribeRequest): Boolean = s.kind != EventsDelivery && messageSize.onAnotherNode(s.subscriber) &&
+      measured.state > (if (s.kind == AggregatesDelivery) messageSize.limit else messageSize.partBudget)
     def stateBytes(s: SubscribeRequest): Long =
-      if (s.kind != EventsDelivery && aggregateRoot.isDefined && messageSize.onAnotherNode(s.subscriber)) measured.state.toLong else 0L
+      if (s.kind == EventsDelivery || aggregateRoot.isEmpty || !messageSize.onAnotherNode(s.subscriber)) 0L
+      else if (byReference(s)) 1024L
+      else measured.state
 
     // F93: a subscriber takes a live publication while it fits its window, its messages of every kind together; for one
     // whose window is full, it is held. A re-publication to one subscriber (a pull, or a gap it asked for) goes as it is.
@@ -499,14 +539,19 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
       // F128: a message holds consecutive versions only. What a subscription is sent of a re-publication can have holes
       // (versions whose deliveries do not wait for it, as it subscribed after them), and a subscriber applies a message
       // from its first version to its last: it would step over a hole. Apart, the hole is a gap it asks for.
-      consecutive(forSubscription).flatMap(run => partsFor(s, run, measured)).zipWithIndex.foreach { case (part, i) =>
-        s.subscriber ! messageFor(s, aggregateType, aggregateId, part, aggregateRoot, startsHere && i == 0)
+      val referred = byReference(s)
+      consecutive(forSubscription).flatMap(run => if (referred) Seq(run) else partsFor(s, run, measured)).zipWithIndex.foreach { case (part, i) =>
+        val message = messageFor(s, aggregateType, aggregateId, part, aggregateRoot, startsHere && i == 0)
+        s.subscriber ! DeliveryByReference.of(message).filter(_ => referred).fold(message) { reference =>
+          ReactiveMetrics(context.system).metrics.count("reactivecqrs.message.by.reference", Map("class" -> message.getClass.getName), 1L)
+          reference
+        }
         flow.sent(s.subscriber, SentKey(aggregateId, part.head.version.asInt, s.kind), part.size, bytes(part) + stateBytes(s), now)
       }
     }
     onlyTo.foreach(subscriber => flow.republished(subscriber, aggregateId, events.last.version.asInt))
     eventsLogger.filter(_.isDebugEnabled).foreach(_.debug("EventBus publishing " + aggregateId.asLong + ": " + events.map(_.version.asInt).mkString(",") +
-      " to " + sends.map(_._1.subscriber.path.name).mkString(", ") + (if (holds.isEmpty) "" else "; held for " + holds.map(_._1.subscriber.path.name).mkString(", "))))
+      " to " + sends.map(s => logName(s._1.subscriber)).mkString(", ") + (if (holds.isEmpty) "" else "; held for " + holds.map(h => logName(h._1.subscriber)).mkString(", "))))
 
     completeAll(finished)
   }
@@ -522,18 +567,17 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
       if (runs.nonEmpty && runs.last.last.version.asInt + 1 == event.version.asInt) runs.init :+ (runs.last :+ event) else runs :+ Vector(event)
     }
 
-  /** The sizes of one publication's events and state, each measured once, and only when a subscriber on another node
-    * takes several events; what cannot be measured counts as nothing, and Artery fails it as before. */
-  private final class Measured(aggregateRoot: Option[Any]) {
-    private lazy val events = mutable.HashMap[Int, Int]()
-    def event(e: EventInfo[Any]): Int = events.getOrElseUpdate(e.version.asInt, sizeOf(e))
-    lazy val state: Int = aggregateRoot.map(root => sizeOf(root.asInstanceOf[AnyRef])).getOrElse(0)
-    private def sizeOf(value: AnyRef): Int = Try(messageSize.of(value)).getOrElse(0)
+  /** The sizes of one publication's events, by their `stored` sizes, and of its state, for subscribers on another node.
+    * F331: estimated, not serialized, as this actor's only thread sends every delivery of the node, and the state no
+    * further than the limit; the cluster serializer sends by reference what is over the limit after all (F365). */
+  private final class Measured(aggregateRoot: Option[Any], stored: Map[Int, Int]) {
+    def event(e: EventInfo[Any]): Long = 128L + stored.get(e.version.asInt).fold(SizeEstimate.likely(e.event, messageSize.limit))(_.toLong)
+    lazy val state: Long = aggregateRoot.fold(0L)(SizeEstimate.likely(_, messageSize.limit))
   }
 
   // F121: a subscriber on another node takes several events in parts whose events, and the state that comes with them,
-  // stay within half of what a message between nodes may carry. One event, or the state alone, goes as it is: if even
-  // that is too large, the cluster serializer fails it at the subscriber, and this node logs it.
+  // stay within half of what a message between nodes may carry. One event goes as it is: if even that is too large, the
+  // cluster serializer sends a reference to it instead (F365).
   private def partsFor(s: SubscribeRequest, events: Seq[EventInfo[Any]], measured: Measured): Seq[Seq[EventInfo[Any]]] =
     if (events.size < 2 || s.kind == AggregatesDelivery || !messageSize.onAnotherNode(s.subscriber)) Seq(events)
     else {
@@ -557,7 +601,8 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
   private def messageFor(s: SubscribeRequest, aggregateType: AggregateType, aggregateId: AggregateId, events: Seq[EventInfo[Any]],
                          aggregateRoot: Option[Any], startsAtSquash: Boolean): AnyRef = s match {
     case _: SubscribeForEvents => IdentifiableEvents(aggregateType, aggregateId, events, startsAtSquash)
-    case _: SubscribeForAggregates => AggregateWithType(aggregateType, aggregateId, events.last.version, events.map(_.version), aggregateRoot, startsAtSquash)
+    case _: SubscribeForAggregates => AggregateWithType(aggregateType, aggregateId, events.last.version, events.map(_.version), aggregateRoot, startsAtSquash,
+      oldestAt = Some(events.head.timestamp))
     case _: SubscribeForAggregatesWithEvents => AggregateWithTypeAndEvents(aggregateType, aggregateId, aggregateRoot, events, startsAtSquash)
   }
 
@@ -567,11 +612,15 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
     else if (!failureLogged.contains(target -> aggregateId)) {
       failureLogged += target -> aggregateId
       if (failureLogged.size > MaxFailuresRemembered) failureLogged -= failureLogged.head
-      failed.foreach(error => log.warning("Subscriber " + target.subscriber.path.name + " failed on aggregate " + aggregateId.asLong +
+      failed.foreach(error => log.warning("Subscriber " + logName(target.subscriber) + " failed on aggregate " + aggregateId.asLong +
         " versions " + versions.map(_.asInt).mkString(",") + ": " + error))
     }
+    ended(target, aggregateId, versions, incomplete = false)
+  }
+
+  private def ended(target: Target, aggregateId: AggregateId, versions: Seq[AggregateVersion], incomplete: Boolean): Unit = {
     versions.headOption.foreach(first => flow.answered(target.subscriber, SentKey(aggregateId, first.asInt, target.kind)))
-    narrow(versions.map(EventKey(aggregateId, _)).flatMap(key => deliveries.get(key).map(key -> _)), _ == target, incomplete = false)
+    narrow(versions.map(EventKey(aggregateId, _)).flatMap(key => deliveries.get(key).map(key -> _)), _ == target, incomplete)
     pull(target.subscriber)
   }
 
@@ -595,7 +644,7 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
         log.info("Subscriber " + subscriber.path + " stopped as the node shuts down; its events stay in the outbox")
       else if (askedAgain.nonEmpty)
         log.info("Subscriber " + subscriber.path + " stopped; its events stay in the outbox until " +
-          askedAgain.map(_.path.name).mkString(", ") + " answers with its replacement")
+          askedAgain.map(logName).mkString(", ") + " answers with its replacement")
       else log.error("Subscriber " + subscriber.path + " stopped; its events stay in the outbox until the next start")
       stopped += subscriber
       flow.remove(subscriber)
@@ -630,14 +679,14 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
       val ended = expired.flatMap { case (key, delivery) => (delivery.awaiting ++ delivery.held).toSeq.map(target => (key, delivery, target)) }
       ended.take(options.stallLinesPerTick).foreach { case (key, delivery, target) =>
         log.error((if (delivery.held.contains(target)) "Held for a full window" else "Undelivered") + " after " + options.deadline + ": " +
-          delivery.aggregateType.simpleName + " " + key.aggregateId.asLong + " version " + key.version.asInt + " to " + target.subscriber.path.name +
+          delivery.aggregateType.simpleName + " " + key.aggregateId.asLong + " version " + key.version.asInt + " to " + logName(target.subscriber) +
           " (" + target.kind + "); it stays in the outbox until it is published again")
       }
       if (ended.size > options.stallLinesPerTick) {
         log.error(s"${ended.size - options.stallLinesPerTick} more deliveries ended undelivered after ${options.deadline}")
       }
       ended.foreach { case (key, delivery, target) =>
-        undelivered.enqueue(Undelivered(delivery.aggregateType, key.aggregateId, key.version, target.subscriber.path.name, target.kind, Instant.now))
+        undelivered.enqueue(Undelivered(delivery.aggregateType, key.aggregateId, key.version, nameOf(target.subscriber), target.kind, Instant.now))
       }
       while (undelivered.size > undeliveredKept) undelivered.dequeue()
       narrow(expired, _ => true, incomplete = true)
@@ -649,7 +698,7 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
     deliveries.lastSentBy(now - stallAfter).zipWithIndex.foreach { case ((key, delivery), index) =>
         if (index < options.stallLinesPerTick) {
           log.warning("Delivery waits for " + options.stallAfter + ": " + delivery.aggregateType.simpleName + " " + key.aggregateId.asLong +
-            " version " + key.version.asInt + " to " + delivery.awaiting.map(t => t.subscriber.path.name + " (" + t.kind + ")").mkString(", "))
+            " version " + key.version.asInt + " to " + delivery.awaiting.map(t => logName(t.subscriber) + " (" + t.kind + ")").mkString(", "))
         }
         deliveries.put(key, delivery.copy(stallLogged = true))
       }
@@ -658,12 +707,12 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
       val stalled = deliveries.values.filter(d => d.awaiting.nonEmpty && now - d.lastSent >= stallAfter).toSeq
       if (stalled.nonEmpty) {
         log.warning(s"${stalled.size} deliveries wait longer than ${options.stallAfter}, by subscriber: " +
-          stalled.flatMap(_.awaiting).groupBy(_.subscriber.path.name).map { case (name, waits) => name + " " + waits.size }.mkString(", "))
+          stalled.flatMap(_.awaiting).groupBy(t => logName(t.subscriber)).map { case (name, waits) => name + " " + waits.size }.mkString(", "))
       }
       val behind = flow.status.filter(_._2.aggregatesBehind > 0)
       if (behind.nonEmpty) {
         log.warning("Subscribers with events held beyond their window (F93), as events in flight / bytes in flight / aggregates held: " +
-          behind.map { case (s, f) => s.path.name + " " + f.events + " / " + f.bytes + " / " + f.aggregatesBehind }.mkString(", "))
+          behind.map { case (s, f) => logName(s) + " " + f.events + " / " + f.bytes + " / " + f.aggregatesBehind }.mkString(", "))
       }
     }
   }
@@ -684,6 +733,6 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
     completeAll(finished)
   }
 
-  private def status: DeliveryStatus = DeliveryStatus(deliveries.size, undelivered.toList, stopped.toSeq.map(_.path.name).sorted,
-    deliveries.heldSize, flow.status.collect { case (s, f) if f.aggregatesBehind > 0 => s.path.name -> f.aggregatesBehind })
+  private def status: DeliveryStatus = DeliveryStatus(deliveries.size, undelivered.toList, stopped.toSeq.map(nameOf).distinct.sorted,
+    deliveries.heldSize, flow.status.toSeq.collect { case (s, f) if f.aggregatesBehind > 0 => nameOf(s) -> f.aggregatesBehind }.groupMapReduce(_._1)(_._2)(_ + _))
 }

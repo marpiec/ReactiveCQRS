@@ -56,7 +56,7 @@ class MetadataSpec extends CommonSpec {
   /** A system with one metadata-recording projection. */
   private class Fixture {
     val eventBus: ActorRef = system.actorOf(Props(new EventsBusActor()))
-    val projection: ActorRef = system.actorOf(Props(new CartsMetadataProjection(new MemorySubscriptionsState)).withDispatcher(BlockingDispatcher.id))
+    val projection: ActorRef = system.actorOf(Props(new CartsMetadataProjection(new MemorySubscriptionsState)).withDispatcher(BlockingDispatcher.projections))
     eventBus ! RegisterSubscribers(Seq(projection))
     val commandBus: ActorRef = system.actorOf(AggregateCommandBusActor(new ShoppingCartAggregateContext, uidGenerator, eventStore, responses, eventBus))
 

@@ -17,8 +17,8 @@ import scala.collection.mutable
   * the aggregates behind and `maxPulls`; the payloads of held events stay in the store. A message not answered by the
   * deadline still counts (it may well be in the mailbox) until the subscriber answers one sent after it: a mailbox
   * keeps the order of one sender's messages, so it has passed it then (F221). With nothing in flight, one message goes
-  * all the same, so lost messages cannot keep the window shut: a subscriber that answers nothing gets one message a
-  * deadline, not a window. Not thread-safe: part of the bus's state.
+  * all the same, a live publication or a pull (F298), so lost messages cannot keep the window shut: a subscriber that
+  * answers nothing gets one message a deadline, not a window. Not thread-safe: part of the bus's state.
   */
 final class FlowControl[S](window: Int, windowBytes: Long, maxPulls: Int, pullTimeoutNanos: Long, deadlineNanos: Long) {
 
@@ -33,6 +33,7 @@ final class FlowControl[S](window: Int, windowBytes: Long, maxPulls: Int, pullTi
     var pullingBytes = 0L
     def idle: Boolean = sent.isEmpty && presumed.isEmpty && behind.isEmpty && pulling.isEmpty
     def fits(moreEvents: Long, moreBytes: Long): Boolean = events + moreEvents <= window && bytes + moreBytes <= windowBytes
+    def halfFree: Boolean = events <= window / 2 && bytes <= windowBytes / 2
   }
 
   private val subscribers = mutable.HashMap[S, Subscriber]()
@@ -93,12 +94,13 @@ final class FlowControl[S](window: Int, windowBytes: Long, maxPulls: Int, pullTi
 
   /** The aggregates to pull for `subscriber` now, oldest held first, each marked as pulled: none while its events in
     * flight are above half the window; then as many as fit the window, each counted as a part of at most `maxPartEvents`
-    * and `maxPartBytes`, and at most `maxPulls` at once. */
+    * and `maxPartBytes`, and at most `maxPulls` at once. When only messages past the deadline fill it, one (F298). */
   def pulls(subscriber: S, maxPartEvents: Int, maxPartBytes: Long, now: Long): Seq[Pull] = subscribers.get(subscriber) match {
-    case Some(s) if s.behind.nonEmpty && s.events <= window / 2 && s.bytes <= windowBytes / 2 =>
+    case Some(s) if s.behind.nonEmpty && (s.halfFree || s.sent.isEmpty && s.pulling.isEmpty) =>
+      val atMost = if (s.halfFree) maxPulls else 1
       val taken = Vector.newBuilder[Pull]
       val oldest = s.behind.iterator
-      while (oldest.hasNext && s.pulling.size < maxPulls && s.fits(s.pullingEvents, s.pullingBytes)) {
+      while (oldest.hasNext && s.pulling.size < atMost && (atMost == 1 || s.fits(s.pullingEvents, s.pullingBytes))) {
         val (aggregateId, behind) = oldest.next()
         val held = behind.upTo - behind.from + 1
         val events = math.min(held, maxPartEvents)

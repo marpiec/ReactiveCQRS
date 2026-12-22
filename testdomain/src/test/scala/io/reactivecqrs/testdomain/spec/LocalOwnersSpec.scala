@@ -23,9 +23,19 @@ import scala.util.{Failure, Success, Try}
 case class AddItemSeeingName(userId: UserId, aggregateId: AggregateId, expectedVersion: AggregateVersion, name: String)
   extends Command[ShoppingCart, CustomCommandResponse[_]]
 
+/** Holds the handler of the item "held" until it is opened. */
+object HeldHandler {
+  val entered = new java.util.concurrent.CountDownLatch(1)
+  val opened = new java.util.concurrent.CountDownLatch(1)
+}
+
 /** The carts of every node, with a command whose answer shows the state it ran on. */
 class LocalCartContext extends ShoppingCartAggregateContext {
   override def commandHandlers = cart => {
+    case c: AddItemConcurrently if c.name == "held" =>
+      HeldHandler.entered.countDown()
+      HeldHandler.opened.await(20, java.util.concurrent.TimeUnit.SECONDS)
+      super.commandHandlers(cart)(c)
     case c: AddItemSeeingName => CommandSuccess(ItemAdded(c.name), cart.name)
     case other => super.commandHandlers(cart)(other)
   }
@@ -143,6 +153,20 @@ class LocalOwnersSpec extends AnyFeatureSpec with Matchers with GivenWhenThen wi
         addItem(nodeA, cart, i, "item " + i) mustBe SuccessResponse(cart, AggregateVersion(i + 1))
         cartOn(nodeB, cart).aggregateRoot.get.items.map(_.name).last mustBe "item " + i
       }
+      restores.timed("reactivecqrs.restore") mustBe empty
+    }
+
+    Scenario("F290 an owner whose write lost to another node's catches up by the new events, without a restore") {
+      val cart = sharedCart("contended")
+      val restores = new RecordingMetrics
+      ReactiveMetrics(nodeB.system).use(restores)
+      val held = nodeB.carts ? AddItemConcurrently(UserId(1), cart, "held")
+      HeldHandler.entered.await(10, java.util.concurrent.TimeUnit.SECONDS) mustBe true
+      addItem(nodeA, cart, 1, "first") mustBe SuccessResponse(cart, AggregateVersion(2))
+      HeldHandler.opened.countDown()
+
+      Await.result(held, 20.seconds) mustBe SuccessResponse(cart, AggregateVersion(3))
+      cartOn(nodeB, cart).aggregateRoot.get.items.map(_.name) mustBe Vector("first", "held")
       restores.timed("reactivecqrs.restore") mustBe empty
     }
 

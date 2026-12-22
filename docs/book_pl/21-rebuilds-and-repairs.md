@@ -20,9 +20,10 @@ Wyobraź sobie plac budowy z biurem budowy. Biuro przechowuje plany: który budy
 rośnie po sąsiedzku i jak daleko posunęły się prace. Kierownik budowy co rano czyta plany i decyduje,
 co robić tego dnia.
 
-**Rejestr** to biuro budowy: dwie małe tabele, dla każdej projekcji jej aktywna budowa i budowa w
+**Rejestr** to biuro budowy: kilka małych tabel, dla każdej projekcji jej aktywna budowa i budowa w
 toku, a dla każdej budowy jej numer, wersja, przyrostek tabel, nazwa subskrybenta, wersje kontekstów,
-z którymi ją zrobiono, i zapisana pozycja. **Nadzorca** to kierownik budowy. Za każdym razem, gdy
+z którymi ją zrobiono, i zapisana pozycja. Wiersz o każdej ukończonej budowie zostaje tam także
+wtedy, gdy jej tabel już nie ma (`registry.history(name)`), dopóki nie wycofasz projekcji z użytku. **Nadzorca** to kierownik budowy. Za każdym razem, gdy
 startuje (startuje aplikacja albo nadzorca przenosi się na inny węzeł klastra), czyta rejestr i
 decyduje:
 
@@ -59,7 +60,7 @@ Budowa, na którą przyszła pora, nie zawsze rusza od razu. Prosi o swoją kole
 (*build slots*): naraz działa najwyżej `buildsAtOnce` budów (dwie), pozostałe czekają w kolejności, w
 jakiej prosiły. Przy wstrzymaniu (`holdBuilds`, [rozdział 10](10-rebuilding-projections.md)) żadna
 budowa nie dostaje miejsca, dopóki wstrzymanie się nie skończy. W czasie czekania `GetBuildStatus`
-odpowiada fazą `Waiting`, a gdy trzyma ją wstrzymanie, `heldBy` mówi dlaczego.
+odpowiada fazą `Waiting`, a `GetBuilds` mówi, na co budowa czeka: `waitsFor` to `Turn` albo `Hold(why)`.
 
 Czekająca budowa nie próżnuje: jest już zapisana do szyny zdarzeń i potwierdza każde dostarczenie, nie
 nanosząc go. To bezpieczne, bo główny przebieg i tak przeczyta te zdarzenia z magazynu. Długie czekanie
@@ -100,8 +101,13 @@ Przełączenie to aktualizacja jednego wiersza: od tej chwili zapytania trafiaj�
 - stara budowa odłącza się od szyny zdarzeń każdego węzła, przekazuje swoje subskrypcje push nowej
   budowie ([rozdział 11](11-subscribable-projections.md)), odpowiada na swoje odłożone zapytania `None`
   i się zatrzymuje;
-- jej tabele i sekwencje zostają usunięte, jej wersje subskrypcji skasowane (partiami po 10 000), a jej
-  zapisy o awariach i zapisy o agregatach, których nie umiała odtworzyć, usunięte.
+- jej wersje subskrypcji zostają skasowane (partiami po 10 000), jej zapisy o awariach i zapisy
+  o agregatach, których nie umiała odtworzyć, usunięte, a na koniec znikają jej tabele i sekwencje.
+
+Ten ostatni krok działa w tle, na osobnym wątku, więc zapytania nigdy na niego nie czekają, choćby wierszy
+było bardzo dużo. Nieudane usunięcie jest ponawiane co 10 minut (`dropRetryAfter`), przerwane zatrzymaniem
+kończy się przy następnym starcie, a `GetBuilds` wymienia tabele, które wciąż tam są, z powodem i
+zajmowanym miejscem na dysku (`notDropped`).
 
 Budowa usuwa tylko tabele, które zapisała. Tabele nazwane od magazynów projekcji, których nie zapisała
 żadna budowa, to pozostałości: po budowie, o której rejestr zapomniał (`projection_notes_v2_b3`, po
@@ -118,7 +124,7 @@ do tej projekcji:
 Pozostałości bez takiego dowodu zostają, a ostrzeżenie je wymienia: usuń je ręcznie, jeśli nie należą
 do kogoś innego. Nazwa, którą zapisała jakakolwiek budowa dowolnej projekcji, nigdy nie jest ruszana,
 podobnie jak tabele samej biblioteki. Każde usunięcie czeka na blokadę swojej tabeli najwyżej
-2 sekundy; to, którego nie udało się wykonać, jest ponawiane przy następnym starcie. Żeby zobaczyć, co
+2 sekundy; to, którego nie udało się wykonać, jest ponawiane co 10 minut. Żeby zobaczyć, co
 projekcja by usunęła, zapytaj rejestr: `registry.orphans("cart-names")` tylko czyta.
 `ProjectionsSettings(..., dropOrphans = false)` wyłącza sprzątanie; pozostałości są wtedy tylko
 wymieniane w ostrzeżeniu przy każdym starcie.
@@ -140,7 +146,7 @@ Budowa jest zrobiona tak, żeby dało się ją przerwać. Oto, co robi każde pr
 | aplikacja się zatrzymuje albo węzeł odchodzi i nadzorca się przenosi | następny nadzorca czyta zapisaną pozycję i kontynuuje główny przebieg od niej; porcje, które były w locie, są nanoszone jeszcze raz, co wersje subskrypcji czynią nieszkodliwym |
 | budowniczy zawodzi (magazynu przez chwilę nie da się czytać) | czyta stronę jeszcze raz po `retryAfter` (5 s); budowniczy, który całkiem się zatrzyma, zostaje uruchomiony ponownie po `restartAfter` (10 s), od zapisanej pozycji |
 | zatrzymuje się instancja budowy (nie da się utworzyć jej magazynów) | aktywna budowa dalej obsługuje zapytania; nowa instancja budowy rusza po `restartAfter` |
-| baza danych nie działa | partie są ponawiane bez liczenia ich jako awarii; nic nie zostaje zapisane na konto twoich listenerów |
+| baza danych nie działa | partie są ponawiane bez liczenia ich jako awarii; nic nie zostaje zapisane na konto twoich listenerów, chyba że baza odmawia temu samemu agregatowi przez godzinę (`databaseGiveUpAfter`, [rozdział 9](09-projection-failures.md)) |
 | wdrażasz nowszą wersję w trakcie budowy | budowa zrobiona w połowie zostaje porzucona i usunięta; buduje się nowsza wersja |
 | wracasz do starszego kodu w trakcie budowy | nowa budowa zostaje porzucona; aktywna budowa nadrabia to, co ją ominęło, uzgadniając każdy agregat swoich typów |
 
@@ -163,7 +169,8 @@ Listener, który rzuca wyjątek na jakimś agregacie, jest ponawiany przez mniej
 jak przy dostarczeniach na żywo ([rozdział 9](09-projection-failures.md)); potem awaria zostaje
 zapisana pod subskrybentem budowy, a budowa idzie dalej z pozostałymi agregatami. Gdy nadrobi
 zaległości z awariami, nie przełącza się: nadzorca zapisuje w logu „caught up with N failed
-subscriptions” i sprawdza ponownie co 30 sekund.
+subscriptions”, odpowiada na `GetBuilds` `waitsFor = Some(FailedRecords(...))` i sprawdza ponownie co 30
+sekund.
 
 Co robisz: patrzysz (`ToBuildInProgress(GetProjectionStatus)`), poprawiasz listener, wdrażasz,
 ponawiasz (`ToBuildInProgress(RetryAllFailedSubscriptions)`); albo, dla agregatu, którego dokumenty
@@ -302,31 +309,58 @@ większej liczby, w miejscu, gdy projekcja obsługuje zapytania. Przy błędzie,
 Mała projekcja przebudowuje się w kilka sekund i nie potrzebuje planu. Przy magazynie z dziesiątkami
 milionów zdarzeń warto najpierw wszystko przemyśleć.
 
-1. **Oszacuj czas.** Na mierzonej maszynie budowa nanosiła około 5 800 zdarzeń na sekundę (projekcja
+1. **Zapytaj, co będzie budowane.** Nowe wydanie powie ci to, zanim je wdrożysz, z małego programu
+   uruchomionego obok działającego systemu: `UpdatePlan.read` tylko czyta bazę danych, także tę z 0.12.
+
+   ```scala
+   import io.reactivecqrs.core.rebuild.{ProjectionCode, UpdatePlan}
+
+   // The projections as the new release starts them, and the contexts it gives to ProjectionsSettings
+   val plan = UpdatePlan.read(Seq(ProjectionCode("e10-cart-names", 2), ProjectionCode("e10-orders", 5)),
+     contexts.map(c => c.aggregateType.typeName -> c.version).toMap)
+
+   plan.foreach { build =>
+     println(build.name + ": " + build.reason + ", " + build.records.getOrElse("?") + " aggregates, " +
+       build.estimate.fold("no earlier build to estimate from")(time => "about " + time.toMinutes + " minutes"))
+   }
+   ```
+
+   Dostajesz listę projekcji, które ten kod by zbudował, każdą z powodem (`First`, `OtherVersion`,
+   `ChangedContexts` albo `Unfinished`, gdy budowa ruszy dalej od miejsca przerwania), z liczbą agregatów do
+   przeczytania i z miejscem na dysku, które zajmuje zastępowany model odczytu (`bytes`): nowy potrzebuje
+   obok niego mniej więcej tyle samo. Startująca projekcja decyduje według tych samych reguł, więc plan i
+   aktualizacja są zgodne. Dla bazy danych z 0.12 podaj w każdym `ProjectionCode` także pełną nazwę klasy
+   projekcji (`legacySubscriber`): pod nią 0.12 zapisywało jej wersje. Host, który sam uzupełnia te wersje przed pierwszym
+   uruchomieniem, bo wie więcej, niż zapisało 0.12, podaje je jako trzeci argument, `recorded`: wtedy plan
+   widzi to, co zobaczy uruchomienie.
+2. **Oszacuj czas.** `estimate` opiera się na ostatniej budowie tej projekcji u ciebie: na jej czasie na
+   agregat, z tabeli `projection_history`, pomnożonym przez obecną liczbę agregatów. To oszacowanie, a nie
+   obietnica. Gdy wcześniejszej budowy nie ma, przyjmij wynik z mierzonej maszyny: budowa nanosiła około
+   5 800 zdarzeń na sekundę (projekcja
    oparta na zdarzeniach, dokument zapisywany przy każdym zdarzeniu; `docs/perf/d96-after.md`,
    27/10/2026); `docs/SCALING.md` szacuje około 4,8 godziny na 100 milionów zdarzeń. Projekcja tylko na stanach
-   czyta stany końcowe, po jednym na agregat, i ma o wiele mniej pracy. Zmierz na kopii produkcji:
-   decydują twoje zdarzenia, twoje listenery i twoja baza danych.
-2. **Najpierw przygotuj magazyn.** Na zaktualizowanej instalacji uruchom zadania online i wstrzymaj
+   czyta stany końcowe, po jednym na agregat, i ma o wiele mniej pracy. Możesz też zmierzyć na kopii
+   produkcji: decydują twoje zdarzenia, twoje listenery i twoja baza danych.
+3. **Najpierw przygotuj magazyn.** Na zaktualizowanej instalacji uruchom zadania online i wstrzymaj
    budowy, dopóki się nie skończą (`OnlineJobs.start` i `BuildHold.untilStoreReady`, rozdział 18). Bez
    ich indeksów każda strona, którą czyta budowa, jest wolna.
-3. **Poszukaj danych, które nie będą pasować**, na kopii, z nowym kodem: `StoredDataCheck` i
+4. **Poszukaj danych, które nie będą pasować**, na kopii, z nowym kodem: `StoredDataCheck` i
    `RestoreCheck`. Każdy agregat z ich list zatrzyma budowę, dopóki o nim nie zdecydujesz.
-4. **Wybierz, co robi stara budowa**: `ServeLive`, jeśli nowy kod umie pracować na starych dokumentach,
+5. **Wybierz, co robi stara budowa**: `ServeLive`, jeśli nowy kod umie pracować na starych dokumentach,
    `ServeStale`, jeśli nie (rozdział 10). Przy `ServeStale` stara budowa podaje zamrożone dane przez
    całą budowę, łącznie ze wstrzymaniem.
-5. **Uważaj na obciążenie.** Każda trwająca budowa czyta magazyn i zapisuje własne tabele; naraz
+6. **Uważaj na obciążenie.** Każda trwająca budowa czyta magazyn i zapisuje własne tabele; naraz
    działają dwie. Podnoś wersje kilku dużych projekcji w jednym wydaniu tylko wtedy, gdy baza danych to
    udźwignie, albo obniż `buildsAtOnce` do 1.
-6. **Obserwuj, jak idzie.** `GetBuilds` (`building`, `caughtUp`, `heldBy`), `GetBuildStatus` (faza,
-   pozycja, wysłane zdarzenia, nieczytelne), `ToBuildInProgress(GetProjectionStatus)` (awarie),
+7. **Obserwuj, jak idzie.** `GetBuilds` (`building`, `caughtUp`, `waitsFor`), `GetBuildStatus` (faza,
+   `aggregatesRead` z `aggregatesTotal`, `retrying`, nieczytelne), `ToBuildInProgress(GetProjectionStatus)` (awarie),
    wskaźnik `reactivecqrs.builds.held` i `eventStore.restoreFailures()`.
-7. **Wiedz, co zrobisz z awarią**, zanim się zdarzy: kto decyduje między poprawką kodu, pominięciem a
+8. **Wiedz, co zrobisz z awarią**, zanim się zdarzy: kto decyduje między poprawką kodu, pominięciem a
    usunięciem, i jak szybko.
 
 > **Wskazówka:** gdy budowa trwa, aktywna budowa jak zwykle obsługuje zapytania. Długa budowa kosztuje
 > czas i obciążenie bazy danych, nie przestój. To, co może ją wykoleić, prawie zawsze tkwi w danych,
-> dlatego kroki 3 i 7 przychodzą przed wdrożeniem.
+> dlatego kroki 4 i 8 przychodzą przed wdrożeniem.
 
 ## Co już umiesz
 
@@ -340,6 +374,7 @@ milionów zdarzeń warto najpierw wszystko przemyśleć.
 - Biblioteka nigdy sama nie naprawia zapisanych danych: `StoredDataCheck`, `RestoreCheck`,
   `restoreFailures()` i uzupełnienia je znajdują; ty poprawiasz kod, pomijasz agregat w budowie albo
   usuwasz.
+- `UpdatePlan.read` mówi przed wdrożeniem, co zostanie zbudowane i ile mniej więcej to u ciebie potrwa.
 - Przebudowę na dużym magazynie się planuje: magazyn przygotowany, złe dane znalezione na kopii,
   obciążenie i decyzje ustalone przed wdrożeniem.
 

@@ -78,8 +78,8 @@ class ReactiveTestDomainSpec extends CommonSpec {
     }
 
 
-    val shoppingCartsListProjectionEventsBased = system.actorOf(Props(new ShoppingCartsListProjectionEventsBased(subscriptionsState, shoppingCartCommandBus, storeA)).withDispatcher(BlockingDispatcher.id), "ShoppingCartsListProjectionEventsBased")
-    val shoppingCartsListProjectionAggregatesBased = system.actorOf(Props(new ShoppingCartsListProjectionAggregatesBased(subscriptionsState, storeB)).withDispatcher(BlockingDispatcher.id), "ShoppingCartsListProjectionAggregatesBased")
+    val shoppingCartsListProjectionEventsBased = system.actorOf(Props(new ShoppingCartsListProjectionEventsBased(subscriptionsState, shoppingCartCommandBus, storeA)).withDispatcher(BlockingDispatcher.projections), "ShoppingCartsListProjectionEventsBased")
+    val shoppingCartsListProjectionAggregatesBased = system.actorOf(Props(new ShoppingCartsListProjectionAggregatesBased(subscriptionsState, storeB)).withDispatcher(BlockingDispatcher.projections), "ShoppingCartsListProjectionAggregatesBased")
 
     eventBusActor ! EventsBusActor.RegisterSubscribers(List(shoppingCartsListProjectionEventsBased, shoppingCartsListProjectionAggregatesBased))
 

@@ -145,10 +145,72 @@ class ProjectionRegistrySpec extends AnyFeatureSpec with Matchers {
       }
       def exists(objectName: String) = DB.readOnly(implicit s => sql"SELECT to_regclass($objectName) IS NOT NULL".map(_.boolean(1)).single().get)
 
+      an[IllegalStateException] must be thrownBy postgres.drop(name, build.number) // it is being built
+      Seq("projection_" + store, own, sequence).map(exists) mustBe Seq(true, true, true)
+      postgres.abandon(name, build.number)
       postgres.drop(name, build.number)
 
       Seq("projection_" + store, own, sequence).map(exists) mustBe Seq(false, false, false)
       postgres.projection(name).flatMap(_.building) mustBe None
+    }
+
+    Scenario("O4 a plan reads a database without the registry, and a registry without the later columns") {
+      val name = newName()
+      postgres.startBuild(name, 1, Map("Note" -> 1))
+      postgres.switch(name, 1)
+      val tables = Seq("projections", "projection_builds", "projection_history")
+      def plan = UpdatePlan.read(Seq(ProjectionCode(name, 1, "com.example.Unknown")), Map("Note" -> 2)).map(_.reason)
+      def run(statement: String) = DB.autoCommit(implicit s => SQL(statement).execute.apply())
+      tables.foreach(t => run(s"ALTER TABLE $t RENAME TO ${t}_away"))
+      try plan mustBe Seq(BuildReason.First) finally tables.foreach(t => run(s"ALTER TABLE ${t}_away RENAME TO $t"))
+
+      val later = Seq("types", "worked_ms", "skipped")
+      later.foreach(c => run(s"ALTER TABLE projection_builds RENAME COLUMN $c TO ${c}_away"))
+      try plan mustBe Seq(BuildReason.ChangedContexts(Seq("Note"), certain = false))
+      finally later.foreach(c => run(s"ALTER TABLE projection_builds RENAME COLUMN ${c}_away TO $c"))
+    }
+
+    Scenario("F372 a plan reads a database of 0.12, which has the read models' subscriptions and no registry") {
+      val names = new io.reactivecqrs.core.types.PostgresTypesNamesState().initSchema()
+      new io.reactivecqrs.core.projection.PostgresSubscriptionsState(names).initSchema()
+      val subscriber = "com.example.OldNotes" + System.nanoTime()
+      val id = names.typeIdByClassName(subscriber)
+      DB.autoCommit { implicit s =>
+        sql"""INSERT INTO subscriptions (id, subscriber_type_id, subscription_type, aggregate_id, aggregate_version)
+             | VALUES (nextval('subscriptions_seq'), $id, 1, 1, 1)""".stripMargin.update()
+        sql"CREATE TABLE IF NOT EXISTS components_versions (component_name VARCHAR(255) NOT NULL, component_type SMALLINT NOT NULL, component_version INT NOT NULL)".execute()
+        sql"INSERT INTO components_versions VALUES ($subscriber, 2, 7)".update()
+      }
+      val tables = Seq("projections", "projection_builds", "projection_history", "projection_build_objects")
+      tables.foreach(t => DB.autoCommit(implicit s => SQL(s"ALTER TABLE $t RENAME TO ${t}_away").execute.apply()))
+      try UpdatePlan.read(Seq(ProjectionCode(subscriber, 8, subscriber)), Map("Note" -> 1)).map(p => (p.reason, p.bytes)) mustBe Seq((BuildReason.OtherVersion(7), 0L))
+      finally tables.foreach(t => DB.autoCommit(implicit s => SQL(s"ALTER TABLE ${t}_away RENAME TO $t").execute.apply()))
+    }
+
+    Scenario("F374 a build's drop that waits for a lock holds up no other change of the projection's record") {
+      val (name, table) = (newName(), "registry_kept_v1")
+      postgres.startBuild(name, 1, Map.empty)
+      postgres.recordObject(name, 1, table, sequence = false)
+      postgres.switch(name, 1)
+      postgres.startBuild(name, 2, Map.empty)
+      postgres.switch(name, 2)
+      DB.autoCommit(implicit s => SQL("CREATE TABLE " + table + " (id int)").execute.apply())
+      val reader = ConnectionPool.borrow()
+      reader.setAutoCommit(false)
+      try {
+        reader.createStatement().executeQuery("SELECT count(*) FROM " + table)
+        val dropped = scala.concurrent.Future(scala.util.Try(postgres.drop(name, 1)))(scala.concurrent.ExecutionContext.global)
+        Thread.sleep(500) // it waits for the reader, for 2 s
+        val start = System.nanoTime()
+        postgres.setPendingTarget(name, Some("aggregate:1"))
+        (System.nanoTime() - start) / 1000000 must be < 1000L
+        scala.concurrent.Await.result(dropped, scala.concurrent.duration.Duration(10, "seconds")).isFailure mustBe true
+      } finally {
+        reader.rollback()
+        reader.close()
+      }
+      postgres.drop(name, 1)
+      an[IllegalStateException] must be thrownBy postgres.drop(name, 2) // it serves
     }
 
     Scenario("reads what 0.12 recorded of projections and aggregates") {

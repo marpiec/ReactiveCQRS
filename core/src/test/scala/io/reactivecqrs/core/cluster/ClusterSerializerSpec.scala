@@ -16,6 +16,7 @@ import scala.util.Failure
 case class OldShape(id: Int, name: String, dropped: List[String])
 case class NewShape(id: Int, name: String, added: Option[Int], counted: Long, withDefault: String = "given")
 case class ChangedShape(id: String, name: String)
+case class OldShapeNamed(name: String) extends io.reactivecqrs.api.Event[OldShape]
 // 1.0.1-RC1's shapes of the messages 1.0.1-RC2 added a field to (CR-2).
 case class BuildStatusOfRc1(phase: String, position: Long, eventsSent: Long, gapsFilled: Long, handedOver: Long, unreadable: Long)
 // 1.0.2's shape of the build status, which 1.0.3 added the timings to (CR-8).
@@ -189,6 +190,25 @@ class ClusterSerializerSpec extends AnyFeatureSpec with Matchers with BeforeAndA
       }
       val fitting = OldShape(1, "x" * 1000, Nil)
       serializer.fromBinary(serializer.toBinary(fitting), classOf[OldShape].getName) mustBe fitting
+    }
+
+    Scenario("F365 a delivery larger than the limit is read on the receiving node as a reference to its versions") {
+      import io.reactivecqrs.api._
+      import io.reactivecqrs.api.id.{AggregateId, UserId}
+      import io.reactivecqrs.core.eventbus.EventsBusActor.{AggregatesDelivery, AggregatesWithEventsDelivery, DeliveryByReference, EventsDelivery}
+      val serializer = new ClusterSerializer(smallFrame)
+      val (oldShape, at) = (AggregateType.of[OldShape], java.time.Instant.now)
+      def sent(message: AnyRef): Any = serializer.fromBinary(serializer.toBinary(message), "")
+      def event(version: Int, size: Int) = EventInfo[OldShape](AggregateVersion(version), OldShapeNamed("x" * size), UserId(1), at)
+      val large = Some(OldShape(1, "x" * 100000, Nil))
+      sent(AggregateWithType(oldShape, AggregateId(7), AggregateVersion(5), Seq(4, 5).map(AggregateVersion(_)), large, oldestAt = Some(at))) mustBe
+        DeliveryByReference(oldShape, AggregateId(7), AggregateVersion(4), AggregateVersion(5), AggregatesDelivery, oldestAt = Some(at))
+      sent(IdentifiableEvents(oldShape, AggregateId(7), Seq(event(4, 100000)), startsAtSquash = true)) mustBe
+        DeliveryByReference(oldShape, AggregateId(7), AggregateVersion(4), AggregateVersion(4), EventsDelivery, startsAtSquash = true, Some(at))
+      sent(AggregateWithTypeAndEvents(oldShape, AggregateId(7), large, Seq(event(4, 1), event(5, 1)))) mustBe
+        DeliveryByReference(oldShape, AggregateId(7), AggregateVersion(4), AggregateVersion(5), AggregatesWithEventsDelivery, oldestAt = Some(at))
+      val fits = IdentifiableEvents(oldShape, AggregateId(7), Vector(event(4, 100)))
+      sent(fits) mustBe fits
     }
 
     Scenario("the failure keeps its class when it is sent on") {

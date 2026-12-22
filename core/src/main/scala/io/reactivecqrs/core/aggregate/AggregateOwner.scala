@@ -181,6 +181,15 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
   private var rerunning: Option[Long] = None
   private var runningContended = false
   private var restoreFailure: Option[AggregateRestoreFailedException] = None
+  // F290: a write whose outcome is not known, with the store out of reach after it: the state may be behind it.
+  private var maybeBehind = false
+  // F382: until when such a write may still be stored after a look-up that did not find it: PostgreSQL may finish a commit
+  // whose connection was lost.
+  private var undecidedUntil = Option.empty[Long]
+  private def undecided: Boolean = {
+    if (undecidedUntil.exists(_ - System.nanoTime() <= 0)) undecidedUntil = None
+    undecidedUntil.isDefined
+  }
 
   private case class HandlerFinished(commandId: CommandId, result: Try[CustomCommandResult[Any]])
   private case class CommandTimedOut(commandId: CommandId)
@@ -234,7 +243,7 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
     * the command bus to stop it after `failedRestoreRetryAfter`, so a later request restores in a new owner (D11). */
   private def restore(): Option[AggregateRestoreFailedException] = {
     val started = System.nanoTime()
-    Try(contained(restorer.restore(aggregateId))) match {
+    Try(restorer.restore(aggregateId)) match {
       case Success(restored) =>
         metrics.metrics.time("reactivecqrs.restore", typeTag + ("from" -> (if (restored.fromSnapshot.isDefined) "snapshot" else "events")),
           System.nanoTime() - started)
@@ -357,16 +366,19 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
   // current (the state, a version asked for, a re-publication, a squash), the owner compares the stored version and
   // history generation with its own, one key lookup, and catches up when they differ: by the events after its version
   // when only they are new (F214), else by a restore. A sharded owner is the aggregate's only one, and so is the owner on
-  // a node that is alone: they ask only when told a newer version exists (`always`, F213). A lookup that fails fails
-  // the request asking, and the state stays (F231).
+  // a node that is alone: they ask only when told a newer version exists (`always`, F213), and after a write whose
+  // outcome is not known (F290). A lookup that fails fails the request asking, and the state stays (F231).
   private def caughtUp(always: Boolean = false): Option[AggregateRestoreFailedException] =
-    if (!always && (sharded || members.alone)) None
+    if (!always && !maybeBehind && (sharded || members.alone)) None
     else Try(eventStore.storedVersion(aggregateId).getOrElse((AggregateVersion.ZERO, 0))) match {
       case Failure(e) =>
         log.warning("Reading the stored version of aggregate " + aggregateId.asLong + " of type " + aggregateType.simpleName + " failed: " + Errors.describe(e))
         Some(new AggregateRestoreFailedException(aggregateId, aggregateType, Errors.redacted(e)))
-      case Success(stored) if stored == ((version, generation)) => None
+      case Success(stored) if stored == ((version, generation)) =>
+        maybeBehind = undecided
+        None
       case Success((storedVersion, storedGeneration)) =>
+        maybeBehind = undecided // it catches up now, or fails and stops
         // The same generation: no undo, rewrite or state-changing squash since (a plain squash event gives the state
         // it replaces, so applying it on the owner's state is right).
         val incremental = if (storedGeneration != generation || storedVersion <= version || version == AggregateVersion.ZERO) None
@@ -487,7 +499,7 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
     val rewritten = rewrittenClasses(envelope.command).map(classes => restorer.eventsOfClasses(aggregateId, classes))
     Future {
       val current = state.fold(missing => throw new IllegalStateException(missing), identity)
-      val result = contained {
+      val result = Errors.contained {
         rewritten match {
           case Some(events) => rewriteHistoryCommandHandlers(events, current)(envelope.command)
           case None => envelope.command match {
@@ -559,8 +571,10 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
       case Right(newRoot) =>
         val response = successResponse(version.incrementBy(events.size), info)
         val metadata = metadataOf(envelope.command)
-        val outcome = Try {
+        var connected = false
+        val outcome = Try(Errors.contained { // F395: an event nested too deep to be written
           eventStore.localTx { implicit session =>
+            connected = true
             // F195: both refuse when the stored history changed since the state the handler saw, on another node too. A
             // rewrite checks and locks the aggregate first, and raises the generation itself: its events are not checked again.
             if (rewritten.nonEmpty) eventStore.overwriteEvents(aggregateId, rewritten, Some((command.baseVersion, command.baseGeneration)))
@@ -573,7 +587,7 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
             if (stored.nonEmpty) outboxWriter.foreach(_.write(aggregateId, stored.last.version, stored))
             (stored, persisted.map(_.size))
           }
-        }
+        })
         outcome match {
           case Success((published, sizes)) =>
             metrics.metrics.count("reactivecqrs.events.stored", typeTag, published.size)
@@ -589,6 +603,10 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
             } else {
               root = newRoot
               version = published.last.version
+              // The store took it at this owner's version, so nothing was stored without it, and a write whose outcome was
+              // not known, of the same version, can be stored no more.
+              undecidedUntil = None
+              maybeBehind = false
               publish(published, sizes)
               snapshotIfDue(command.baseVersion)
             }
@@ -600,19 +618,24 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
               case None => finishWithError(envelope, new IllegalStateException("Idempotency key taken but no stored response found"))
             }
           case Failure(e) if movedOnWithoutThisOwner(e) =>
-            // The store moved on without this owner (another writer): reload, so a retry sees the real state (F19).
+            // The store moved on without this owner (another writer): it catches up, so a retry sees the real state
+            // (F19), by the new events when only they are new (F290).
             log.info("Aggregate " + aggregateId.asLong + " moved on without its owner: " + Errors.message(e))
-            restore() match {
+            maybeBehind = true // until it caught up: a look-up that fails must not leave the old state for the current one (F378)
+            caughtUp(always = true) match {
               case None => conflict(command, AggregateConcurrentModificationError(aggregateId, aggregateType, command.baseVersion, version))
               case Some(failure) => pendingFailed(envelope.commandId, failure)
             }
-          case Failure(e) if Errors.transient(e) =>
+          case Failure(e) if Errors.transient(e) && connected =>
             // F253: the connection failed around the commit, so whether the events are stored is not known: the caller is
-            // told so, not "nothing stored", and the state is read again (the outbox publishes what was stored).
+            // told so, not "nothing stored", and the owner catches up with the store, now or before it next answers (the
+            // outbox publishes what was stored). A command that got no connection stored nothing (F290).
             val error = commandHandlingError(envelope)
             log.error(e, "Persisting the events of " + envelope.command.getClass.getSimpleName + " lost the database; whether they are stored " +
               "is not known, errorId: [" + error.errorId + "]")
-            restore()
+            maybeBehind = true
+            undecidedUntil = Some(System.nanoTime() + commandTimeout.toNanos)
+            caughtUp()
             finish(envelope.commandId, error)
           case Failure(e) =>
             // F265: a rewrite may come without new events.
@@ -635,12 +658,6 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
     case _ => false
   }
 
-  // F250: a handler or a restore that overflows its stack (deep recursion, deeply nested JSON) fails its command or its
-  // restore, as other errors do: a fatal error would end the JVM, and a stored event could then end every node that reads it.
-  private def contained[T](work: => T): T = try work catch {
-    case e: StackOverflowError => throw new IllegalStateException("The stack overflowed", e)
-  }
-
   private def nextRoot(userId: UserId, timestamp: Instant, events: Seq[Event[AGGREGATE_ROOT]], readAfterCommit: Boolean): Either[(Exception, Event[AGGREGATE_ROOT]), AGGREGATE_ROOT] = {
     if (events.exists(_.isInstanceOf[DuplicationEvent[_]])) {
       Right(root) // a duplicate has no state of its own before its first event; it is read after the commit
@@ -649,7 +666,7 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
         // F148: restores skip undo events, and the state after an undo is read from the store, so handlers need none.
         case (Right(state), _: UndoEvent[_]) => Right(state)
         case (Right(state), event) =>
-          try Right(contained(eventHandlers(userId, timestamp, state)(event))) catch {
+          try Right(Errors.contained(eventHandlers(userId, timestamp, state)(event))) catch {
             case e: Exception => Left((e, event))
           }
         case (failed, _) => failed
@@ -889,12 +906,12 @@ class AggregateOwner[AGGREGATE_ROOT](settings: OwnerSettings[AGGREGATE_ROOT], id
     val (events, envelopes) = (historyChanges(request.change), metadataChanges(request.change))
     def alter(event: Event[AGGREGATE_ROOT], metadata: Option[EventMetadata]): (Event[AGGREGATE_ROOT], Option[EventMetadata]) =
       (events.applyOrElse(event, identity[Event[AGGREGATE_ROOT]]), metadata.map(m => envelopes.applyOrElse(m, identity[EventMetadata])))
-    Try(eventStore.localTx { implicit session =>
+    Try(Errors.contained(eventStore.localTx { implicit session =>
       eventStore.rewriteEverywhere[AGGREGATE_ROOT](aggregateId, request.userId, request.change, alter).map { count =>
         outboxWriter.foreach(_.rewrite(aggregateId, request.change)) // the host's rows, in the same transaction
         count
       }
-    }) match {
+    })) match {
       case Success(Right(count)) =>
         val changed = count.events + count.archived > 0
         if (changed) log.info("Aggregate " + aggregateId.asLong + " of type " + aggregateType.simpleName + " rewritten by " + request.change.getClass.getSimpleName +

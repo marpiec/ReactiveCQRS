@@ -8,15 +8,18 @@ kolejne kroki.
 
 ---
 
-## Najpierw trzy miejsca, w które warto zajrzeć
+## Najpierw cztery miejsca, w które warto zajrzeć
 
-1. **Log.** `CommandHandlingError` i `EventHandlingError` niosą `errorId`, losowy ciąg 16 liter
+1. **Lista problemów.** Jeśli twoje węzły uruchamiają `Operations`, zapytaj dowolny z nich przez
+   `GetProblems`: odpowie za cały system, co jest teraz nie tak, od kiedy i co można z tym zrobić
+   ([rozdział 18](18-production.md)).
+2. **Log.** `CommandHandlingError` i `EventHandlingError` niosą `errorId`, losowy ciąg 16 liter
    i cyfr. Wyszukaj go w logu: linia, w której występuje, podaje przyczynę razem z wyjątkiem.
-2. **Komunikaty o statusie.** Każda część biblioteki odpowiada na pytanie o swój status: szyna
+3. **Komunikaty o statusie.** Każda część biblioteki odpowiada na pytanie o swój status: szyna
    zdarzeń (`GetDeliveryStatus`), poller outboxu (`GetOutboxStatus`), każda projekcja
    (`GetProjectionStatus`), nadzorca każdej projekcji zarządzanej (`GetBuilds`) i scheduler squasha
    (`GetSquashStatus`). [Dodatek B](appendix-b-cheat-sheet.md) pokazuje, co odpowiada każde z nich.
-3. **Metryki.** Gdy wywołasz `ReactiveMetrics(system).use(...)`, zobaczysz wyniki i czasy poleceń,
+4. **Metryki.** Gdy wywołasz `ReactiveMetrics(system).use(...)`, zobaczysz wyniki i czasy poleceń,
    poziom outboxu, czekające i wstrzymane dostarczenia oraz awarie projekcji
    ([rozdział 18](18-production.md)).
 
@@ -126,9 +129,10 @@ nie, to biblioteka odrzuciła polecenie, zanim je wykonała:
 | ... `RewriteChangesClassException` | Przepisanie historii próbowało zmienić klasę zdarzenia ([rozdział 15](15-rewriting-history.md)). |
 | ... błąd dotyczący tabeli `commands_responses` | Polecenie idempotentne, a na starcie nie wywołano `PostgresCommandResponseState.initSchema()`. |
 
-**Co zrobić:** napraw to, co wskazuje log. Przy błędach połączenia daj puli JDBC co najmniej tyle
-połączeń, ile wątków ma `reactivecqrs.blocking-dispatcher` (domyślnie 32), i ustaw `max_connections`
-w PostgreSQL tak, żeby starczyło na pule wszystkich węzłów.
+**Co zrobić:** napraw to, co wskazuje log. Przy błędach połączenia daj puli JDBC po jednym
+połączeniu na każdy wątek, który może go potrzebować (64 przy domyślnych dispatcherach,
+[rozdział 18](18-production.md)), i ustaw `max_connections` w PostgreSQL tak, żeby starczyło na pule
+wszystkich węzłów.
 
 ### Polecenie odpowiada `CommandRejected`
 
@@ -256,12 +260,13 @@ Wyślij projekcji `GetProjectionStatus`, szynie `GetDeliveryStatus`, a potem:
 | Agregat jest w `ProjectionStatus.failures` | Listener zawiódł na nim i się poddał | [Subskrypcja nie powiodła się](#subskrypcja-nie-powiodła-się) |
 | Agregat jest w `retrying` | Listener zawodzi i jest ponawiany, przez mniej więcej dwie minuty | Przeczytaj w logu ostrzeżenie „Projection ... failed on ...” |
 | Agregat jest w `waitingForGap` | Projekcji brakuje wersji i poprosiła o nie właściciela | Zwykle rozwiązuje się samo; po 10 minutach staje się nieudaną subskrypcją. Sprawdź, czy właściciel potrafi odtworzyć agregat |
+| Agregat jest w `waitingForDatabase` | Baza danych odmawia pracy projekcji; `databaseFailure` mówi dlaczego | Napraw bazę danych. Próby same powtarzają się co 30 sekund; po godzinie (`databaseGiveUpAfter`) stają się nieudaną subskrypcją |
 | `DeliveryStatus.stopped` wymienia projekcję | Aktor projekcji się zatrzymał; jego zdarzenia czekają w outboxie | Znajdź przyczynę w logu. Niezarządzana: zrestartuj węzeł. Zarządzana: nadzorca uruchomi ją ponownie po 10 sekundach |
 | `DeliveryStatus.behind` ją wymienia | Jest wolniejsza niż zapisy; szyna wstrzymuje to, co nie mieści się w jej oknie | Pozwól jej nadrobić zaległości; jeśli jest daleko w tyle, przebuduj ją ([rozdział 10](10-rebuilding-projections.md)); dbaj, żeby listenery były tanie |
 | Zupełnie nic | Nie jest zarejestrowana w szynie albo szyna nie wystartowała | [Szyna zdarzeń niczego nie publikuje](#szyna-zdarzeń-niczego-nie-publikuje) |
-| Projekcja zarządzana podaje stare dane, a `GetBuilds` pokazuje budowę w toku | Uruchomiono ją z `ServeStale` | Tak ma być: przełączy się, gdy nowa budowa nadrobi zaległości |
+| Projekcja zarządzana podaje stare dane, a `GetBuilds` pokazuje budowę w toku | Uruchomiono ją z `ServeStale` | Tak ma być: przełączy się, gdy nowa budowa nadrobi zaległości. Jeśli tego nie robi, `waitsFor` w tej samej odpowiedzi mówi, na co budowa czeka ([rozdział 10](10-rebuilding-projections.md)) |
 
-> **Wskazówka:** projekcja utworzona bez `.withDispatcher(BlockingDispatcher.id)` mówi o tym na
+> **Wskazówka:** projekcja utworzona bez `.withDispatcher(BlockingDispatcher.projections)` mówi o tym na
 > starcie: „Projection ... runs its listener transactions on the default dispatcher”. Napraw to
 > najpierw: to spowalnia także wszystko inne na domyślnym dispatcherze.
 
@@ -304,7 +309,7 @@ val status = Await.result((cartsList ? GetProjectionStatus).mapTo[ProjectionStat
 status.failures.foreach { f =>
   println(f.aggregateType.simpleName + " " + f.aggregateId.asLong + " stuck at version " + f.version.asInt + ": " + f.error)
 }
-// ShoppingCart 43 stuck at version 1: PSQLException: ERROR: duplicate key value violates unique constraint ...
+// ShoppingCart 43 stuck at version 1: org.postgresql.util.PSQLException: SQLState 23505, constraint projection_unique_carts_idx_1, ...
 ```
 
 a po wdrożeniu poprawki:
@@ -341,7 +346,8 @@ w rodzaju „Delivery waits for 1 minute: ...”. `GetOutboxStatus` wymienia je 
   command bus registered for ..., cannot re-publish”, bo szynę poleceń tego typu zbudowano z inną
   szyną zdarzeń niż ta, której używa poller.
 - **Subskrybent daleko w tyle:** to, czego jeszcze nie przyjął, czeka na swoją kolej w magazynie.
-- **W klastrze:** zdarzenie albo stan za duży, by dotrzeć do węzła subskrybenta.
+- **W klastrze:** duże zdarzenie albo stan, którego węzeł subskrybenta nie umie odczytać; zob.
+  [niżej](#messagetoolargeexception-w-klastrze).
 
 I jedna przyczyna bez żadnego śladu w logu: **nie utworzono `OutboxPollerActor`.** Wtedy zdarzenia,
 których pierwsze dostarczenie się nie zakończyło (awaria, restart, subskrybent, który akurat nie
@@ -627,8 +633,12 @@ pekko.actor.serialization-bindings { "java.io.Serializable" = reactivecqrs }
 **Co widzisz:** ask od razu kończy się błędem `MessageTooLargeException`: „A ... of ... bytes is too
 large to be sent between nodes; the limit is ... bytes”. Węzeł wysyłający zapisuje w logu klasę
 i rozmiar, najwyżej raz na klasę co 10 sekund. Polecenie typu `Sharded` dostaje zamiast tego
-`FailureResponse`. Dostarczenie za duże dla projekcji na innym węźle zostawia ją w tyle dla tego
-agregatu, dopóki po 10 minutach luka nie stanie się nieudaną subskrypcją.
+`FailureResponse`.
+
+Dostarczenie do projekcji nie kończy się w ten sposób: za duże idzie przez referencję, a węzeł projekcji
+czyta je z magazynu zdarzeń. Jeśli ten węzeł nie zna typu agregatu, subskrypcja kończy się błędem „The
+delivery was too large to be sent from its node, and this node has no command bus of ..., nor its context
+in ProjectionsSettings.contexts”: dodaj tam kontekst typu i ponów subskrypcję.
 
 **Dlaczego:** komunikat między węzłami musi zmieścić się w ramce Pekko, domyślnie 256 KiB; limit
 biblioteki jest o 8 KiB mniejszy i wynosi 248 KiB. Na jednym węźle nic nie jest serializowane, więc
@@ -656,7 +666,6 @@ problem pojawia się tylko w klastrze.
 - Włącz migawki dla długowiecznych agregatów; zaplanuj `SquashPolicy.keep` przed pierwszym squashem.
 - Nigdy nie zmieniaj nazwy ani kształtu klasy zapisanego zdarzenia: dodaj obok niej `V2`.
 - Przed każdą aktualizacją uruchom `StoredDataCheck` na kopii produkcji.
-- Obserwuj `GetProjectionStatus`, `GetDeliveryStatus`, `GetOutboxStatus` i metryki, a na „Undelivered”
-  i „gave up” w logu ustaw alerty.
+- Obserwuj `GetProblems` i metryki, a na „Undelivered” i „gave up” w logu ustaw alerty.
 
 To koniec książki. Do [spisu treści](README.md) wracaj, kiedy tylko go potrzebujesz.

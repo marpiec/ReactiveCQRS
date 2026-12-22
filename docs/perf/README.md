@@ -31,6 +31,8 @@ by default; the baselines run the first seven); `jsonNames` runs only when liste
 (`sbt "bench/run jsonnames-M6 scenarios=jsonNames"`, about 30 minutes), and so does `restoreThreads`, a
 final-state build on 1, 2, 4 and 8 threads over `rebuildAggregates` counters of `rebuildEventsPerAggregate` events
 (CR-8, `sbt "bench/run restore-threads-1.0.3 scenarios=restoreThreads rebuildAggregates=10000 rebuildEventsPerAggregate=50"`).
+`sustained-1.0.9.md` is ten minutes at a fixed rate with three projections, queries and a rebuild, four times, with and without
+the table settings of S1 (`bench/runMain io.reactivecqrs.bench.Sustained`, a program of its own).
 `d96-before.md` (1.0.4, commit order) and `d96-after.md` (D96, a type at a time, each aggregate whole) run
 `scenarios=rebuild,restoreThreads` with the same sizes, the same night, to compare the two builders.
 `d97.md` repeats them with D97 (an aggregate read once, or a part at a time); its projections take events or states, not both, so

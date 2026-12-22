@@ -41,7 +41,7 @@ class MetricsSpec extends CommonSpec {
     Scenario("commands, stored events, restores, a projection's work and the bus's levels are measured") {
       Given("a system with a projection, whose host set its metrics")
       val bus = system.actorOf(Props(new EventsBusActor(DeliveryOptions(tickInterval = 100.millis))))
-      val projection = system.actorOf(Props(new DeliveredCartsProjection(new MemorySubscriptionsState)).withDispatcher(BlockingDispatcher.id))
+      val projection = system.actorOf(Props(new DeliveredCartsProjection(new MemorySubscriptionsState)).withDispatcher(BlockingDispatcher.projections))
       bus ! RegisterSubscribers(Seq(projection))
       val commands = system.actorOf(AggregateCommandBusActor(new ShoppingCartAggregateContext, uidGenerator, eventStore, responses, bus))
       val cart = AggregateId(TestIds.aggregate())
@@ -66,6 +66,14 @@ class MetricsSpec extends CommonSpec {
       awaitAssert(recording.counted("reactivecqrs.projection.applied", Map("projection" -> "DeliveredCartsProjection")) mustBe 2, 10.seconds, 100.millis)
       awaitAssert(recording.gauged("reactivecqrs.bus.waiting") mustBe Seq(0L), 10.seconds, 100.millis)
       awaitAssert(recording.gauged("reactivecqrs.bus.behind", Map("subscriber" -> projection.path.name)) mustBe Seq(0L), 10.seconds, 100.millis)
+
+      And("how old the events were when it applied them, how long its messages wait, and its queries")
+      val ofProjection = Map("projection" -> "DeliveredCartsProjection")
+      recording.timed("reactivecqrs.projection.age", ofProjection).size must be >= 1
+      recording.timed("reactivecqrs.projection.age", ofProjection).foreach(_ must be < 30.seconds.toNanos)
+      projection.askFor[Map[AggregateId, Any]](GetDeliveredCarts)
+      awaitAssert(recording.timed("reactivecqrs.projection.query", ofProjection).size mustBe 1, 3.seconds) // measured once it is answered
+      awaitAssert(recording.timed("reactivecqrs.projection.mailbox", ofProjection).size must be >= 1, 10.seconds, 200.millis)
 
       And("a restore, by where it read the aggregate from")
       val restoresBefore = recording.timed("reactivecqrs.restore", Map("type" -> "ShoppingCart", "from" -> "events")).size

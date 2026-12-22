@@ -25,18 +25,18 @@ import scalikejdbc.{ConnectionPool, ConnectionPoolSettings}
 
 ConnectionPool.singleton("jdbc:postgresql://db.internal:5432/shop?tcpKeepAlive=true&socketTimeout=600&logServerErrorDetail=false",
   "shop", sys.env("SHOP_DB_PASSWORD"),
-  ConnectionPoolSettings(initialSize = 8, maxSize = 40, connectionTimeoutMillis = 5000L, validationQuery = "SELECT 1"))
+  ConnectionPoolSettings(initialSize = 8, maxSize = 64, connectionTimeoutMillis = 5000L, validationQuery = "SELECT 1"))
 ```
 
-Ustaw pulę **co najmniej tak dużą jak dispatcher blokujący** (domyślnie 32 wątki, krok 4): każdy
-właściciel i każde wywołanie bazy danych w bibliotece działa na tym dispatcherze i każde może trzymać
-połączenie. Benchmarki biblioteki używają 40. Pamiętaj też, że `max_connections` w PostgreSQL musi
-wystarczyć na pule *wszystkich* twoich węzłów.
+Daj puli **po jednym połączeniu na każdy wątek, który może go potrzebować**. Domyślnie to 32 wątki
+dispatchera blokującego, 16 wątków dispatchera projekcji i 8 wątków dispatchera budów (krok 4) oraz 8
+kolejnych, które czytają agregaty podczas przebudowy projekcji (`buildsAtOnce` × `restoreThreads`): razem
+64. Pamiętaj też, że `max_connections` w PostgreSQL musi wystarczyć na pule *wszystkich* twoich węzłów.
 
 > **Ostrzeżenie:** ScalikeJDBC domyślnie tworzy pulę 8 połączeń i czeka na wolne połączenie 5 sekund.
 > Pod obciążeniem praca, która czeka dłużej, kończy się błędem, a nadawca polecenia dostaje
-> `EventHandlingError`. Węzeł, którego pula jest mniejsza niż jego dispatcher blokujący, zapisuje przy
-> starcie ostrzeżenie w logu.
+> `EventHandlingError`. Węzeł, którego pula jest mniejsza niż ta suma, zapisuje przy starcie, raz,
+> ostrzeżenie w logu: „The JDBC pool has 40 connections, and 64 threads may each want one: ...”.
 
 Reszta tego kodu chroni przed bazą danych, która przestaje odpowiadać: po przełączeniu awaryjnym
 połączenie może czekać na odpowiedź, która nigdy nie przyjdzie, i na zawsze trzymać wątek biblioteki.
@@ -113,28 +113,38 @@ wybierasz identyfikatory (`chosenAggregateId`, [rozdział 5](05-command-flavors.
 
 ### 4. Dobierz rozmiar dispatcherów
 
-Biblioteka ma dwie własne pule wątków, zdefiniowane w jej `reference.conf`:
+Biblioteka ma cztery własne pule wątków, zdefiniowane w jej `reference.conf`. Każdy rodzaj pracy ma
+własne wątki, jak pasy na autostradzie: powolny raport ani długa przebudowa nigdy nie stoi przed poleceniem.
 
 | Dispatcher | Co na nim działa | Domyślnie |
 |---|---|---|
-| `reactivecqrs.blocking-dispatcher` | właściciele agregatów i cała praca biblioteki z bazą danych | 32 wątki |
+| `reactivecqrs.blocking-dispatcher` | właściciele agregatów i krótka praca biblioteki z bazą danych; czekają na nią polecenia | 32 wątki |
+| `reactivecqrs.projection-dispatcher` | projekcje: nanoszenie zdarzeń i odpowiadanie na zapytania, w danej chwili jeden wątek na projekcję | 16 wątków |
+| `reactivecqrs.build-dispatcher` | budowy projekcji, usuwanie zastąpionych tabel i zadania online (krok 7) | 8 wątków |
 | `reactivecqrs.handler-dispatcher` | twoje handlery poleceń | 32 wątki |
 
 Nadpisz je w swoim `application.conf`:
 
 ```hocon
 reactivecqrs {
-  blocking-dispatcher.thread-pool-executor.fixed-pool-size = 40   # near the JDBC pool
-  handler-dispatcher.thread-pool-executor.fixed-pool-size = 64    # handlers that wait for I/O
+  # one JDBC connection for each thread of these three
+  blocking-dispatcher.thread-pool-executor.fixed-pool-size = 40
+  projection-dispatcher.thread-pool-executor.fixed-pool-size = 24
+  build-dispatcher.thread-pool-executor.fixed-pool-size = 8
+  # threads without a connection, for handlers that wait for I/O
+  handler-dispatcher.thread-pool-executor.fixed-pool-size = 64
 }
 ```
 
-Dispatcher blokujący ustaw na rozmiar zbliżony do puli JDBC. Dispatcherowi handlerów daj więcej
+Wartości domyślne to punkt wyjścia, dobrany szacunkowo, a nie na podstawie pomiaru; o tym, kiedy je
+zmienić, mówią metryki opisane niżej. Dispatcherowi projekcji daj więcej wątków, gdy wiele projekcji
+pracuje naraz, a puli JDBC o tyle samo więcej połączeń. Dispatcherowi handlerów daj więcej
 wątków, gdy twoje handlery czekają (na inną usługę, na plik), a mniej więcej tyle, ile masz rdzeni, gdy
 liczą.
 
-Projekcje też pracują z bazą danych, więc twórz je na dispatcherze blokującym:
-`Props(...).withDispatcher(BlockingDispatcher.id)` (`io.reactivecqrs.core.util.BlockingDispatcher`).
+Projekcja uruchomiona przez `Projections.start` sama działa na dispatcherze projekcji. Tej, którą
+tworzysz samodzielnie, trzeba to powiedzieć:
+`Props(...).withDispatcher(BlockingDispatcher.projections)` (`io.reactivecqrs.core.util.BlockingDispatcher`).
 Projekcja pozostawiona na domyślnym dispatcherze zapisuje przy starcie ostrzeżenie w logu.
 
 ### 5. Uruchom jeden poller outboxu i jeden scheduler squasha
@@ -160,7 +170,7 @@ val squashScheduler = Singletons.start(system, "squashScheduler",
   potwierdził. Pierwszy raz przegląda outbox po 10 sekundach, potem co 30 sekund; o ponowną publikację
   prosi po 3 i po 6 minutach czekania zdarzenia, po 10 minutach zgłasza je jako „niedostarczone”, a
   potem próbuje ponownie co 30 minut. Zdarzenia, które zostały sprzed restartu, wychodzą przy pierwszym
-  przeglądzie.
+  przeglądzie, a zapisane przed utratą węzła klastra przy najbliższym ([rozdział 17](17-cluster.md)).
 - **Scheduler squasha** zwija historię agregatów tych kontekstów, które mają regułę automatycznego
   squasha (`SquashPolicy.automatic`, [rozdział 14](14-squash.md)); `SquashTarget.of` odrzuca kontekst
   bez takiej reguły. Pierwszy raz rusza po minucie, potem co godzinę, najwyżej 100 agregatów każdego
@@ -348,14 +358,27 @@ co dostajesz:
 | `reactivecqrs.restore` | czas | `type`, `from` | właściciel odczytał swój agregat, z migawki (`snapshot`) albo ze zdarzeń (`events`) |
 | `reactivecqrs.bus.waiting` | wskaźnik | | dostarczenia szyny w toku |
 | `reactivecqrs.bus.held` | wskaźnik | | dostarczenia wstrzymane dla subskrybentów, którzy zostają w tyle |
-| `reactivecqrs.bus.behind` | wskaźnik | `subscriber` | agregaty wstrzymane dla każdego subskrybenta; 0, gdy nadąża |
+| `reactivecqrs.bus.behind` | wskaźnik | `subscriber` | agregaty wstrzymane dla każdego subskrybenta; 0, gdy nadąża. Tag to nazwa, pod którą go uruchomiono; budowy projekcji zarządzanej liczą się razem |
 | `reactivecqrs.projection.applied` | licznik | `projection` | wersje zastosowane przez projekcję |
+| `reactivecqrs.projection.age` | czas | `projection` | ile czasu miało najstarsze zdarzenie partii, gdy ją naniesiono: o ile model odczytu jest w tyle |
+| `reactivecqrs.projection.query` | czas | `projection` | jak długo zapytanie zajmowało wątek projekcji |
+| `reactivecqrs.projection.mailbox` | czas | `projection` | jak długo komunikat czeka w skrzynce projekcji; dużo, gdy ma ona za dużo pracy |
+| `reactivecqrs.projection.transaction` | czas | `projection`, `work` | ile trwała transakcja partii, dla budowy (`build`) albo na żywo (`live`) |
+| `reactivecqrs.projection.batches` | licznik | `projection`, `work` | zatwierdzone partie |
+| `reactivecqrs.projection.fallbacks` | licznik | `projection` | partie, które razem się nie udały i zostały naniesione po jednym agregacie |
+| `reactivecqrs.projection.retries` | licznik | `projection`, `cause` | partie ponawiane z powodu listenera (`listener`) albo bazy danych (`database`) |
 | `reactivecqrs.projection.failed` | licznik | `projection` | agregaty, przy których projekcja się poddała ([rozdział 9](09-projection-failures.md)) |
+| `reactivecqrs.build.phase` | czas | `projection`, `phase` | ile trwała każda faza budowy ([rozdział 21](21-rebuilds-and-repairs.md)); `Targeted` to przebudowa w miejscu |
+| `reactivecqrs.build.retired` | czas | `projection` | od przełączenia do usunięcia tabel starej budowy |
 | `reactivecqrs.outbox.waiting` | wskaźnik | | agregaty czekające w outboxie przy każdym przeglądzie |
 | `reactivecqrs.outbox.given.up` | wskaźnik | | agregaty, które poller zgłosił jako niedostarczone |
 | `reactivecqrs.outbox.republished` | licznik | | ponowne publikacje, o które poprosił poller |
 | `reactivecqrs.outbox.read.abandoned` | licznik | | odczyty outboxu porzucone po `readTimeout`: połączenie przestało odpowiadać |
-| `reactivecqrs.message.too.large` | licznik | `class` | komunikaty zbyt duże, by przejść między węzłami ([rozdział 17](17-cluster.md)) |
+| `reactivecqrs.message.too.large` | licznik | `class` | komunikaty zbyt duże, by przejść między węzłami, więc odrzucone ([rozdział 17](17-cluster.md)) |
+| `reactivecqrs.message.by.reference` | licznik | `class` | duże dostarczenia wysłane przez referencję, które drugi węzeł czyta z magazynu zdarzeń |
+| `reactivecqrs.saga.step.retried` | licznik | `saga` | kroki sagi, które się nie udały i są wykonywane ponownie ([rozdział 12](12-sagas.md)) |
+| `reactivecqrs.saga.write.failed` | licznik | `saga` | postęp sagi, którego nie udało się jeszcze zapisać; próby trwają |
+| `reactivecqrs.ephemeral.dropped`, `reactivecqrs.ephemeral.materialized` | licznik | `type` | szkice trzymane w pamięci, które porzucono nieużywane albo zapisano |
 | `reactivecqrs.restore.failures` | wskaźnik | | zapisane agregaty, których nie da się odtworzyć (przy każdym przeglądzie outboxu) |
 | `reactivecqrs.online.job` | wskaźnik | `job` | stan każdego zadania online: 0 czeka, 1 działa, 2 gotowe, 3 porażka |
 | `reactivecqrs.online.job.progress` | wskaźnik | `job` | jak daleko doszło: zindeksowane tabele dokumentów, uzupełnione przestrzenie |
@@ -363,23 +386,72 @@ co dostajesz:
 
 > **Wskazówka:** trzy alerty wyłapują większość kłopotów: `reactivecqrs.outbox.given.up` powyżej zera,
 > `reactivecqrs.bus.behind` rosnące dla jednego subskrybenta i `reactivecqrs.command` z
-> `outcome=Timeout` albo `CommandHandlingError`.
+> `outcome=Timeout` albo `CommandHandlingError`. Gdy model odczytu wydaje się powolny, spójrz na
+> `projection.age` (czy jest w tyle?), a potem na `projection.mailbox` i `projection.query` (czy ma za
+> dużo pracy, żeby odpowiadać?).
 
 > **Pod maską:** pełną listę, z informacją, kiedy powstaje każdy pomiar, znajdziesz w
 > [sekcji 14 ARCHITECTURE.md](../ARCHITECTURE.md). [Rozdział 19](19-testing.md) pokazuje
 > `RecordingMetrics`, które na potrzeby testów trzyma pomiary w pamięci.
 
+### Co jest teraz nie tak?
+
+Dobra recepcja nie odsyła cię do dziesięciu pokoi: zadajesz jedno pytanie przy jednym biurku. Tym biurkiem
+jest `Operations`. Uruchom je na każdym węźle i pytaj dowolny z nich:
+
+```scala
+import io.reactivecqrs.core.operations.{Operations, OperationsSources, Problems}
+import io.reactivecqrs.core.operations.Operations.GetProblems
+
+// On every node, under the same name; cartItems and orders are what Projections.start returned
+val operations = Operations.start(system, OperationsSources(eventBus, managed = () => Seq(cartItems, orders),
+  outboxPoller = Some(outboxPoller), eventStore = Some(eventStore)))
+
+(operations ? GetProblems).mapTo[Problems].foreach { answer =>
+  if (answer.problems.isEmpty) println("Every source answered, and nothing is wrong")
+  answer.problems.foreach(p => println(s"${p.severity} ${p.code.name} ${p.subject}: ${p.cause}"))
+}
+```
+
+Każdy węzeł odpowiada za cały klaster: pyta wszystkie projekcje, poller outboxu, magazyn zdarzeń i szynę
+zdarzeń każdego węzła, a tobie daje jedną listę, od najpilniejszych. Każdy `Problem` ma `code` o stałej
+nazwie, mówi, czego dotyczy (`subject`), podaje przyczynę w jednej linii (`cause`), od kiedy trwa
+(`since`), które modele odczytu zatrzymuje (`affects`) i co może zrobić operator (`actions`, na przykład
+`Retry`, `Skip` albo `CheckDatabase`). Nigdy nie zawiera treści zdarzenia ani dokumentu. `severity` mówi,
+czy trzeba wstać od biurka:
+
+| `severity` | Co oznacza | Przykłady `code.name` |
+|---|---|---|
+| `NeedsOperator` | trwa, dopóki ktoś czegoś nie zrobi | `RECORD_FAILS`, `RECORD_HAS_A_GAP`, `READ_MODEL_DOWN`, `DATABASE_NO_SPACE`, `EVENTS_UNDELIVERED`, `NODE_LOST` |
+| `RetriesItself` | jest ponawiane i kończy się razem ze swoją przyczyną | `DATABASE_NO_CONNECTION`, `DATABASE_LOCK`, `BUILD_WAITS_FOR_BUS`, `NO_ANSWER` |
+| `Information` | nic na to nie czeka | `SUBSCRIBER_BEHIND`, `BUILD_HELD`, `TABLES_NOT_DROPPED`, `VERSIONS_DIFFER` |
+
+**Pusta lista to dobra wiadomość, której możesz zaufać.** Źródło, które nie odpowie w ciągu 5 sekund
+(`answerWithin`), samo jest problemem na liście (`NO_ANSWER`, `NODE_SILENT`), więc pusta lista znaczy, że
+każde źródło odpowiedziało i żadne nie zgłosiło problemu. Powolne źródło bywa pytane więcej niż raz, więc
+daj swojemu pytaniu limit około 30 sekund. Pytane jest tylko to, co podasz: projekcje, które tworzysz
+samodzielnie, przekaż jako `unmanaged`, a wykonawcę zadań online (krok 7) jako `onlineJobs`.
+
+Gdy wszyscy czekają na bazę danych, pytanie często brzmi: *kto trzyma blokadę?* Na to też odpowiada
+`GetProblems`: sesja, na którą inni czekają dłużej niż minutę, jest na liście jako `DATABASE_LOCK`, z
+identyfikatorem procesu, czasem trwania i tabelami, które trzyma. Możesz też zapytać bezpośrednio, przez
+`DatabaseSessions.blocking(1.minute)`.
+
+> **Wskazówka:** stronę dla operatorów oprzyj na `code.name`, `severity` i `actions`, z własnym opisem
+> każdego kodu, a `cause` zostaw na szczegóły. Wszystkie kody wymienia `ProblemCode.all`, więc test może
+> sprawdzić, czy twój przewodnik opisuje każdy z nich.
+
 ### Pytania o stan
 
-Niektórzy aktorzy odpowiadają na pytanie o stan, które możesz zadać w dowolnej chwili (ze strony
-administracyjnej, z endpointu health check, z narzędzia zespołu wsparcia):
+`GetProblems` mówi, co jest nie tak. Żeby przyjrzeć się jednej części, zapytaj ją samą, w dowolnej chwili
+(ze strony administracyjnej, z endpointu health check, z narzędzia zespołu wsparcia):
 
 | Pytanie | Do kogo | Odpowiedź |
 |---|---|---|
 | `GetDeliveryStatus` | szyna zdarzeń każdego węzła | `DeliveryStatus`: dostarczenia w toku, ostatnie, które skończyły się jako niedostarczone, zatrzymani subskrybenci, wstrzymane dostarczenia i agregaty wstrzymane dla każdego subskrybenta |
 | `GetOutboxStatus` | poller outboxu | `OutboxStatus`: agregaty czekające w outboxie i te, które poller zgłosił jako niedostarczone |
-| `GetProjectionStatus` | każda projekcja | `ProjectionStatus`: agregaty z błędami, ponawiane próby i luki ([rozdział 9](09-projection-failures.md)) |
-| `GetBuilds` | każda projekcja zarządzana | `Builds`: aktywna budowa i ta w toku ([rozdział 10](10-rebuilding-projections.md)) |
+| `GetProjectionStatus` | każda projekcja | `ProjectionStatus`: agregaty z błędami, ponawiane próby, luki i baza danych, która odmawia jej pracy ([rozdział 9](09-projection-failures.md)) |
+| `GetBuilds` | każda projekcja zarządzana | `Builds`: aktywna budowa i ta w toku, na co ona czeka, oraz tabele jeszcze nieusunięte ([rozdział 10](10-rebuilding-projections.md)) |
 | `GetBuildStatus` | każda projekcja zarządzana | `BuildStatus`: faza trwającej budowy i to, jak daleko doszła, tak jak ostatnio zgłosił jej budowniczy (`reportedAt`), od razu; `heldBy`, gdy czeka wstrzymana |
 | `GetSquashStatus` | scheduler squasha | `SquashStatus`: zwinięte, odrzucone, wciąż czekające |
 | `GetOnlineJobsStatus` | wykonawca zadań online | `OnlineJobsStatus`: stan i liczniki każdego zadania, czy zwolniono wstrzymanie budów i czego magazynowi brakuje do budów |
@@ -408,6 +480,11 @@ szynę każdego węzła pytaj osobno.
 | „Projection ... dropped the table ...” (ostrzeżenie) | nadzorca projekcji | usunięto tabelę nazwaną od magazynów projekcji, której nie zapisała żadna budowa ([rozdział 21](21-rebuilds-and-repairs.md)) |
 | „Projection ...: no build records ...; they stay” (ostrzeżenie) | nadzorca projekcji | znaleziono takie tabele, ale nic nie pokazuje, że należały do projekcji (albo sprzątanie jest wyłączone); usuń je ręcznie, jeśli nie należą do kogoś innego |
 | „Projection ...: ... was there before build ... made it” (ostrzeżenie) | rejestr projekcji | nowa budowa zastała pod swoją nazwą tabelę po budowie, której rejestr nie ma; tabela została usunięta, a budowa zaczyna pusta |
+| „Projection ... waits for the database: ...” (ostrzeżenie) | projekcja | baza danych odmawia jej pracy z podanego powodu; próby są ponawiane co 30 sekund, a linia pojawia się najwyżej raz na minutę ([rozdział 9](09-projection-failures.md)) |
+| „Projection ...: build ... could not be dropped; its tables stay, ...” (błąd) | nadzorca projekcji | tabele zastąpionej budowy wciąż są w bazie, często z powodu blokady; usunięcie jest ponawiane co 10 minut i nic na nie nie czeka |
+| „Projection ... could not clear ... for its rebuild: ...” (błąd) | nadzorca projekcji | przebudowa celowana nie mogła się zacząć i nic nie zostało wyczyszczone; linia mówi, czy będzie ponawiana ([rozdział 10](10-rebuilding-projections.md)) |
+| „Projection ...: ... did not confirm the subscriptions of build ...” (ostrzeżenie) | nadzorca projekcji | szyna zdarzeń któregoś węzła nie odpowiada, więc budowa nie przejmuje obsługi; jest pytana ponownie. Jeśli to trwa, zrestartuj ten węzeł |
+| „The JDBC pool has ... connections, and ... threads may each want one: ...” (ostrzeżenie) | przy starcie | pula jest za mała dla dispatcherów (kroki 1 i 4) |
 | „Projection ...: the instance that serves stopped: ...” | nadzorca projekcji | projekcja nie odpowiada, dopóki jej instancja nie wystartuje ponownie; linia podaje przyczynę, a `GetBuildStatus` odpowiada fazą `Starting` z tą przyczyną |
 | „Projection ...: build ... caught up with N failed subscriptions” (ostrzeżenie) | nadzorca projekcji | nowa budowa ma każde zdarzenie, ale nie przejmuje obsługi; ponów albo pomiń porażki przez `ToBuildInProgress` ([rozdział 21](21-rebuilds-and-repairs.md)). Zapisywane ponownie, gdy N się zmieni |
 | „Restoring aggregate ... failed again, as recorded” (ostrzeżenie) | właściciel agregatu | znów zapytano o agregat, który już jest w `restoreFailures`; cały wyjątek trafił do logu, gdy zapisano go pierwszy raz |
@@ -463,7 +540,16 @@ Obserwuj to samo, co w każdym mocno obciążonym PostgreSQL: używane połącze
 autovacuum na gorących tabelach (`pg_stat_user_tables`) oraz rozmiary tabel i indeksów. Gorące tabele
 to `events_to_publish` (outbox: jedno wstawienie i jedno usunięcie na zdarzenie), `subscriptions`
 (jedna aktualizacja na zdarzenie na projekcję) i `aggregates` (jedna aktualizacja na polecenie). Ustaw
-im niski współczynnik skali autovacuum, żeby uruchamiał się często.
+outboxowi niski współczynnik skali autovacuum, żeby uruchamiał się często. Od wersji 1.0.9 biblioteka
+tworzy z nim dwie pozostałe tabele i zostawia w każdej stronie trochę wolnego miejsca, więc większość
+aktualizacji nie rusza indeksów. Jeśli Twoja baza jest starsza, daj jej to samo, raz, w dowolnej chwili:
+
+```sql
+ALTER TABLE subscriptions SET (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.02);
+ALTER TABLE aggregates SET (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.02);
+```
+
+Odczyty i zapisy trwają w tym czasie dalej. Wolne miejsce pojawia się w stronach zapisywanych od tej chwili.
 
 ## Gdy zapisane dane są błędne
 
@@ -670,6 +756,9 @@ Co robić:
 - **Dbaj o niski koszt jednego zdarzenia w projekcjach.** Listener, który woła powolną usługę zewnętrzną,
   powinien trafić do sagi albo do osobnej projekcji. Zostaw zapas między tempem poleceń a najwolniejszą
   projekcją.
+- **Nie bój się dużego outboxu.** Przy każdym przeglądzie poller czyta najwyżej milion wierszy z każdego
+  jego końca (`outboxRowsRead` magazynu zdarzeń), a baza danych kończy ten odczyt po `readTimeout`, więc
+  pamięć pollera nie rośnie razem z zaległościami.
 - **Przebuduj projekcję, która mocno zostaje w tyle** ([rozdział 10](10-rebuilding-projections.md)),
   zamiast pozwalać jej nadrabiać przez outbox po 1 000 agregatów na przegląd; albo przyspiesz poller,
   dopóki outbox się nie opróżni:
@@ -739,7 +828,9 @@ Co robić:
     (`ProjectionsSettings(..., builder = BuilderSettings(...))`);
   - na wejściu ograniczaj *bajty* poleceń w toku, nie tylko ich liczbę (na przykład: liczba
     jednoczesnych przesyłań × największy dokument ≤ jedna czwarta sterty);
-  - w klastrze podnieś rozmiar ramki powyżej największego zdarzenia ([rozdział 17](17-cluster.md)).
+  - w klastrze dostarczenie większe niż ramka idzie przez referencję, a węzeł subskrybenta czyta je
+    z magazynu zdarzeń; polecenia i odpowiedzi tego rozmiaru wymagają większej ramki
+    ([rozdział 17](17-cluster.md)).
 
 <!-- snippet: cart/ProductionSpec.scala#largeEvents -->
 ```scala
@@ -820,7 +911,8 @@ w kolejności, w jakiej je spotkasz.
    stanie odpowiedzi poleceń i na stanie subskrypcji; ten drugi tworzy tabelę subskrypcji z błędami.
 10. Wyślij każdej szynie zdarzeń `RegisterSubscribers` ze wszystkimi projekcjami i listenerami i
     uruchom jeden `OutboxPollerActor` na system.
-11. Twórz projekcje na `BlockingDispatcher.id` i dobierz rozmiar dispatcherów (krok 4). Sekwencje
+11. Projekcje, które uruchamiasz samodzielnie, twórz na `BlockingDispatcher.projections` i dobierz
+    rozmiar dispatcherów (krok 4). Sekwencje
     identyfikatorów od pierwszego startu rosną co 10 000; biblioteka ustawia to sama.
 12. Uruchamiaj każdy model odczytu przez `Projections.start`
     ([rozdział 10](10-rebuilding-projections.md)): `ActorRef`, który zwraca, używaj do zapytań i w
@@ -836,8 +928,8 @@ w kolejności, w jakiej je spotkasz.
     `Int`.
 15. Ustawiaj `pekko.cluster.app-version` dla każdego wydania i dodaj `ReadinessCheck` do swoich health
     checków.
-16. Podłącz swoje metryki (`ReactiveMetrics(system).use(...)`), ustaw pulę JDBC na co najmniej 32
-    połączenia, ogranicz liczbę poleceń w toku i dostrój autovacuum dla gorących tabel.
+16. Podłącz swoje metryki (`ReactiveMetrics(system).use(...)`), uruchom `Operations` na każdym węźle,
+    ustaw pulę JDBC wystarczającą dla dispatcherów (domyślnie 64 połączenia, krok 1), ogranicz liczbę poleceń w toku i dostrój autovacuum dla gorących tabel.
 
 **Gdy nowa wersja już działa, w tle:**
 
@@ -859,8 +951,9 @@ squash i jego archiwum audytowe ([rozdział 14](14-squash.md)), koperta metadany
   węzeł naraz), numer instalacji, dispatchery o dobranym rozmiarze, jeden poller i jeden scheduler na
   system oraz subskrybenci szyny. Ciężkie zadania działają osobno, w tle.
 - `StoredDataCheck` mówi ci przed aktualizacją, czy nowa wersja przeczyta wszystko, co zapisane.
-- `ReactiveMetrics(system).use(...)` przekazuje ci pomiary biblioteki; pytania o stan i krótka lista
-  linii logu mówią ci, kiedy coś czeka albo się psuje.
+- `ReactiveMetrics(system).use(...)` przekazuje ci pomiary biblioteki; `GetProblems` mówi w jednej
+  odpowiedzi, co jest nie tak w całym klastrze, a pytania o stan i krótka lista linii logu pokazują
+  szczegóły.
 - Pod obciążeniem: ogranicz polecenia na wejściu, trzymaj projekcje tanie, agregaty krótkie (pomagają
   migawki i squash), dokumenty poza zdarzeniami, a długą pracę poza poleceniami.
 - Każda liczba w tym rozdziale mówi, skąd pochodzi: zmierzona raz na jednej maszynie albo oszacowana.

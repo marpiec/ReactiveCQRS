@@ -9,10 +9,12 @@ import io.reactivecqrs.core.aggregate.AggregateOwner._
 import io.reactivecqrs.core.aggregate.SquashScheduler.{GetSquashStatus, SquashStatus}
 import io.reactivecqrs.core.cluster.{ClusterSerialization, ClusterSerializer, RemoteFailure}
 import io.reactivecqrs.core.commandhandler.AggregateCommandBusActor.{PassivateAggregate, StoreMaterialized}
-import io.reactivecqrs.core.delivery.OutboxPollerActor.{GetOutboxStatus, OutboxStatus}
+import io.reactivecqrs.core.delivery.OutboxPollerActor.{GetOutboxStatus, OutboxStatus, OutboxUnread}
 import io.reactivecqrs.core.delivery.{RepublishOutbox, RepublishRange}
 import io.reactivecqrs.core.eventbus.EventsBusActor._
 import io.reactivecqrs.core.eventstore.WaitingInOutbox
+import io.reactivecqrs.core.operations.Operations.GetProblems
+import io.reactivecqrs.core.operations._
 import io.reactivecqrs.core.projection.SubscribableProjectionActor._
 import io.reactivecqrs.core.projection._
 import io.reactivecqrs.core.rebuild.ProjectionBuilder.{BuildPosition, BuildStatus, GetBuildStatus}
@@ -107,6 +109,9 @@ class ClusterSerializationSpec extends AnyFeatureSpec with Matchers with Eventua
         AggregateWithType[ShoppingCart](cart, id, AggregateVersion(2), Seq(AggregateVersion(1), AggregateVersion(2)), Some(state)),
         AggregateWithTypeAndEvents[ShoppingCart](cart, id, None, events),
         MessageAck(ref, id, Seq(v3), EventsDelivery), MessageFailed(ref, id, Seq(v3), "broken", AggregatesWithEventsDelivery),
+        MessageGone(ref, id, Seq(v3), EventsDelivery), // F379
+        AggregateWithType[ShoppingCart](cart, id, v3, Seq(v3), Some(state), oldestAt = Some(now)),
+        DeliveryByReference(cart, id, AggregateVersion(1), v3, AggregatesWithEventsDelivery, startsAtSquash = true, oldestAt = Some(now)), // F365
         RequestRepublish(ref, cart, id, v3), Republish(cart, id),
         GetSubscriptionRequests(ref), SubscriptionRequests(Seq(SubscribeForEvents(cart, ref), SubscribeForAggregates(cart, ref)), ref),
         AddSubscriptions(Seq(SubscribeForAggregatesWithEvents(cart, ref))), SubscriptionsAdded(Seq(ref)), RemoveSubscriber(ref, keepOutbox = true), SubscriberRemoved(ref),
@@ -121,9 +126,20 @@ class ClusterSerializationSpec extends AnyFeatureSpec with Matchers with Eventua
         RetryFailedSubscription(id), RetryAllFailedSubscriptions, FailedSubscriptionsRetried(2), SkipFailedVersion(id), FailedSubscriptionsHandled(id, 1),
         RebuildProjection, RebuildStarted(2), RebuildRefused("busy"), RebuildAggregates(RebuildTarget.OneSpace(SpaceId(4))),
         AggregatesRebuilt(RebuildTarget.OneAggregate(id), 1), ToBuildInProgress(RetryAllFailedSubscriptions), GetBuilds,
-        Builds("carts", Some(BuildRecord("carts", 1, 2, "_v2", "projection:carts_v2", Map("Cart" -> 1), BuildPosition(bulkDone = false, 99L))), None, caughtUp = true),
-        GetBuildStatus, BuildStatus("Bulk", 99L, 10L, 1L, 2L, 0L), BuildStatus.NoBuild,
-        GetOutboxStatus, OutboxStatus(3, Seq(WaitingInOutbox(cart, id, v3, now))), GetSquashStatus, SquashStatus(1, 2, 3),
+        Builds("carts", Some(BuildRecord("carts", 1, 2, "_v2", "projection:carts_v2", Map("Cart" -> 1), BuildPosition(bulkDone = false, 99L), Map("Cart" -> true))), None, caughtUp = true),
+        Builds("carts", None, None, caughtUp = true, heldBy = Some("index"), waitsFor = Some(BuildWait.FailedRecords(1, 2, Some(DatabaseWait("LOCK", "a lock", "e", now, 3)))),
+          waitsSince = Some(now), activeWork = Some(ActiveWork.RebuildingPart(RebuildTarget.OneAggregate(id), 2, Some("no"))),
+          notDropped = Seq(NotDropped(Some(1), Seq("projection_carts_v1"), 8192L, StaysBecause.DropFailed("e", Some("LOCK")), now),
+            NotDropped(None, Seq("projection_carts"), 0L, StaysBecause.NotKnownAsIts("rows"), now), NotDropped(None, Seq("x"), 0L, StaysBecause.DropIsOff, now))),
+        Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.Turn)), Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.ChangedRegistry)),
+        Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.BusConfirmation(Seq("a:1"))), activeWork = Some(ActiveWork.CatchingUp(None))),
+        Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.TargetedRebuilds(1, None))),
+        Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.MissingContext(Seq("Cart")))), Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.Hold("h"))),
+        ProjectionStatus("carts", Nil, Nil, Nil, 0, Seq(id), Some(DatabaseWait("NO_SPACE", "it is full", "e", now, 4))),
+        GetProblems, Problems(now, "a:1", Seq(NodeView("a:1", "1.0.0", answered = true)), ProblemCode.all.map(code => Problem(code, "carts", "why", Some(now),
+          Seq(Affected("carts", inBuild = true)), Some(ProblemRecord(cart.typeName, id, Some(v3))), Some("a:1")))),
+        GetBuildStatus, BuildStatus("Bulk", 99L, 10L, 1L, 2L, 0L, retrying = Some("no"), retryingSince = Some(now), retryingKind = Some("LOCK")), BuildStatus.NoBuild,
+        GetOutboxStatus, OutboxStatus(3, Seq(WaitingInOutbox(cart, id, v3, now)), 1, Some(OutboxUnread("no space", now, Some("NO_SPACE")))), GetSquashStatus, SquashStatus(1, 2, 3),
         SubscribedForProjectionUpdates("s-1"), CancelProjectionSubscriptions(List("s-1")), ProjectionSubscriptionsCancelled(List("s-1")),
         RenewSubscription("s-1"), SubscriptionUpdated("s-1", state)
       ).foreach(message => roundTrip(message) mustBe message)

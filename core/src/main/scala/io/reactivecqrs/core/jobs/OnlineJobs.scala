@@ -55,7 +55,7 @@ object OnlineJobs {
 
   /** Starts the runner, a singleton in a cluster (call it on every node); returns this node's proxy to it. */
   def start(system: ActorSystem, settings: OnlineJobsSettings, name: String = "reactivecqrs-online-jobs"): ActorRef =
-    Singletons.start(system, name, Props(new OnlineJobsRunner(settings)).withDispatcher(BlockingDispatcher.id))
+    Singletons.start(system, name, Props(new OnlineJobsRunner(settings)).withDispatcher(BlockingDispatcher.builds))
 
   private[jobs] val log = org.slf4j.LoggerFactory.getLogger(classOf[OnlineJobsRunner]) // for the jobs' thread
 
@@ -118,7 +118,7 @@ class OnlineJobsRunner(settings: OnlineJobsSettings) extends Actor with MyActorL
       running = true
       val retried = retry
       retry = RetryNone
-      Future(work(retried))(BlockingDispatcher(context.system)).onComplete {
+      Future(work(retried))(context.system.dispatchers.lookup(BlockingDispatcher.builds)).onComplete {
         case scala.util.Success((again, ran)) => me ! Ended(again, ran, None, retried)
         case scala.util.Failure(e) => me ! Ended(again = true, ran = false, Some(e), retried)
       }(context.dispatcher)

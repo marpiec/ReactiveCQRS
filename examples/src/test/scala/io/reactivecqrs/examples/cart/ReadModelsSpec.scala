@@ -47,7 +47,7 @@ class ReadModelsSpec extends CartSpec {
   import io.reactivecqrs.core.util.BlockingDispatcher
 
   val cartsList = system.actorOf(
-    Props(new CartsListProjection(subscriptionsState, cartsStore)).withDispatcher(BlockingDispatcher.id),
+    Props(new CartsListProjection(subscriptionsState, cartsStore)).withDispatcher(BlockingDispatcher.projections),
     "CartsList")
   // #start
 
@@ -135,7 +135,7 @@ class ReadModelsSpec extends CartSpec {
     Scenario("every event is a line of the cart's log, an undo included") {
       val activityStore = new PostgresDocumentStore[CartActivity]("cart_activity", mpjsons, new NoopDocumentStoreCache)
       val activity = system.actorOf(
-        Props(new CartActivityProjection(subscriptionsState, activityStore)).withDispatcher(BlockingDispatcher.id), "CartActivity")
+        Props(new CartActivityProjection(subscriptionsState, activityStore)).withDispatcher(BlockingDispatcher.projections), "CartActivity")
       val activityCarts = cartsOf(new ShoppingCartAggregateContext, "activityCarts", subscribers = List(activity))
       def sendToActivityCarts(command: AnyRef): CustomCommandResponse[_] =
         Await.result((activityCarts ? command).mapTo[CustomCommandResponse[_]], 5.seconds)

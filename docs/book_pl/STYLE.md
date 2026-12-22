@@ -128,7 +128,7 @@ Te wybory obowiązują w całej książce.
 | purge (an organization), clear (documents) | usunięcie organizacji, czyszczenie |
 | message, mailbox | komunikat, skrzynka pocztowa |
 | commit, roll back | zatwierdzić, wycofać (transakcję) |
-| blocking dispatcher, handler dispatcher | dispatcher blokujący, dispatcher handlerów |
+| blocking dispatcher, handler dispatcher, projections' dispatcher, builds' dispatcher | dispatcher blokujący, dispatcher handlerów, dispatcher projekcji, dispatcher budów |
 | uid generator | generator identyfikatorów |
 | restore, replay | odtworzenie (odtwarzać), stosować zdarzenia po kolei |
 | failure (recorded), failed subscription | awaria, nieudana subskrypcja |

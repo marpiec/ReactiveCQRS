@@ -23,7 +23,7 @@ object SetupCheck {
       "jdbc:postgresql://localhost:5432/reactivecqrs",
       "reactivecqrs",
       "reactivecqrs",
-      ConnectionPoolSettings(initialSize = 5, maxSize = 32, connectionTimeoutMillis = 3000L))
+      ConnectionPoolSettings(initialSize = 5, maxSize = 64, connectionTimeoutMillis = 3000L))
     // #pool
     try {
       initTables()

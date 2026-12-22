@@ -8,11 +8,11 @@ import io.reactivecqrs.core.eventstore.EventStoreState
 /** What a build reads of one aggregate type to give its state listeners the states (D60, D96): its restorer (snapshot
   * plus tail, D30). */
 class ReplaySource(val context: AggregateContext[Any], eventStore: EventStoreState) {
-  private val restorer = new AggregateRestorer[Any](eventStore, context.eventHandlers, () => context.initialAggregateRoot,
+  private[rebuild] val restorer = new AggregateRestorer[Any](eventStore, context.eventHandlers, () => context.initialAggregateRoot,
     context.snapshots, context.version, context.aggregateRootClass.getName)
 
   /** The aggregate's state at `version`, or at its newest version; null once it was deleted. */
-  def stateAt(id: AggregateId, version: Option[AggregateVersion]): Any = restorer.restore(id, version.map(Left(_))).root
+  def stateAt(id: AggregateId, version: Option[AggregateVersion]): Any = version.fold(restorer.restore(id))(restorer.restoreAt(id, _)).root
 
   /** The aggregate's newest version and its state then (ZERO and the initial state when nothing is stored). */
   def newest(id: AggregateId): (AggregateVersion, Any) = {

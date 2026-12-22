@@ -156,8 +156,8 @@ zdarzeniach na żywo. Od tej chwili rejestr mówi: `e10-cart-names`, aktywna bud
 > PostgreSQL pozwala na 63 znaki. Jeśli pełna nazwa magazynu byłaby dłuższa, jego tworzenie kończy się
 > błędem.
 
-Przy okazji: projekcje zarządzane nie potrzebują `.withDispatcher(BlockingDispatcher.id)`. Nadzorca
-sam tworzy za ciebie każdą instancję na dispatcherze blokującym.
+Przy okazji: projekcje zarządzane nie potrzebują `.withDispatcher(BlockingDispatcher.projections)`. Nadzorca
+sam tworzy za ciebie każdą instancję na dispatcherze projekcji.
 
 ## Wypuszczamy nową wersję
 
@@ -179,7 +179,8 @@ To wszystko, co robisz. A oto, co dzieje się dalej:
 - Gdy budowa 2 ma już każde zdarzenie, rejestr przełącza się w jednej aktualizacji. Od tej chwili
   odpowiada budowa 2.
 - Budowa 1 odłącza się od szyny zdarzeń i zatrzymuje; jej tabele, wersje subskrypcji i zapisy o
-  błędach zostają usunięte.
+  błędach są usuwane w tle, a budowa 2 w tym czasie odpowiada. Nieudane usunięcie (bo na przykład czyjś
+  raport trzyma blokadę na tabeli) jest ponawiane co 10 minut (`dropRetryAfter`).
 
 E10 uruchamia oba wydania, każde we własnym systemie aktorów, bo ponowne wdrożenie też uruchamia
 aplikację od nowa; `RebuildSpec` sprawdza, że wersja 1 podawała nazwy tak, jak je wpisano, a wersja 2
@@ -194,7 +195,8 @@ Projection e10-cart-names switched to build 2 (version 2)
 Projection e10-cart-names: build 1 is dropped
 ```
 
-Możesz też zapytać nadzorcę. Na `GetBuilds` odpowiada on `Builds(name, active, building, caughtUp)`:
+Możesz też zapytać nadzorcę. Na `GetBuilds` odpowiada on obiektem `Builds`: to `name`, `active`,
+`building`, `caughtUp` i kilka pól, które poznasz niżej:
 
 <!-- snippet: e10/RebuildSpec.scala#getBuilds -->
 ```scala
@@ -261,19 +263,39 @@ Stan odpowiada też na dwa pytania, które każdy zadaje, gdy długa budowa trwa
   Uzgadnianie przechodzi po agregatach jeszcze raz, więc w fazie `Reconciling` obie liczby zaczynają
   od nowa. Dopóki magazyn ich nie policzy, obie wynoszą 0.
 - **Czy się rusza?** `lastProgressAt` mówi, kiedy projekcja ostatnio nałożyła porcję albo budowniczy
-  ostatnio przeczytał stronę. Gdy coś nie pozwala budowie iść dalej, a ona sama próbuje ponownie,
-  `retrying` mówi co, a `retryingSince` od kiedy: `the store could not be read: ...`, `the projection
-  could not apply a chunk: ...` albo, w fazie `Waiting`, że budowniczy lub instancja budowy zatrzymali
-  się i ruszą ponownie. W fazie `Waiting` `retrying` mówi też, co nie pozwala przejąć obsługi budowie,
-  która dogoniła magazyn, a co możesz zakończyć tylko ty: `caught up; 3 failed subscriptions keep it
-  from replacing the active build: retry or skip them ...` ([rozdział 21](21-rebuilds-and-repairs.md)),
-  brak kontekstu w `ProjectionsSettings.contexts` albo rejestr zmieniony przez inny proces. W fazie
-  `Starting` mówi, dlaczego nie startuje własna instancja projekcji. Gdy budowa znów idzie, `retrying`
-  jest puste.
+  ostatnio przeczytał stronę. Gdy coś się nie udaje i jest samo ponawiane, `retrying` mówi co, a
+  `retryingSince` od kiedy: `the store could not be read: ...`, `the projection could not apply a
+  chunk: ...` albo, w fazie `Waiting`, że budowniczy lub instancja budowy zatrzymali się i ruszą
+  ponownie. `retryingKind` jest ustawione, gdy to baza danych odmawia (`NO_CONNECTION`, `LOCK` i tak
+  dalej). W fazie `Starting` `retrying` mówi, dlaczego nie startuje własna instancja projekcji. Gdy budowa
+  znów idzie, jest puste.
 
 Stan ze starym `lastProgressAt` i pustym `retrying` oznacza więc jeden długi krok, zwykle twoją
-projekcję nakładającą porcję; stan z ustawionym `retrying` oznacza, że budowa czeka, aż coś innego
-wróci, i mówi co.
+projekcję nakładającą porcję; stan z ustawionym `retrying` oznacza, że coś się nie udało, i mówi co.
+
+### Na co czeka budowa
+
+Budowa może też stać, choć nic złego się nie dzieje, jak samochód na czerwonym świetle. `GetBuilds` mówi
+wtedy, które to światło (`waitsFor`) i od kiedy się świeci (`waitsSince`):
+
+| `waitsFor` | Na co czeka budowa | Co robisz |
+|---|---|---|
+| `Turn` | na swoją kolej: działa już tyle budów, ile może naraz | nic |
+| `Hold(why)` | aż magazyn będzie gotowy na budowy („Wstrzymanie budów” niżej) | nic |
+| `FailedRecords(failed, retrying, database)` | ma już każde zdarzenie, ale `failed` subskrypcji się poddało; `retrying` kolejnych ponawia się samo | ponawiasz albo pomijasz te nieudane („Budowa, która nie chce się przełączyć” niżej) |
+| `TargetedRebuilds(count, failure)` | ma już każde zdarzenie; najpierw wykonują się w niej przebudowy celowane, o które poproszono w międzyczasie | nic; `failure` mówi, czym skończyła się ostatnia próba bieżącej, jeśli się nie udała |
+| `BusConfirmation(nodes)` | aż szyny zdarzeń tych węzłów potwierdzą, że wysyłają jej zdarzenia; są pytane ponownie | restartujesz węzeł, który nie znika z listy |
+| `ChangedRegistry` | inny proces zmienił pod nią rejestr | restartujesz aplikację |
+| `MissingContext(types)` | na kontekst agregatu, którego brakuje w `ProjectionsSettings.contexts` | dodajesz go i wdrażasz |
+
+Ta sama odpowiedź mówi, co budowa obsługująca zapytania robi jeszcze we własnych tabelach (`activeWork`:
+przebudowa celowana albo nadrabianie zaległości po porzuconej budowie) oraz które tabele zostały w bazie
+danych, choć nikt ich nie potrzebuje, i dlaczego (`notDropped`). Projekcja jest aktualna, gdy `building` i
+`activeWork` są puste; tabele czekające na usunięcie zajmują tylko miejsce na dysku.
+
+> **Wskazówka:** to typy, a nie teksty, a ich listy są zamknięte. Pokaż każdy własnymi słowami, w języku
+> swoich użytkowników, używając `match`: gdy nowa wersja biblioteki doda kolejny, powie ci o tym
+> kompilator.
 
 > **Pamiętaj:** przerwana budowa (gdy zatrzymujesz aplikację albo ta pada) przy następnym starcie
 > rusza dalej od miejsca, w którym była; nie zaczyna od nowa. Ale jeśli wdrożysz wersję 3, gdy wersja
@@ -442,7 +464,8 @@ val started = cartNames ? RebuildProjection
 
 Dalej ten sam taniec: budowa 2 wypełnia się z magazynu, a budowa 1 w tym czasie obsługuje zapytania;
 potem przełączenie i usunięcie. Jeśli jakaś budowa albo przebudowa celowana już trwa, nadzorca
-odpowiada zamiast tego `RebuildRefused(reason)`.
+odpowiada zamiast tego `RebuildRefused(reason)`. Przebudowa celowana, która wciąż się nie udaje, nie
+przeszkadza: nowa budowa czyta wszystko od początku, więc tamta przestaje być potrzebna.
 
 > **Wskazówka:** przebudowa bywa też najszybszym lekarstwem na projekcję, która mocno została w tyle,
 > na przykład po długiej awarii: budowa czyta magazyn po tysiąc zdarzeń naraz, a nadrabianie przez
@@ -452,8 +475,8 @@ odpowiada zamiast tego `RebuildRefused(reason)`.
 
 Budowa zastępuje aktywną tylko wtedy, gdy nie ma żadnej nieudanej subskrypcji. Jeśli podczas budowy
 listener zawiedzie na jakimś koszyku (o błędach mówi rozdział 9), budowa czeka: nadzorca zapisuje w
-logu ostrzeżenie i sprawdza ponownie co 30 sekund. Aktywna budowa w tym czasie normalnie obsługuje
-zapytania.
+logu ostrzeżenie, `GetBuilds` odpowiada `waitsFor = Some(FailedRecords(...))`, a nadzorca sprawdza
+ponownie co 30 sekund. Aktywna budowa w tym czasie normalnie obsługuje zapytania.
 
 Żeby dotrzeć do budowy w toku, opakuj swój komunikat w `ToBuildInProgress`. Nadzorca przekaże go
 wtedy budowie w toku zamiast aktywnej:
@@ -573,7 +596,9 @@ def repair(shop: Shop, cartId: AggregateId)(implicit timeout: Timeout): Aggregat
   }
 ```
 
-Praca w toku jej nie odrzuca. Gdy trwa inna przebudowa celowana, ta czeka na swoją kolej. Trwająca
+Praca w toku jej nie odrzuca. Gdy trwa inna przebudowa celowana, ta czeka na swoją kolej. Przebudowa
+całego typu albo organizacji czeka też, gdy taką pracę wykonują już dwie inne projekcje
+(`repairsAtOnce`), a mniejsza praca idzie pierwsza; przebudowa jednego koszyka nie czeka nigdy. Trwająca
 budowa też ją wykonuje, gdy już nadrobi zaległości, a zanim zastąpi aktywną budowę: jej przebieg
 masowy mógł odczytać zdarzenia celu, zanim się zmieniły. Odpowiedź dostajesz, gdy skończy aktywna
 budowa; trwająca budowa robi swoją część, zanim zacznie obsługiwać zapytania. Nadzorca trzyma
@@ -586,7 +611,13 @@ Nadzorca odpowiada zamiast tego `RebuildRefused(reason)`, gdy:
 - cel nie dotyczy typu agregatu, który dostaje projekcja;
 - cel to organizacja, a niektóre agregaty typów tej projekcji nie znają jeszcze swojej organizacji.
   Agregatom zapisanym przez starsze wersje biblioteki może jej brakować; `backfillSpaces` naprawia
-  to, jednorazowo (rozdział 16).
+  to, jednorazowo (rozdział 16);
+- twoje `clearForRebuild` rzuciło wyjątek. Krok 2 to jedna transakcja, więc nic nie zostało wyczyszczone,
+  a cel zachowuje swoje dokumenty. Usuń przyczynę i poproś jeszcze raz.
+
+Jeśli kroku 2 odmówiła baza danych (brak połączenia, blokada), też nic nie zostało wyczyszczone, a
+nadzorca sam próbuje ponownie co 10 sekund; `activeWork` pokazuje w tym czasie błąd. W trwającej budowie
+próbuje ponownie po każdym błędzie, a budowa nie zacznie obsługiwać zapytań, zanim się nie uda.
 
 > **Ostrzeżenie:** czyść dokładnie to, co wytworzyły agregaty celu. Wyczyścisz mniej, a zostaną
 > nieaktualne dane. Wyczyścisz więcej, a stracisz to na dobre: przebudowa oddaje tylko zdarzenia
@@ -653,13 +684,19 @@ obejmującej 100 milionów zdarzeń, zajmie około 4,8 godziny (oszacowanie, nie
 kosztuje czas i obciążenie bazy danych, ale nie przestój: aktywna budowa przez cały czas obsługuje
 zapytania.
 
+Lepsza od cudzego pomiaru jest twoja własna ostatnia budowa. Rejestr przechowuje jeden wiersz o każdej
+budowie, która przejęła obsługę: `registry.history("e10-cart-names")` odpowiada, ile agregatów przeczytała
+każda z nich i jak długo pracowała, od najnowszej. [Rozdział 21](21-rebuilds-and-repairs.md) planuje z tą
+wiedzą następne wydanie.
+
 Co pomaga:
 
 - **Budowa czyta na kilku wątkach.** `BuilderSettings(restoreThreads = 4)`, wartość domyślna, czyta
   cztery agregaty jednego typu naraz, ich zdarzenia i stany, na własnych wątkach budowy; projekcja
-  dostaje je w tej samej kolejności i tych samych porcjach. Każdy wątek trzyma połączenie z bazą, gdy
-  czyta, więc dobierz pulę połączeń na `buildsAtOnce` × `restoreThreads` ponad pracę na żywo.
-  Projekcja nanosi porcje po jednej.
+  dostaje je w tej samej kolejności i tych samych porcjach. Agregat z bardzo długą historią wstrzymuje
+  tylko swój wątek, a pozostałe czytają dalej. Każdy wątek trzyma połączenie z bazą, gdy
+  czyta, więc dobierz pulę połączeń na `buildsAtOnce` × `restoreThreads` ponad pracę na żywo
+  ([rozdział 18](18-production.md), krok 1). Projekcja nanosi porcje po jednej.
 - **Projekcje tylko na stanach mają mniej pracy.** Gdy każdy listener projekcji jest
   `AggregateListener`, jak w `CartNames`, budowa pomija historię: przekazuje końcowy stan każdego
   agregatu, jeden raz.
@@ -674,7 +711,8 @@ Co pomaga:
 - **Duże zdarzenia?**
   `ProjectionsSettings(..., builder = BuilderSettings(pageSize = ..., chunkEvents = ...))` ustala,
   ile agregatów budowa czyta naraz i ile zdarzeń nanosi naraz: domyślnie po 1 000, przy czym najwyżej
-  64 MB zdarzeń na stronę i 16 MB na porcję. `BuilderSettings` znajdziesz w
+  64 MB zdarzeń i stanów na stronę i 16 MB na porcję. Pojedyncze zdarzenie albo stan większy niż porcja
+  idzie w osobnej porcji. `BuilderSettings` znajdziesz w
   `io.reactivecqrs.core.rebuild.ProjectionBuilder`.
 
 > **Pod maską:** budowa ma trzy fazy. Przebieg masowy czyta typy projekcji w kolejności jej
@@ -697,7 +735,8 @@ Co pomaga:
   przełącza w jednej aktualizacji i usuwa stare tabele; `whileBuilding` mówi, co w tym czasie robi
   stara budowa.
 - `RebuildProjection`, `GetBuilds`, `GetBuildStatus` i `ToBuildInProgress` służą do zaczynania,
-  obserwowania i odblokowywania budów.
+  obserwowania i odblokowywania budów: `retrying` mówi, co się nie udało, a `waitsFor`, na co budowa
+  czeka.
 - `RebuildAggregates` naprawia w miejscu jeden agregat, typ albo organizację, przez twoje
   `clearForRebuild`.
 - Projekcja polega na kolejności w obrębie każdego agregatu i na kolejności typów swoich

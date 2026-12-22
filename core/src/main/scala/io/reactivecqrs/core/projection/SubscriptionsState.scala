@@ -51,7 +51,15 @@ object SubscriptionType {
 
 /** A subscription that gave up on an aggregate (D20a): the first version it could not apply, why, and since when. */
 case class SubscriptionFailure(subscriptionType: SubscriptionType, aggregateType: AggregateType, aggregateId: AggregateId, version: AggregateVersion,
-                               error: String, since: Instant)
+                               error: String, since: Instant) {
+  /** Whether the store lacks the version, and maybe more after it: no read model can apply it, and `SkipFailedVersion`
+    * with `pastMissing` goes past them. */
+  def missingFromStore: Boolean = MissingVersions.endOf(error).isDefined
+}
+
+/** Where a subscriber's stored versions were cleared up to: a kind of subscription and an aggregate, in the order of
+  * their index (B5). */
+case class SubscriptionPosition(kind: Short, aggregateId: Long)
 
 private[projection] case class VersionChange(kind: SubscriptionType, id: AggregateId, from: AggregateVersion, to: AggregateVersion)
 
@@ -84,6 +92,15 @@ trait SubscriptionsState {
 
   /** Forgets everything about the subscriber: its versions, cached ones included (F6), and its failures. */
   def clearSubscriptionsInfo(subscriberName: String): Unit
+
+  /** Forgets up to `limit` of the subscriber's stored versions, those after `after`, in one transaction; answers how far it
+    * got, or `None` once there are no more (B5). `clearSubscriptionsInfo` then forgets the rest: cached versions, failures.
+    * A store that cannot forget a part answers `None`. */
+  def clearVersions(subscriberName: String, after: Option[SubscriptionPosition], limit: Int): Option[SubscriptionPosition] = None
+
+  /** `clearSubscriptionsInfo` for the subscriber of a build the projections' registry does not have (F353); a build that
+    * was given the same name meanwhile keeps its versions. */
+  def clearForgottenSubscriptions(subscriberName: String): Unit = clearSubscriptionsInfo(subscriberName)
 
   /** Whether the subscriber applied any version of any aggregate: a projection 0.12 built has (D81). */
   def hasSubscriptions(subscriberName: String): Boolean
@@ -251,6 +268,8 @@ class PostgresSubscriptionsState(typesNamesState: TypesNamesState, eventsLogger:
   private def loadLockFor(aggregateId: AggregateId): AnyRef =
     loadLocks(((aggregateId.asLong % LOAD_STRIPES) + LOAD_STRIPES).toInt % LOAD_STRIPES)
 
+  // S1: every event updates its row and no index covers what changes, so with room left in the row's page PostgreSQL
+  // leaves the indexes alone. A table made before 1.0.9 keeps its settings; ARCHITECTURE §7 has the statement.
   private def createSubscriptionsTable() = DB.autoCommit { implicit session =>
     sql"""
          CREATE TABLE IF NOT EXISTS subscriptions (
@@ -259,6 +278,7 @@ class PostgresSubscriptionsState(typesNamesState: TypesNamesState, eventsLogger:
            subscription_type SMALLINT NOT NULL,
            aggregate_id BIGINT NOT NULL,
            aggregate_version INT NOT NULL)
+         WITH (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.02)
        """.execute()
 
   }
@@ -496,12 +516,33 @@ class PostgresSubscriptionsState(typesNamesState: TypesNamesState, eventsLogger:
 
   // F217: a retired build's rows (millions) go in short transactions of 10 000, so none holds back vacuum for long; a
   // drop that stops part-way is done again (D57: the drop of a retired build is run again at start).
-  override def clearSubscriptionsInfo(subscriberName: String): Unit = {
+  override def clearSubscriptionsInfo(subscriberName: String): Unit = clear(subscriberName, sqls"")
+
+  // F353, B5: the condition is in each statement, so its snapshot decides: either it sees the build that took the name, and
+  // deletes nothing, or it began before that build was recorded, and so before the build stored any version.
+  override def clearForgottenSubscriptions(subscriberName: String): Unit =
+    clear(subscriberName, sqls"AND NOT EXISTS (SELECT 1 FROM projection_builds b WHERE b.subscriber = $subscriberName)")
+
+  override def clearVersions(subscriberName: String, after: Option[SubscriptionPosition], limit: Int): Option[SubscriptionPosition] =
+    clearPage(typesNamesState.typeIdByClassName(subscriberName), after, limit, sqls"")
+
+  // B5: each page starts where the last ended, through the unique index: found from the start again, a page would pass over
+  // every row deleted before it, which stay in the index until a vacuum, and a snapshot held elsewhere keeps vacuum away.
+  private def clearPage(subscriberTypeId: Short, after: Option[SubscriptionPosition], limit: Int, condition: SQLSyntax): Option[SubscriptionPosition] =
+    DB.autoCommit { implicit session =>
+      val beyond = after.fold(sqls"")(p => sqls"AND (s.subscription_type, s.aggregate_id) > (${p.kind}::smallint, ${p.aggregateId})")
+      sql"""WITH page AS (SELECT s.id, s.subscription_type, s.aggregate_id FROM subscriptions s WHERE s.subscriber_type_id = $subscriberTypeId $beyond $condition
+           |                ORDER BY s.subscription_type, s.aggregate_id LIMIT $limit),
+           |      gone AS (DELETE FROM subscriptions d USING page WHERE d.id = page.id)
+           | SELECT subscription_type, aggregate_id FROM page ORDER BY subscription_type DESC, aggregate_id DESC LIMIT 1""".stripMargin
+        .map(rs => SubscriptionPosition(rs.short(1), rs.long(2))).single()
+    }
+
+  private def clear(subscriberName: String, condition: SQLSyntax): Unit = {
     val subscriberTypeId = typesNamesState.typeIdByClassName(subscriberName)
-    while (DB.autoCommit { implicit session =>
-      sql"""DELETE FROM subscriptions WHERE id IN (SELECT id FROM subscriptions WHERE subscriber_type_id = $subscriberTypeId LIMIT 10000)""".update()
-    } > 0) ()
-    DB.autoCommit(implicit session => sql"""DELETE FROM subscription_failures WHERE subscriber_type_id = $subscriberTypeId""".update())
+    var after = clearPage(subscriberTypeId, None, 10000, condition)
+    while (after.isDefined) after = clearPage(subscriberTypeId, after, 10000, condition)
+    DB.autoCommit(implicit session => sql"""DELETE FROM subscription_failures WHERE subscriber_type_id = $subscriberTypeId $condition""".update())
     // F6: the cached versions of this subscriber go too.
     val ofSubscriber = s"$subscriberTypeId|"
     synchronized {

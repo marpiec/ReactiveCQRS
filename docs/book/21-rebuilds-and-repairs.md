@@ -20,9 +20,10 @@ Think of a building site with a site office. The office keeps the plans: which b
 which one is going up next door, and how far the work got. The site manager reads the plans every
 morning and decides what to do that day.
 
-The **registry** is the site office: two small tables, per projection the active build and the
+The **registry** is the site office: a few small tables, per projection the active build and the
 build in progress, and per build its number, version, table suffix, subscriber name, the context
-versions it was made with and its saved position. The **supervisor** is the site manager. Each time
+versions it was made with and its saved position. A line about each finished build stays there also
+after its tables are gone (`registry.history(name)`), until you retire the projection. The **supervisor** is the site manager. Each time
 it starts (the application starts, or the supervisor moves to another node in a cluster), it reads
 the registry and decides:
 
@@ -57,8 +58,8 @@ with a warning, and the build applies every event.
 A build that is due does not always start at once. It asks the runtime's **build slots** for its
 turn: at most `buildsAtOnce` builds (two) run together, the others wait in the order they asked. With
 a hold (`holdBuilds`, [chapter 10](10-rebuilding-projections.md)), no build gets a slot until the
-hold is over. While it waits, `GetBuildStatus` answers phase `Waiting`, with `heldBy` saying why when
-a hold keeps it.
+hold is over. While it waits, `GetBuildStatus` answers phase `Waiting`, and `GetBuilds` says what for:
+`waitsFor` is `Turn` or `Hold(why)`.
 
 A waiting build is not idle: it is already subscribed to the event bus, and it acknowledges every
 delivery without applying it. That is safe because the bulk pass will read those events from the
@@ -98,8 +99,13 @@ The switch is a single row update: from that moment, queries go to the new build
 - the new build's `onActivated()` runs, and `rebuilding` turns false for it;
 - the old build leaves every node's event bus, hands its push subscriptions to the new build
   ([chapter 11](11-subscribable-projections.md)), answers its parked queries with `None`, and stops;
-- its tables and sequences are dropped, its subscription versions deleted (in batches of 10 000),
-  its failure records and its records of aggregates it could not restore removed.
+- its subscription versions are deleted (in batches of 10 000), its failure records and its records of
+  aggregates it could not restore removed, and its tables and sequences dropped.
+
+That last step runs in the background, on a thread of its own, so queries never wait for it, however many
+rows there are. A drop that fails is tried again every 10 minutes (`dropRetryAfter`), one that a stop
+interrupts is done at the next start, and `GetBuilds` lists the tables that are still there, with the
+reason and the disk space they take (`notDropped`).
 
 A build drops only the tables it recorded. Tables named after the projection's stores that no build
 records are leftovers: of a build the registry forgot (`projection_notes_v2_b3`, after a registry
@@ -116,7 +122,7 @@ projection's own:
 Leftovers without that proof stay, and a warning names them: drop them by hand if they are not
 another's. A name that any build of any projection records is never touched, nor is a table of the
 library's. Each drop waits at most 2 seconds for its table's lock; one that could not be dropped is
-tried again at the next start. To see what a projection would drop, ask the registry:
+tried again every 10 minutes. To see what a projection would drop, ask the registry:
 `registry.orphans("cart-names")` only reads. `ProjectionsSettings(..., dropOrphans = false)` turns the
 cleanup off; the leftovers are then only named in a warning at each start.
 
@@ -137,7 +143,7 @@ A build is made to be interrupted. Here is what each interruption does:
 | the application stops, or a node leaves and the supervisor moves | the next supervisor reads the saved position and continues the bulk pass from there; the chunks in flight are applied again, which the subscription versions make harmless |
 | the builder fails (the store cannot be read for a while) | it reads the page again after `retryAfter` (5 s); a builder that stops altogether is started again after `restartAfter` (10 s), from the saved position |
 | the build's instance stops (its stores cannot be made) | the active build serves on; a new instance of the build starts after `restartAfter` |
-| the database is down | batches are retried without counting as failures; nothing is recorded against your listeners |
+| the database is down | batches are retried without counting as failures; nothing is recorded against your listeners unless the database refuses the same aggregate for an hour (`databaseGiveUpAfter`, [chapter 9](09-projection-failures.md)) |
 | you deploy a newer version mid-build | the half-done build is abandoned and dropped; the newer version builds |
 | you roll back to the older code mid-build | the new build is abandoned; the active build catches up with what it missed, by a reconciliation of every aggregate of its types |
 
@@ -159,7 +165,8 @@ hold reads the database, so every node agrees on it.
 A listener that throws on an aggregate is retried for about two minutes, as for live deliveries
 ([chapter 9](09-projection-failures.md)); then the failure is recorded under the build's subscriber
 and the build goes on with the other aggregates. When it catches up with failures, it does not
-switch: the supervisor logs "caught up with N failed subscriptions" and looks again every 30 seconds.
+switch: the supervisor logs "caught up with N failed subscriptions", answers `GetBuilds` with
+`waitsFor = Some(FailedRecords(...))`, and looks again every 30 seconds.
 
 What you do: look (`ToBuildInProgress(GetProjectionStatus)`), fix the listener, deploy, retry
 (`ToBuildInProgress(RetryAllFailedSubscriptions)`); or, for an aggregate whose documents can wait,
@@ -296,31 +303,56 @@ builds the whole projection again next door and switches.
 A small projection rebuilds in seconds and needs no plan. On a store of tens of millions of events,
 think it through first.
 
-1. **Estimate the time.** On the measured machine a build applied about 5 800 events per second
+1. **Ask what will be built.** The new release can tell you before you deploy it, from a small program
+   of its own beside the running system: `UpdatePlan.read` only reads the database, a 0.12 one too.
+
+   ```scala
+   import io.reactivecqrs.core.rebuild.{ProjectionCode, UpdatePlan}
+
+   // The projections as the new release starts them, and the contexts it gives to ProjectionsSettings
+   val plan = UpdatePlan.read(Seq(ProjectionCode("e10-cart-names", 2), ProjectionCode("e10-orders", 5)),
+     contexts.map(c => c.aggregateType.typeName -> c.version).toMap)
+
+   plan.foreach { build =>
+     println(build.name + ": " + build.reason + ", " + build.records.getOrElse("?") + " aggregates, " +
+       build.estimate.fold("no earlier build to estimate from")(time => "about " + time.toMinutes + " minutes"))
+   }
+   ```
+
+   It lists the projections this code would build, each with the reason (`First`, `OtherVersion`,
+   `ChangedContexts`, or `Unfinished` for one that goes on), how many aggregates it will read, and how much
+   disk space the read model it replaces takes (`bytes`): the new one needs about as much beside it. When
+   the projection starts, it decides by the same rules, so plan and update agree. For a 0.12 database, give
+   each `ProjectionCode` its projection's full class name too (`legacySubscriber`): 0.12 stored its versions
+   under it. A host that completes those versions itself before the first start, as it knows more than
+   0.12 recorded, passes them as the third argument, `recorded`, so that the plan sees what the start will see.
+2. **Estimate the time.** `estimate` goes by this projection's last build here: its time per aggregate,
+   from the table `projection_history`, times the aggregates there are now. It is an estimate, not a
+   promise. Without an earlier build, go by the measured machine: a build applied about 5 800 events per second
    (events-based, a document written per event; `docs/perf/d96-after.md`, 27/10/2026); `docs/SCALING.md`
    estimates about 4.8 hours for 100 million events. A state-only projection reads final states, one
-   per aggregate, and does far less work. Measure on a copy of production: your events, your listeners
+   per aggregate, and does far less work. Or measure on a copy of production: your events, your listeners
    and your database decide.
-2. **Make the store ready first.** On an upgraded installation, run the online jobs and hold the
+3. **Make the store ready first.** On an upgraded installation, run the online jobs and hold the
    builds until they are done (`OnlineJobs.start` and `BuildHold.untilStoreReady`, chapter 18).
    Without their indexes, every page a build reads is slow.
-3. **Look for data that will not fit**, on the copy, with the new code: `StoredDataCheck` and
+4. **Look for data that will not fit**, on the copy, with the new code: `StoredDataCheck` and
    `RestoreCheck`. Each aggregate they list will stop a build until you decide about it.
-4. **Choose what the old build does**: `ServeLive` if the new code can work on the old documents,
+5. **Choose what the old build does**: `ServeLive` if the new code can work on the old documents,
    `ServeStale` if not (chapter 10). With `ServeStale` the old build serves frozen data for the
    whole build, hold included.
-5. **Mind the load.** Each running build reads the store and writes its own tables; two run at once.
+6. **Mind the load.** Each running build reads the store and writes its own tables; two run at once.
    Bump versions of several big projections in one release only if the database can carry it, or
    lower `buildsAtOnce` to 1.
-6. **Watch it run.** `GetBuilds` (`building`, `caughtUp`, `heldBy`), `GetBuildStatus` (phase,
-   position, events sent, unreadable), `ToBuildInProgress(GetProjectionStatus)` (failures), the
+7. **Watch it run.** `GetBuilds` (`building`, `caughtUp`, `waitsFor`), `GetBuildStatus` (phase,
+   `aggregatesRead` of `aggregatesTotal`, `retrying`, unreadable), `ToBuildInProgress(GetProjectionStatus)` (failures), the
    gauge `reactivecqrs.builds.held` and `eventStore.restoreFailures()`.
-7. **Know what you will do with a failure** before it happens: who decides between a code fix, a
+8. **Know what you will do with a failure** before it happens: who decides between a code fix, a
    skip and a removal, and how fast.
 
 > **Tip:** while a build runs, the active build serves as usual. A long build is a cost in time and
 > database load, not in downtime. The things that make it go wrong are almost always in the data,
-> which is why steps 3 and 7 come before you deploy.
+> which is why steps 4 and 8 come before you deploy.
 
 ## What you learned
 
@@ -332,6 +364,7 @@ think it through first.
   does not restore, versions that never came.
 - The library never repairs stored data on its own: `StoredDataCheck`, `RestoreCheck`,
   `restoreFailures()` and the backfills find it; you fix the code, skip in a build, or remove.
+- `UpdatePlan.read` says before a deployment what it will build, and about how long that takes here.
 - A rebuild on a large store is planned: the store made ready, the bad data found on a copy, the
   load and the decisions settled before the deploy.
 

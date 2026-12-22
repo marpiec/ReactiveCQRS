@@ -183,6 +183,19 @@ class EventsBusActorSpec extends CommonSpec {
       commandBus.expectMsg(3.seconds, RepublishOutbox(id))
     }
 
+    Scenario("F299 what it kept is re-published at most 200 aggregates a tick") {
+      val (late, owner, commandBus) = (TestProbe(), TestProbe(), TestProbe())
+      val bus = system.actorOf(Props(new EventsBusActor(DeliveryOptions(tickInterval = 2.seconds))))
+      bus ! RegisterPublisher(cartType, commandBus.ref)
+      bus ! RegisterSubscribers(Seq(late.ref))
+      late.expectMsg(GetSubscriptionRequests(late.ref))
+      (1 to 300).foreach(i => publish(bus, owner, AggregateId(i), 1))
+      late.reply(SubscriptionRequests(Seq(SubscribeForEvents(cartType, late.ref)), late.ref))
+      commandBus.receiveN(200, 3.seconds).foreach(_ mustBe a[RepublishOutbox])
+      commandBus.expectNoMessage(200.millis)
+      commandBus.receiveN(100, 5.seconds)
+    }
+
     Scenario("asks a subscriber registered after the start, warns that it missed what was published before, and delivers to it once it answered (F162)") {
       val (a, late, owner, warnings) = (TestProbe(), TestProbe(), TestProbe(), TestProbe())
       val bus = busWith(a)
@@ -687,6 +700,22 @@ class EventsBusActorSpec extends CommonSpec {
       owner.expectNoMessage(300.millis)
       republisher.expectNoMessage(100.millis)
       statusOf(bus) mustBe DeliveryStatus(0, Nil, Nil, 0, Map.empty)
+    }
+
+    Scenario("F379 a delivery whose versions the store has no more frees the window, and is not acknowledged to the owner") {
+      val (reader, owner, commandBus) = (TestProbe(), TestProbe(), TestProbe())
+      val bus = windowedBus(1, Long.MaxValue, reader)
+      bus ! RegisterPublisher(cartType, commandBus.ref)
+      val Seq(x, y) = Seq(newId(), newId()): @unchecked
+      publish(bus, owner, x, 1)
+      publish(bus, owner, y, 1)
+      deliveredTo(reader) mustBe (x -> Seq(1))
+
+      bus ! MessageGone(reader.ref, x, Seq(AggregateVersion(1)), EventsDelivery)
+
+      commandBus.expectMsg(3.seconds, RepublishRange(y, AggregateVersion(1), reader.ref)) // y was held
+      owner.expectNoMessage(300.millis)
+      statusOf(bus).undelivered mustBe Nil
     }
 
     Scenario("F221 a subscriber that answers nothing past the deadline gets no new window until it answers") {

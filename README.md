@@ -195,7 +195,7 @@ class CartsListProjection(val subscriptionsState: SubscriptionsState,
 def connect(url: String, user: String, password: String): Unit = {
   Class.forName("org.postgresql.Driver")
   ConnectionPool.singleton(url, user, password,
-    ConnectionPoolSettings(initialSize = 5, maxSize = 32, connectionTimeoutMillis = 3000L))
+    ConnectionPoolSettings(initialSize = 5, maxSize = 64, connectionTimeoutMillis = 3000L))
 }
 ```
 
@@ -213,7 +213,7 @@ val carts = system.actorOf(
   AggregateCommandBusActor(new ShoppingCartContext, uidGenerator, eventStore, responses, eventBus), "carts")
 val cartsStore = new PostgresDocumentStore[CartSummary]("e1_carts_list", mpjsons, new NoopDocumentStoreCache)
 val cartsList = system.actorOf(
-  Props(new CartsListProjection(subscriptions, cartsStore)).withDispatcher(BlockingDispatcher.id), "cartsList")
+  Props(new CartsListProjection(subscriptions, cartsStore)).withDispatcher(BlockingDispatcher.projections), "cartsList")
 eventBus ! EventsBusActor.RegisterSubscribers(List(cartsList)) // every projection, saga and listener
 system.actorOf(Props(new OutboxPollerActor(eventStore, eventBus)), "outboxPoller")
 ```

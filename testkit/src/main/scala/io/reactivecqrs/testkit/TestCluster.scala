@@ -54,6 +54,18 @@ object TestCluster {
     }
   }
 
+  /** A setting (`extra` of `start` and `join`) for nodes that a test makes `crash`. */
+  val crashable: String = "pekko.coordinated-shutdown.run-by-actor-system-terminate = off"
+
+  /** Ends a node as a crash does: at once, without leaving the cluster or handing anything over. The others find it
+    * unreachable, and the split brain resolver removes it, some seconds later. The node must have been started
+    * `crashable`; in one JVM its threads finish what they run. */
+  def crash(system: ActorSystem, within: FiniteDuration = 30.seconds): Unit = {
+    require(!system.settings.config.getBoolean("pekko.coordinated-shutdown.run-by-actor-system-terminate"), "Start the node with TestCluster.crashable")
+    Await.ready(system.terminate(), within)
+    ()
+  }
+
   /** Stops the nodes, each waited for up to `within`; one that does not stop in time is left behind. */
   def stop(systems: Seq[ActorSystem], within: FiniteDuration = 30.seconds): Unit =
     systems.foreach(system => Try(Await.ready(system.terminate(), within)))

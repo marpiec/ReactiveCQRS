@@ -144,6 +144,7 @@ class PostgresEventStoreSchemaInitializer  {
   private def createEventsBroadcastAggregateIndex(): Unit =
     Ddl.createIndex("events_to_publish_aggregate_idx", "CREATE INDEX IF NOT EXISTS events_to_publish_aggregate_idx ON events_to_publish (aggregate_id, version)")
 
+  // S1: every event updates its aggregate's row; the settings are those of `subscriptions`, for the same reason.
   private def createAggregatesTable(): Unit = DB.autoCommit { implicit session =>
     sql"""
       CREATE TABLE IF NOT EXISTS aggregates (
@@ -155,6 +156,7 @@ class PostgresEventStoreSchemaInitializer  {
         base_id BIGINT NOT NULL,
         base_version INT NOT NULL,
         CONSTRAINT aggregates_pk PRIMARY KEY (id, base_id))
+      WITH (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.02)
       """.execute()
   }
 

@@ -106,7 +106,7 @@ jakikolwiek kod biblioteki**, bo niektóre klasy biblioteki rozmawiają z bazą 
 
 Tak robi to `SetupCheck` z przykładu E1, czyli program z końca tego rozdziału, po zaimportowaniu
 `scalikejdbc.{ConnectionPool, ConnectionPoolSettings}`. Testy samej biblioteki (`TestDatabase`) robią
-to samo z 20 połączeniami; tutaj pula ma ich 32 (o tej liczbie za chwilę):
+to samo z 20 połączeniami; tutaj pula ma ich 64 (o tej liczbie za chwilę):
 
 <!-- snippet: e1/SetupCheck.scala#pool -->
 ```scala
@@ -115,17 +115,19 @@ ConnectionPool.singleton(
   "jdbc:postgresql://localhost:5432/reactivecqrs",
   "reactivecqrs",
   "reactivecqrs",
-  ConnectionPoolSettings(initialSize = 5, maxSize = 32, connectionTimeoutMillis = 3000L))
+  ConnectionPoolSettings(initialSize = 5, maxSize = 64, connectionTimeoutMillis = 3000L))
 ```
 
 - `initialSize`: połączenia otwierane na starcie.
 - `maxSize`: największa liczba połączeń, jaką pula kiedykolwiek otworzy.
 - `connectionTimeoutMillis`: jak długo wątek czeka na wolne połączenie, zanim się podda.
 
-Dlaczego 32? Domyślna pula ScalikeJDBC ma 8 połączeń, ale biblioteka wykonuje operacje na bazie danych
-w 32 własnych wątkach (*dispatcher blokujący* z kroku 5). Sekcja 2 w [docs/SCALING.md](../SCALING.md)
-zaleca pulę co najmniej tej wielkości; benchmarki z tego dokumentu używają 40. Wtedy `max_connections`
-w PostgreSQL musi pomieścić pule wszystkich twoich maszyn razem.
+Dlaczego 64? Domyślna pula ScalikeJDBC ma 8 połączeń, ale biblioteka pracuje z bazą danych na własnych
+wątkach i każdy z nich może w tej samej chwili chcieć połączenia: 32 dla poleceń, 16 dla projekcji,
+8 dla przebudów (*dispatchery* z kroku 5) i jeszcze 8, które czytają agregaty podczas przebudowy
+projekcji. Razem 64. Z mniejszą pulą biblioteka też działa, ale przy starcie zapisuje w logu ostrzeżenie,
+a pod obciążeniem część pracy czeka na połączenie. `max_connections` w PostgreSQL musi wtedy pomieścić
+pule wszystkich twoich maszyn razem.
 
 Gdy aplikacja się zatrzymuje, zamknij pulę wywołaniem `ConnectionPool.closeAll()`.
 
@@ -244,7 +246,9 @@ potrzebujesz. Na początek `application.conf` w ogóle nie jest potrzebny. Oto, 
 | Klucz | Domyślnie | Do czego służy |
 |---|---|---|
 | `reactivecqrs.installation-number` | `0` | Który zakres identyfikatorów agregatów rozdaje ta instalacja (od numeru × 10^12 w górę). Wszystkie maszyny jednej instalacji używają tego samego numeru. |
-| `reactivecqrs.blocking-dispatcher` | 32 wątki | Tu działają właściciele agregatów i praca biblioteki na bazie danych. Trzymaj jego rozmiar blisko rozmiaru puli połączeń. Tu będą działać też twoje projekcje ([rozdział 8](08-projections.md)). |
+| `reactivecqrs.blocking-dispatcher` | 32 wątki | Tu działają właściciele agregatów oraz krótkie odczyty i zapisy biblioteki. Na te wątki czekają polecenia. |
+| `reactivecqrs.projection-dispatcher` | 16 wątków | Tu działają twoje projekcje ([rozdział 8](08-projections.md)), więc powolna projekcja nigdy nie wstrzymuje polecenia. |
+| `reactivecqrs.build-dispatcher` | 8 wątków | Tu odbywają się przebudowy projekcji ([rozdział 10](10-rebuilding-projections.md)) i długie zadania aktualizacji ([rozdział 18](18-production.md)). |
 | `reactivecqrs.handler-dispatcher` | 32 wątki | Tu działają twoje handlery poleceń, więc powolny handler wstrzymuje tylko polecenia; szyny zdarzeń, projekcji ani sag nie wstrzymuje nigdy. |
 
 Numer instalacji ma znaczenie, gdy kilka instalacji twojej aplikacji może kiedyś dzielić dane: każda
@@ -267,8 +271,10 @@ pekko {
 reactivecqrs {
   installation-number = 0
 
-  # Keep these near the size of your connection pool.
+  # The connection pool needs a connection for each thread of the first three, and 8 more for rebuilds.
   blocking-dispatcher.thread-pool-executor.fixed-pool-size = 32
+  projection-dispatcher.thread-pool-executor.fixed-pool-size = 16
+  build-dispatcher.thread-pool-executor.fixed-pool-size = 8
   handler-dispatcher.thread-pool-executor.fixed-pool-size = 32
 }
 ```
@@ -356,7 +362,7 @@ object SetupCheck {
       "jdbc:postgresql://localhost:5432/reactivecqrs",
       "reactivecqrs",
       "reactivecqrs",
-      ConnectionPoolSettings(initialSize = 5, maxSize = 32, connectionTimeoutMillis = 3000L))
+      ConnectionPoolSettings(initialSize = 5, maxSize = 64, connectionTimeoutMillis = 3000L))
     try {
       initTables()
       println("The tables are ready.")
@@ -398,12 +404,13 @@ z kroku 4 w działaniu.
   biblioteka przynosi ze sobą.
 - Biblioteka to `io.reactivecqrs %% reactivecqrs-api` (dla twojej domeny)
   i `io.reactivecqrs %% reactivecqrs-core` (maszyneria), w wersji `1.0.0`.
-- Twoja aplikacja musi utworzyć domyślną pulę połączeń ScalikeJDBC, z co najmniej 32 połączeniami,
-  **zanim** ruszy jakikolwiek kod biblioteki.
+- Twoja aplikacja musi utworzyć domyślną pulę połączeń ScalikeJDBC, **zanim** ruszy jakikolwiek kod
+  biblioteki; na każdy wątek biblioteki pracujący z bazą potrzeba jednego połączenia: przy wartościach
+  domyślnych 64.
 - Każda klasa stanu tworzy swoje tabele przez `initSchema()`; słownik nazw klas idzie pierwszy, a każde
   z tych wywołań można bezpiecznie powtarzać przy każdym starcie, nawet z kilku maszyn naraz.
 - Jedna instancja `MPJsons`, utworzona przez `new MPJsons`, obsługuje całą aplikację.
-- Wartości domyślne z `reference.conf` (numer instalacji, dispatcher blokujący i dispatcher handlerów)
-  działają od razu; `application.conf` je nadpisuje.
+- Wartości domyślne z `reference.conf` (numer instalacji i cztery dispatchery biblioteki) działają od
+  razu; `application.conf` je nadpisuje.
 
 Dalej: [rozdział 3](03-first-aggregate.md) kładzie na stole warsztatowym pierwszy agregat.

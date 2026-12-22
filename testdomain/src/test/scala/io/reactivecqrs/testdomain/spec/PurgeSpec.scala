@@ -119,7 +119,7 @@ class PurgeSpec extends CommonSpec {
     new PostgresUidGenerator("aggregates_uids_seq"), new PostgresUidGenerator("commands_uids_seq"), new PostgresUidGenerator("sagas_uids_seq"))))
   private val eventBus = system.actorOf(Props(new EventsBusActor()))
   private val folders = system.actorOf(Props(new FoldersProjection(subscriptionsState,
-    new PostgresDocumentStore[FolderDoc]("purge_folders", mpjsons, new NoopDocumentStoreCache))).withDispatcher(BlockingDispatcher.id))
+    new PostgresDocumentStore[FolderDoc]("purge_folders", mpjsons, new NoopDocumentStoreCache))).withDispatcher(BlockingDispatcher.projections))
   eventBus ! RegisterSubscribers(List(folders))
   private val commandBus: ActorRef = system.actorOf(AggregateCommandBusActor(new FolderContext, uidGenerator, eventStore, responses, eventBus))
   private val folderType = AggregateType.of[Folder]

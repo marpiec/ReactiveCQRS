@@ -8,16 +8,19 @@ down the steps.
 
 ---
 
-## First, three places to look
+## First, four places to look
 
-1. **The log.** `CommandHandlingError` and `EventHandlingError` carry an `errorId`, a random string
+1. **The list of problems.** If your nodes start `Operations`, ask any of them `GetProblems`: it answers
+   for the whole system what is wrong now, since when, and what can be done
+   ([chapter 18](18-production.md)).
+2. **The log.** `CommandHandlingError` and `EventHandlingError` carry an `errorId`, a random string
    of 16 letters and digits. Search the log for it: the line with it names the cause, with the
    exception.
-2. **The status messages.** Each part of the library answers a status question: the event bus
+3. **The status messages.** Each part of the library answers a status question: the event bus
    (`GetDeliveryStatus`), the outbox poller (`GetOutboxStatus`), every projection
    (`GetProjectionStatus`), every managed projection's supervisor (`GetBuilds`) and the squash
    scheduler (`GetSquashStatus`). [Appendix B](appendix-b-cheat-sheet.md) shows what each answers.
-3. **The metrics.** Once you call `ReactiveMetrics(system).use(...)`, you see command outcomes and
+4. **The metrics.** Once you call `ReactiveMetrics(system).use(...)`, you see command outcomes and
    times, the outbox's level, deliveries waiting and held, and projection failures
    ([chapter 18](18-production.md)).
 
@@ -124,9 +127,9 @@ has.
 | ... `RewriteChangesClassException` | A history rewrite tried to change an event's class ([chapter 15](15-rewriting-history.md)). |
 | ... an error about the `commands_responses` table | An idempotent command, but `PostgresCommandResponseState.initSchema()` was not called at start. |
 
-**What to do:** fix what the log names. For connection errors, give the JDBC pool at least as many
-connections as `reactivecqrs.blocking-dispatcher` has threads (32 by default), and make
-PostgreSQL's `max_connections` cover the pools of every node.
+**What to do:** fix what the log names. For connection errors, give the JDBC pool a
+connection for each thread that may want one (64 with the default dispatchers,
+[chapter 18](18-production.md)), and make PostgreSQL's `max_connections` cover the pools of every node.
 
 ### A command answers `CommandRejected`
 
@@ -250,12 +253,13 @@ Ask the projection `GetProjectionStatus` and the bus `GetDeliveryStatus`, then:
 | The aggregate is in `ProjectionStatus.failures` | The listener failed on it and gave up | [A subscription failed](#a-subscription-failed) |
 | The aggregate is in `retrying` | The listener fails and is retried, for about two minutes | Read the warning "Projection ... failed on ..." in the log |
 | The aggregate is in `waitingForGap` | The projection misses versions and asked the owner for them | Usually it resolves itself; after 10 minutes it becomes a failure. Check that the owner can restore the aggregate |
+| The aggregate is in `waitingForDatabase` | The database refuses the projection's work; `databaseFailure` says why | Fix the database. It is tried again every 30 seconds by itself; after an hour (`databaseGiveUpAfter`) it becomes a failure |
 | `DeliveryStatus.stopped` names the projection | The projection actor stopped; its events wait in the outbox | Find why in the log. Unmanaged: restart the node. Managed: its supervisor starts it again after 10 seconds |
 | `DeliveryStatus.behind` names it | It is slower than the writes; the bus holds what does not fit its window | Let it catch up; if it is far behind, rebuild it ([chapter 10](10-rebuilding-projections.md)); keep listeners cheap |
 | Nothing at all | It is not registered on the bus, or the bus has not started | [The event bus publishes nothing](#the-event-bus-publishes-nothing) |
-| A managed projection serves old data while `GetBuilds` shows a build in progress | It was started with `ServeStale` | By design: it switches once the new build has caught up |
+| A managed projection serves old data while `GetBuilds` shows a build in progress | It was started with `ServeStale` | By design: it switches once the new build has caught up. If it does not, `waitsFor` in the same answer says what the build waits for ([chapter 10](10-rebuilding-projections.md)) |
 
-> **Tip:** a projection created without `.withDispatcher(BlockingDispatcher.id)` says so at start:
+> **Tip:** a projection created without `.withDispatcher(BlockingDispatcher.projections)` says so at start:
 > "Projection ... runs its listener transactions on the default dispatcher". Fix that first: it
 > slows down everything else on the default dispatcher too.
 
@@ -297,7 +301,7 @@ val status = Await.result((cartsList ? GetProjectionStatus).mapTo[ProjectionStat
 status.failures.foreach { f =>
   println(f.aggregateType.simpleName + " " + f.aggregateId.asLong + " stuck at version " + f.version.asInt + ": " + f.error)
 }
-// ShoppingCart 43 stuck at version 1: PSQLException: ERROR: duplicate key value violates unique constraint ...
+// ShoppingCart 43 stuck at version 1: org.postgresql.util.PSQLException: SQLState 23505, constraint projection_unique_carts_idx_1, ...
 ```
 
 and after the fix is deployed:
@@ -335,7 +339,8 @@ Earlier, warnings like "Delivery waits for 1 minute: ...". `GetOutboxStatus` lis
   command bus registered for ..., cannot re-publish", because the type's command bus was built with
   another event bus than the one the poller uses.
 - **A subscriber far behind:** what it has not taken waits its turn in the store.
-- **In a cluster:** an event or state too large to reach the subscriber's node.
+- **In a cluster:** a large event or state that the subscriber's node cannot read; see
+  [below](#messagetoolargeexception-in-a-cluster).
 
 And one cause with no log at all: **no `OutboxPollerActor` was created.** Then events whose first
 delivery did not complete (a crash, a restart, a subscriber that was down) are never published
@@ -613,8 +618,13 @@ pekko.actor.serialization-bindings { "java.io.Serializable" = reactivecqrs }
 **What you see:** an ask fails at once with `MessageTooLargeException`: "A ... of ... bytes is too
 large to be sent between nodes; the limit is ... bytes". The sending node logs the class and the
 size, at most once per class every 10 seconds. A command of a `Sharded` type is answered
-`FailureResponse` instead. A delivery too large for a projection on another node leaves it behind
-for that aggregate, until the gap becomes a failed subscription after 10 minutes.
+`FailureResponse` instead.
+
+A delivery to a projection does not end like this: one that is too large goes by reference, and the
+projection's node reads it from the store. If that node does not know the aggregate type, the
+subscription fails with "The delivery was too large to be sent from its node, and this node has no command
+bus of ..., nor its context in ProjectionsSettings.contexts": add the type's context there, and retry the
+subscription.
 
 **Why:** a message between nodes must fit Pekko's frame, 256 KiB by default; the library's limit is
 8 KiB less, 248 KiB. On a single node nothing is serialized, so this shows up only in a cluster.
@@ -641,7 +651,6 @@ for that aggregate, until the gap becomes a failed subscription after 10 minutes
 - Turn on snapshots for long-lived aggregates; plan `SquashPolicy.keep` before the first squash.
 - Never rename or reshape a stored event class: add a `V2` next to it.
 - Run `StoredDataCheck` on a copy of production before every upgrade.
-- Watch `GetProjectionStatus`, `GetDeliveryStatus`, `GetOutboxStatus` and the metrics, and alert on
-  "Undelivered" and "gave up" in the log.
+- Watch `GetProblems` and the metrics, and alert on "Undelivered" and "gave up" in the log.
 
 That is the end of the book. Back to the [table of contents](README.md) whenever you need it.

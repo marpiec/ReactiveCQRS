@@ -147,6 +147,23 @@ class PostgresSubscriptionsStateSpec extends AnyFeatureSpec with GivenWhenThen w
       state.lastVersion(projection, SubscriptionType.EVENTS, id) mustBe AggregateVersion(2)
     }
 
+    Scenario("F305 a subscriber's versions are forgotten a part at a time, of every kind, and no other subscriber's") {
+      val state = newState()
+      val (cleared, kept) = ("cleared-in-parts-" + System.nanoTime(), "kept-" + System.nanoTime())
+      val ids = Vector.fill(5)(newAggregateId())
+      ids.foreach { id =>
+        advance(state, cleared, id, 0, 1)
+        advance(state, kept, id, 0, 1)
+      }
+      state.localTx { implicit session => state.newVersion(cleared, SubscriptionType.AGGREGATES, ids.head, AggregateVersion(0), AggregateVersion(1)) }
+
+      val parts = Iterator.iterate(state.clearVersions(cleared, None, 2))(at => state.clearVersions(cleared, at, 2)).takeWhile(_.isDefined).size
+
+      parts mustBe 3 // six versions, two at a time
+      newState().hasSubscriptions(cleared) mustBe false
+      newState().lastVersions(kept, SubscriptionType.EVENTS, ids).values.toSet mustBe Set(AggregateVersion(1))
+    }
+
     Scenario("a version that moved in the database without this cache is read again after the failed update (F77)") {
       Given("a subscription at version 3, which another writer moved to 5")
       val state = newState()

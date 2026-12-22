@@ -24,18 +24,18 @@ import scalikejdbc.{ConnectionPool, ConnectionPoolSettings}
 
 ConnectionPool.singleton("jdbc:postgresql://db.internal:5432/shop?tcpKeepAlive=true&socketTimeout=600&logServerErrorDetail=false",
   "shop", sys.env("SHOP_DB_PASSWORD"),
-  ConnectionPoolSettings(initialSize = 8, maxSize = 40, connectionTimeoutMillis = 5000L, validationQuery = "SELECT 1"))
+  ConnectionPoolSettings(initialSize = 8, maxSize = 64, connectionTimeoutMillis = 5000L, validationQuery = "SELECT 1"))
 ```
 
-Make the pool **at least as large as the blocking dispatcher** (32 threads by default, step 4): every
-owner and every database call of the library runs on that dispatcher, and each may hold a connection.
-The library's benchmarks use 40. And remember that PostgreSQL's `max_connections` must cover the pools
-of *all* your nodes.
+Give the pool **a connection for each thread that may want one**. By default those are the 32 threads
+of the blocking dispatcher, the 16 of the projections' and the 8 of the builds' (step 4), and 8 more that
+read aggregates while projections are rebuilt (`buildsAtOnce` × `restoreThreads`): 64 together. And
+remember that PostgreSQL's `max_connections` must cover the pools of *all* your nodes.
 
 > **Warning:** ScalikeJDBC's own default is a pool of 8 connections with a 5-second wait. Under load,
 > work that waits longer than that for a connection fails, and the caller of a command gets an
-> `EventHandlingError`. A node whose pool is smaller than its blocking dispatcher logs a warning
-> when it starts.
+> `EventHandlingError`. A node whose pool is smaller than that sum logs a warning, once, when it
+> starts: "The JDBC pool has 40 connections, and 64 threads may each want one: ...".
 
 The rest of that code guards against a database that stops answering: after a failover, a connection
 can wait for an answer that never comes, holding a thread of the library for ever.
@@ -112,28 +112,38 @@ bus refuses an id in another installation's range.
 
 ### 4. Size the dispatchers
 
-The library brings two thread pools of its own, in its `reference.conf`:
+The library brings four thread pools of its own, in its `reference.conf`. Each kind of work has its own
+threads, like lanes on a motorway: a slow report or a long rebuild never stands in front of a command.
 
 | Dispatcher | What runs on it | Default |
 |---|---|---|
-| `reactivecqrs.blocking-dispatcher` | aggregate owners and all the library's database work | 32 threads |
+| `reactivecqrs.blocking-dispatcher` | aggregate owners and the library's short database work; commands wait for it | 32 threads |
+| `reactivecqrs.projection-dispatcher` | projections: applying events and answering queries, one thread per projection at a time | 16 threads |
+| `reactivecqrs.build-dispatcher` | builds of projections, the drops of replaced tables, and the online jobs (step 7) | 8 threads |
 | `reactivecqrs.handler-dispatcher` | your command handlers | 32 threads |
 
 Override them in your `application.conf`:
 
 ```hocon
 reactivecqrs {
-  blocking-dispatcher.thread-pool-executor.fixed-pool-size = 40   # near the JDBC pool
-  handler-dispatcher.thread-pool-executor.fixed-pool-size = 64    # handlers that wait for I/O
+  # one JDBC connection for each thread of these three
+  blocking-dispatcher.thread-pool-executor.fixed-pool-size = 40
+  projection-dispatcher.thread-pool-executor.fixed-pool-size = 24
+  build-dispatcher.thread-pool-executor.fixed-pool-size = 8
+  # threads without a connection, for handlers that wait for I/O
+  handler-dispatcher.thread-pool-executor.fixed-pool-size = 64
 }
 ```
 
-Size the blocking dispatcher near your JDBC pool. Give the handler dispatcher more threads when your
+The defaults are starting points, chosen by estimate, not by a measurement; the metrics below tell you
+when to change them. Give the projections' dispatcher more threads when many projections are busy at once,
+and the JDBC pool as many more connections. Give the handler dispatcher more threads when your
 handlers wait (for another service, for a file), and about as many as you have cores when they
 compute.
 
-Projections do database work too, so create them on the blocking dispatcher:
-`Props(...).withDispatcher(BlockingDispatcher.id)` (`io.reactivecqrs.core.util.BlockingDispatcher`).
+A projection started through `Projections.start` runs on the projections' dispatcher by itself. One that
+you create yourself needs to be told:
+`Props(...).withDispatcher(BlockingDispatcher.projections)` (`io.reactivecqrs.core.util.BlockingDispatcher`).
 A projection left on the default dispatcher logs a warning when it starts.
 
 ### 5. Start one outbox poller and one squash scheduler
@@ -158,7 +168,8 @@ val squashScheduler = Singletons.start(system, "squashScheduler",
 - **The outbox poller** alone re-delivers events that some subscriber has not confirmed. It polls
   first after 10 seconds, then every 30 seconds; it asks for a re-publication 3 and 6 minutes after
   an event waits, reports it "undelivered" at 10 minutes, and then tries again every 30 minutes.
-  Events left over from before a restart go out at the first poll.
+  Events left over from before a restart go out at the first poll, and those stored before a node of the
+  cluster was lost, at the next one ([chapter 17](17-cluster.md)).
 - **The squash scheduler** squashes the aggregates of contexts that have an automatic squash rule
   (`SquashPolicy.automatic`, [chapter 14](14-squash.md)); `SquashTarget.of` refuses a context
   without one. It first runs after a minute, then every hour, at most 100 aggregates per type per
@@ -342,14 +353,27 @@ are safe for any metrics system. What you get:
 | `reactivecqrs.restore` | time | `type`, `from` | an owner read its aggregate, from a `snapshot` or from `events` |
 | `reactivecqrs.bus.waiting` | gauge | | a bus's deliveries in flight |
 | `reactivecqrs.bus.held` | gauge | | deliveries held back for subscribers that are behind |
-| `reactivecqrs.bus.behind` | gauge | `subscriber` | aggregates held for each subscriber; 0 when it keeps up |
+| `reactivecqrs.bus.behind` | gauge | `subscriber` | aggregates held for each subscriber; 0 when it keeps up. The tag is the name you started it under; a managed projection's builds count together |
 | `reactivecqrs.projection.applied` | count | `projection` | versions a projection applied |
+| `reactivecqrs.projection.age` | time | `projection` | how old the oldest event of a batch was when it was applied: how far the read model is behind |
+| `reactivecqrs.projection.query` | time | `projection` | how long a query held the projection's thread |
+| `reactivecqrs.projection.mailbox` | time | `projection` | how long a message waits in the projection's mailbox; high when it has too much to do |
+| `reactivecqrs.projection.transaction` | time | `projection`, `work` | how long a batch's transaction took, for a `build` or `live` |
+| `reactivecqrs.projection.batches` | count | `projection`, `work` | batches committed |
+| `reactivecqrs.projection.fallbacks` | count | `projection` | batches that failed together and were applied one aggregate at a time |
+| `reactivecqrs.projection.retries` | count | `projection`, `cause` | batches tried again, because of a `listener` or the `database` |
 | `reactivecqrs.projection.failed` | count | `projection` | aggregates a projection gave up on ([chapter 9](09-projection-failures.md)) |
+| `reactivecqrs.build.phase` | time | `projection`, `phase` | how long each phase of a build took ([chapter 21](21-rebuilds-and-repairs.md)); `Targeted` is a rebuild in place |
+| `reactivecqrs.build.retired` | time | `projection` | from the switch until the old build's tables were dropped |
 | `reactivecqrs.outbox.waiting` | gauge | | aggregates waiting in the outbox at each poll |
 | `reactivecqrs.outbox.given.up` | gauge | | aggregates the poller reported undelivered |
 | `reactivecqrs.outbox.republished` | count | | re-publications the poller asked for |
 | `reactivecqrs.outbox.read.abandoned` | count | | reads of the outbox given up after `readTimeout`: a connection no longer answers |
-| `reactivecqrs.message.too.large` | count | `class` | messages too large to cross nodes ([chapter 17](17-cluster.md)) |
+| `reactivecqrs.message.too.large` | count | `class` | messages too large to cross nodes, and refused ([chapter 17](17-cluster.md)) |
+| `reactivecqrs.message.by.reference` | count | `class` | large deliveries sent by reference, and read from the store by the other node |
+| `reactivecqrs.saga.step.retried` | count | `saga` | steps of a saga that failed and run again ([chapter 12](12-sagas.md)) |
+| `reactivecqrs.saga.write.failed` | count | `saga` | a saga's progress that could not be stored yet; it is tried on |
+| `reactivecqrs.ephemeral.dropped`, `reactivecqrs.ephemeral.materialized` | count | `type` | drafts kept in memory that were dropped unused, or stored |
 | `reactivecqrs.restore.failures` | gauge | | aggregates that cannot be restored, recorded (at each outbox poll) |
 | `reactivecqrs.online.job` | gauge | `job` | each online job's state: 0 waiting, 1 running, 2 done, 3 failed |
 | `reactivecqrs.online.job.progress` | gauge | `job` | how far it got: document tables indexed, spaces filled |
@@ -357,23 +381,70 @@ are safe for any metrics system. What you get:
 
 > **Tip:** three alerts cover most trouble: `reactivecqrs.outbox.given.up` above zero,
 > `reactivecqrs.bus.behind` growing for one subscriber, and `reactivecqrs.command` with
-> `outcome=Timeout` or `CommandHandlingError`.
+> `outcome=Timeout` or `CommandHandlingError`. When a read model feels slow, look at `projection.age`
+> (is it behind?), then at `projection.mailbox` and `projection.query` (is it too busy to answer?).
 
 > **Under the hood:** the full list, with when each measure is taken, is in
 > [ARCHITECTURE.md, section 14](../ARCHITECTURE.md). [Chapter 19](19-testing.md) shows
 > `RecordingMetrics`, which keeps the measures in memory for tests.
 
+### What is wrong right now?
+
+A good receptionist does not send you round ten offices; you ask one question at one desk. `Operations`
+is that desk. Start it on every node, and ask any of them:
+
+```scala
+import io.reactivecqrs.core.operations.{Operations, OperationsSources, Problems}
+import io.reactivecqrs.core.operations.Operations.GetProblems
+
+// On every node, under the same name; cartItems and orders are what Projections.start returned
+val operations = Operations.start(system, OperationsSources(eventBus, managed = () => Seq(cartItems, orders),
+  outboxPoller = Some(outboxPoller), eventStore = Some(eventStore)))
+
+(operations ? GetProblems).mapTo[Problems].foreach { answer =>
+  if (answer.problems.isEmpty) println("Every source answered, and nothing is wrong")
+  answer.problems.foreach(p => println(s"${p.severity} ${p.code.name} ${p.subject}: ${p.cause}"))
+}
+```
+
+Any node answers for the whole cluster: it asks every projection, the outbox poller, the store and each
+node's event bus, and gives you one list, the most urgent first. Each `Problem` has a `code` with a stable
+name, what it is about (`subject`), its `cause` in one line, `since` when, the read models it stops
+(`affects`), and what an operator can do (`actions`, such as `Retry`, `Skip` or `CheckDatabase`). It never
+contains the content of an event or a document. The `severity` tells you whether to get up:
+
+| `severity` | What it means | Examples of `code.name` |
+|---|---|---|
+| `NeedsOperator` | it stays until somebody acts | `RECORD_FAILS`, `RECORD_HAS_A_GAP`, `READ_MODEL_DOWN`, `DATABASE_NO_SPACE`, `EVENTS_UNDELIVERED`, `NODE_LOST` |
+| `RetriesItself` | it is tried again, and ends when its cause does | `DATABASE_NO_CONNECTION`, `DATABASE_LOCK`, `BUILD_WAITS_FOR_BUS`, `NO_ANSWER` |
+| `Information` | nothing waits for it | `SUBSCRIBER_BEHIND`, `BUILD_HELD`, `TABLES_NOT_DROPPED`, `VERSIONS_DIFFER` |
+
+**An empty list is good news you can trust.** A source that does not answer within 5 seconds
+(`answerWithin`) is a problem of its own in the list (`NO_ANSWER`, `NODE_SILENT`), so an empty list means
+that every source answered and none had a problem. A slow source may be asked more than once, so give your
+ask a timeout of about 30 seconds. Only what you name is asked: pass the projections you create yourself as
+`unmanaged`, and the runner of the online jobs (step 7) as `onlineJobs`.
+
+When the database makes everybody wait, the question is often *who holds the lock?* `GetProblems` answers
+it too: a session that others have waited for longer than a minute is listed as `DATABASE_LOCK`, with its
+process id, how long it has been so, and the tables it holds. You can also ask by yourself, with
+`DatabaseSessions.blocking(1.minute)`.
+
+> **Tip:** build your operators' page on `code.name`, `severity` and `actions`, with your own words for
+> each code, and keep `cause` for the details. The codes are listed in `ProblemCode.all`, so a test can
+> check that your guide has an entry for each.
+
 ### Status questions
 
-Some actors answer a status question you can ask at any time (from an admin page, a health endpoint,
-a support tool):
+`GetProblems` tells you what is wrong. To look closer at one part, ask the part itself, at any time (from
+an admin page, a health endpoint, a support tool):
 
 | Ask | Whom | Answer |
 |---|---|---|
 | `GetDeliveryStatus` | each node's event bus | `DeliveryStatus`: deliveries in flight, the latest that ended undelivered, stopped subscribers, deliveries held and the aggregates held per subscriber |
 | `GetOutboxStatus` | the outbox poller | `OutboxStatus`: aggregates waiting in the outbox, and those given up |
-| `GetProjectionStatus` | each projection | `ProjectionStatus`: failed aggregates, retries and gaps ([chapter 9](09-projection-failures.md)) |
-| `GetBuilds` | each managed projection | `Builds`: the active build and the one in progress ([chapter 10](10-rebuilding-projections.md)) |
+| `GetProjectionStatus` | each projection | `ProjectionStatus`: failed aggregates, retries, gaps, and a database that refuses its work ([chapter 9](09-projection-failures.md)) |
+| `GetBuilds` | each managed projection | `Builds`: the active build and the one in progress, what it waits for, and tables not dropped yet ([chapter 10](10-rebuilding-projections.md)) |
 | `GetBuildStatus` | each managed projection | `BuildStatus`: the running build's phase and how far it got, as its builder last reported (`reportedAt`), answered at once; `heldBy` while a hold keeps it waiting |
 | `GetSquashStatus` | the squash scheduler | `SquashStatus`: squashed, refused, still waiting |
 | `GetOnlineJobsStatus` | the online jobs' runner | `OnlineJobsStatus`: each job's state and counts, whether the build hold was released, and what the store lacks for builds |
@@ -402,6 +473,11 @@ node; ask each node's bus separately.
 | "Projection ... dropped the table ..." (a warning) | projection supervisor | a table named after the projection's stores that no build records was dropped ([chapter 21](21-rebuilds-and-repairs.md)) |
 | "Projection ...: no build records ...; they stay" (a warning) | projection supervisor | such tables were found, but nothing shows they were the projection's own (or the cleanup is off); drop them by hand if they are not another's |
 | "Projection ...: ... was there before build ... made it" (a warning) | projection registry | a new build found a table under its name, left by a build the registry does not have; it was dropped, and the build starts empty |
+| "Projection ... waits for the database: ..." (a warning) | projection | the database refuses its work, for the reason given; it is tried again every 30 seconds, and logged at most once a minute ([chapter 9](09-projection-failures.md)) |
+| "Projection ...: build ... could not be dropped; its tables stay, ..." (an error) | projection supervisor | the replaced build's tables are still there, often because of a lock; the drop is tried again every 10 minutes, and nothing waits for it |
+| "Projection ... could not clear ... for its rebuild: ..." (an error) | projection supervisor | a targeted rebuild could not start, and nothing was cleared; the line says whether it is tried again ([chapter 10](10-rebuilding-projections.md)) |
+| "Projection ...: ... did not confirm the subscriptions of build ..." (a warning) | projection supervisor | a node's event bus does not answer, so the build does not take over; it is asked again. Restart that node if it stays so |
+| "The JDBC pool has ... connections, and ... threads may each want one: ..." (a warning) | at start | the pool is too small for the dispatchers (steps 1 and 4) |
 | "Projection ...: the instance that serves stopped: ..." | projection supervisor | the projection answers nothing until its instance starts again; the line gives the cause, and `GetBuildStatus` answers `Starting` with it |
 | "Projection ...: build ... caught up with N failed subscriptions" (a warning) | projection supervisor | the new build has every event but does not take over; retry or skip the failures through `ToBuildInProgress` ([chapter 21](21-rebuilds-and-repairs.md)). Logged again when N changes |
 | "Restoring aggregate ... failed again, as recorded" (a warning) | aggregate owner | an aggregate already in `restoreFailures` was asked for again; the whole exception was logged when it was first recorded |
@@ -457,7 +533,16 @@ session's zone, which pgjdbc takes from the JVM.
 Watch, as for any busy PostgreSQL: connections in use (`pg_stat_activity`), autovacuum on the hot
 tables (`pg_stat_user_tables`), and table and index sizes. The hot tables are `events_to_publish`
 (the outbox: an insert and a delete per event), `subscriptions` (an update per event per projection)
-and `aggregates` (an update per command). Give them a low autovacuum scale factor, so it runs often.
+and `aggregates` (an update per command). Give the outbox a low autovacuum scale factor, so it runs often.
+Since 1.0.9 the library makes the other two with one, and with some free room in every page, so most
+updates leave the indexes alone. If your database is older, give it the same, once, at any time:
+
+```sql
+ALTER TABLE subscriptions SET (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.02);
+ALTER TABLE aggregates SET (fillfactor = 85, autovacuum_vacuum_scale_factor = 0.02);
+```
+
+Reads and writes go on meanwhile. The free room comes with the pages written from then on.
 
 ## When stored data is wrong
 
@@ -654,6 +739,9 @@ What to do:
 - **Watch the lag:** `bus.held` and `bus.behind`, `GetDeliveryStatus` and `GetProjectionStatus`.
 - **Keep projections cheap per event.** A listener that calls a slow outside service belongs in a saga
   or a projection of its own. Leave headroom between your command rate and your slowest projection.
+- **Do not fear a large outbox.** The poller reads at most a million rows at each end of it per poll
+  (`outboxRowsRead` of the event store), and the database ends that read after `readTimeout`, so a
+  backlog does not grow the poller's memory with it.
 - **Rebuild a projection that is far behind** ([chapter 10](10-rebuilding-projections.md)) instead
   of letting it catch up through the outbox at 1 000 aggregates per poll; or raise the poller's pace
   while it drains:
@@ -720,7 +808,8 @@ What to do:
     BuilderSettings(...))`);
   - bound the *bytes* of commands in flight at the edge, not just their count (for example, uploads
     at once × the largest document ≤ a quarter of the heap);
-  - in a cluster, raise the frame size above the largest event ([chapter 17](17-cluster.md)).
+  - in a cluster, a delivery above the frame size goes by reference, and the subscriber's node reads it
+    from the store; commands and answers of that size need a larger frame ([chapter 17](17-cluster.md)).
 
 <!-- snippet: cart/ProductionSpec.scala#largeEvents -->
 ```scala
@@ -796,7 +885,8 @@ Here are the changes it asks of a host, in the order you meet them.
    state and the subscriptions state included; the latter creates the table of failed subscriptions.
 10. Send each event bus `RegisterSubscribers` with every projection and listener, and run one
     `OutboxPollerActor` per system.
-11. Create projections on `BlockingDispatcher.id` and size the dispatchers (step 4). The id sequences
+11. Create the projections you start yourself on `BlockingDispatcher.projections`, and size the
+    dispatchers (step 4). The id sequences
     step by 10 000 from the first start; the library sets that itself.
 12. Start each read model through `Projections.start` ([chapter 10](10-rebuilding-projections.md)):
     use the `ActorRef` it returns for queries and `RegisterSubscribers`, name its tables with
@@ -810,8 +900,8 @@ Here are the changes it asks of a host, in the order you meet them.
 14. Set `reactivecqrs.installation-number` (step 3), make the uid generator with
     `UidGeneratorActor.postgres(system)`, and check that no code of yours reads an id as an `Int`.
 15. Set `pekko.cluster.app-version` per release, and add `ReadinessCheck` to your health checks.
-16. Plug in your metrics (`ReactiveMetrics(system).use(...)`), make the JDBC pool at least 32
-    connections, bound the commands in flight, and tune autovacuum for the hot tables.
+16. Plug in your metrics (`ReactiveMetrics(system).use(...)`), start `Operations` on every node, make
+    the JDBC pool large enough for the dispatchers (64 connections by default, step 1), bound the commands in flight, and tune autovacuum for the hot tables.
 
 **After the new version runs, in the background:**
 
@@ -833,8 +923,9 @@ squash and its audit archive ([chapter 14](14-squash.md)), a metadata envelope o
   time), the installation number, sized dispatchers, one poller and one scheduler per system, and the
   bus's subscribers. Heavy jobs run separately, in the background.
 - `StoredDataCheck` tells you before an upgrade whether the new version reads everything stored.
-- `ReactiveMetrics(system).use(...)` hands you the library's measures; status questions and a short
-  list of log lines tell you when something waits or fails.
+- `ReactiveMetrics(system).use(...)` hands you the library's measures; `GetProblems` tells you in one
+  answer what is wrong in the whole cluster, and status questions and a short list of log lines show the
+  details.
 - Under load: bound commands at the edge, keep projections cheap, keep aggregates short (snapshots
   and squash help), keep documents out of events, and move long work out of commands.
 - Every number in this chapter says where it came from: measured once on one machine, or estimated.
