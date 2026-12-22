@@ -7,15 +7,21 @@ Notable changes of ReactiveCQRS, newest first. Dates are DD/MM/YYYY.
 - **Fixed: a push subscriber could miss an update at the switch to a rebuilt read model** (F406, chapters 11 and 21). The
   replaced build now hands its subscriptions over first, finishes what the event buses sent it and pushes it; what the new
   one has for them meanwhile follows. An update may come twice around a switch, the newest last. The replaced build has
-  `ProjectionsSettings.handoverWithin` (30 seconds) for it, then it is made to stop. Subscriptions still live in memory:
+  `ProjectionsSettings.handoverWithin` (30 seconds) for it. If it does not finish, or more than 10 000 updates wait for it, it
+  pushes nothing more, and its subscribers get `ProjectionSubscriptionsCancelled`: they subscribe again and reload (F407).
+  Subscriptions still live in memory:
   a node that stops loses them, as before.
+- **Fixed: renewals, cancels and the limit of subscriptions around a switch** (F408, F409). A renewal that comes ahead of the
+  subscriptions is always answered, a listener whose id another takes is told, and the 100 000 subscriptions a projection keeps
+  include those handed over: beyond them, those renewed longest ago are answered `ProjectionSubscriptionsCancelled`.
 - **Fixed: after a rollback, a read model that could not forget what was deleted for good counted as up to date** (F311, F405).
   A projection without `clearForRebuild` keeps such documents. It now says so until it is built again, also across restarts:
   `GetBuilds` with `ActiveWork.ReplacementRequired`, `GetProblems` with the new code `READ_MODEL_NEEDS_REBUILD` and action
   `Rebuild` (`RebuildProjection`). Purges are refused until then.
 - **Fixed: a read that never ended held a build up for ever** (F404). The bulk pass waits `BuilderSettings.restoreTimeout` (2
   minutes) for an aggregate, then reads the page again, waiting twice as long each time in a row, so one that only takes
-  long is read in the end. The log and the status name the aggregate.
+  long is read in the end. The log and the status name the aggregate, or, when reads that do not end hold every reader,
+  those reads (F410); `socketTimeout` in the JDBC URL ends them.
 - **Fixed: deliveries lost in the middle of a very large outbox were not re-published while older ones could not be delivered**
   (F403). Beside the oldest and the newest, each poll goes on through what waits between them, a quarter of
   `maxRepublishPerPoll` aggregates at a time. `EventStoreState.readOutbox` takes the number as `walk`.

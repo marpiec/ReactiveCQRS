@@ -917,6 +917,41 @@ class ProjectionBuilderSpec extends CommonSpec {
       documents(store, notes).keySet mustBe notes.toSet
     }
 
+    Scenario("F410 when reads that do not end hold every reader, the build says which, not that the one waiting for a reader is slow, and goes on once one ends") {
+      val live = new Live(Nil)
+      val notes = (1 to 5).map(n => live.create("held " + n))
+      live.delivered(notes)
+      val released = new java.util.concurrent.CountDownLatch(1)
+      val (now, most) = (new java.util.concurrent.atomic.AtomicInteger, new java.util.concurrent.atomic.AtomicInteger)
+      val source = new ReplaySource(noteContext.asInstanceOf[AggregateContext[Any]], eventStore) {
+        override def stateAt(id: AggregateId, version: Option[AggregateVersion]): Any = {
+          most.accumulateAndGet(now.incrementAndGet(), (a, b) => math.max(a, b))
+          try {
+            if (notes.take(2).contains(id)) while (released.getCount > 0) try released.await() catch { case _: InterruptedException => () }
+            super.stateAt(id, version)
+          } finally now.decrementAndGet()
+        }
+      }
+      val store = lines("m4b_held")
+      val target = onBlocking(Props(new NoteStates("m4b-held", subscriptions, store)))
+      val log = new LogCapture(system)
+      new Thread(() => { // `build` waits for the end
+        val until = System.nanoTime() + 15.seconds.toNanos
+        while (log.containing("all 2 readers").isEmpty && System.nanoTime() < until) Thread.sleep(20)
+        released.countDown()
+      }).start()
+      try {
+        build(target, "m4b-held", settings = BuilderSettings(retryAfter = 50.millis, restoreTimeout = 200.millis, restoreThreads = 2),
+          replaySources = Map(AggregateType.of[BuildNote] -> source))
+        val waits = log.containing("all 2 readers")
+        waits must not be empty
+        notes.take(2).foreach(n => waits.head.toString must include("BuildNote " + n.asLong))
+        log.containing("BuildNote " + notes.head.asLong + " of 1 events took longer") must have size 1 // its own read, once
+      } finally log.close()
+      most.get mustBe 2
+      documents(store, notes).keySet mustBe notes.toSet
+    }
+
     Scenario("B3 a long history holds up its own thread only: the others read on past it, and the order stays") {
       val live = new Live(Nil)
       val notes = (1 to 30).map(n => live.create("window " + n))

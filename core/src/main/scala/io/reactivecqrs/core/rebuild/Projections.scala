@@ -1160,7 +1160,9 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
   // asked again until they answer.
   private def removeNow(old: ActorRef): Unit = removing.get(old).foreach { waiting =>
     log.warning("Projection " + spec.name + ": the replaced build " + retiring.get(old).fold("stopped")(b => s"${b.number} did not finish in ${settings.handoverWithin}") +
-      "; it is taken off the event bus of " + waiting.map(_.path.address).mkString(", ") + " at once, and its push subscribers may miss an update")
+      "; it is taken off the event bus of " + waiting.map(_.path.address).mkString(", ") + " at once, and its push subscribers are told to subscribe again, as they may miss an update")
+    // F407: ahead of the buses, which drop what they still had for the old one: its successor's own limit may end later.
+    (active.map(_.ref) ++ retiring.keys).foreach(_ ! HandoverEnds(old))
     waiting.foreach(_ ! RemoveSubscriber(old))
     removeNowIn(settings.restartAfter, old)
   }

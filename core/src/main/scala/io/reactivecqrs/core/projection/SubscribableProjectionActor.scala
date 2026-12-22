@@ -1,6 +1,7 @@
 package io.reactivecqrs.core.projection
 
 import java.time.{Duration, Instant}
+import java.util.concurrent.ConcurrentHashMap
 
 import org.apache.pekko.actor.{ActorRef, Cancellable, Terminated}
 import io.reactivecqrs.core.projection.SubscribableProjectionActor._
@@ -20,7 +21,7 @@ object SubscribableProjectionActor {
   val MaxSubscriptions = 100000
   val MaxCachedUpdates = 10000
   /** F406: the most updates a new build keeps for the subscribers of the one it replaces while that one stops; at that
-    * many it waits no longer. */
+    * many it waits no longer (F407). */
   val MaxHeldUpdates = 10000
 
   /** To a subscriber: its subscription is registered under `subscriptionId`. */
@@ -33,7 +34,9 @@ object SubscribableProjectionActor {
   /** Keeps a subscription alive for another `subscriptionTTL`; from anyone but its listener, answered as cancelled (F241). */
   case class RenewSubscription(subscriptionId: String)
 
-  /** To a subscriber: these subscriptions ended (cancelled, or their id was taken by another subscriber). */
+  /** To a subscriber: these subscriptions ended (cancelled, their id was taken by another subscriber, there are too many,
+    * or updates of them may be lost, F407): one that still wants its updates subscribes again and reads anew what it
+    * shows. */
   case class ProjectionSubscriptionsCancelled(subscriptions: List[String])
 
   /** To a subscriber: an update its filter let through, as the filter made it. */
@@ -50,12 +53,24 @@ object SubscribableProjectionActor {
   private case class SendUpdate(update: Any, typeName: String)
 
   // F406, between the instances of two builds at a switch.
-  /** To the instance replaced: `subscriptionId` ended in its successor (cancelled `by` its listener), or was taken again
-    * there (`None`): it pushes for it no longer. */
-  private case class EndedInSuccessor(subscriptionId: String, by: Option[ActorRef])
-  /** To the instance replaced: the successor waits no longer and pushes for every subscription itself. */
-  private case object StopPushing
-  private case class HandoverEnds(predecessor: ActorRef)
+  /** To the instance replaced: `listener`'s subscription ended in its successor: it pushes for it no longer. */
+  private case class EndedInSuccessor(subscriptionId: String, listener: ActorRef)
+  /** To the instance replaced: `listener` took `subscriptionId` in its successor, which pushes for it. */
+  private case class TakenInSuccessor(subscriptionId: String, listener: ActorRef)
+  /** To the successor, from the instance replaced as it retires: it has pushed all it had. */
+  private case object PushedAll
+  /** To the successor of one that was replaced itself: updates of these subscriptions may be lost (F407). */
+  private case class UpdatesMissed(subscriptionIds: Set[String])
+
+  /** F407: what each push of an instance goes through. Its successor closes it, so that from then on the instance pushes
+    * nothing, also when it is held up and reads no message, and what the successor pushes comes after all of it: the
+    * instances of two builds are always in one JVM, as their supervisor's children. */
+  private class PushGate {
+    private var open = true
+    def push(send: => Unit): Unit = synchronized(if (open) send)
+    def close(): Unit = synchronized { open = false }
+  }
+  private val gates = new ConcurrentHashMap[ActorRef, PushGate]() // of the instances that run
 
   /** What an instance does for the subscriptions of the one it replaces until that one stops: `held` are the updates it
     * has for them, `handed` their ids (none before they came: what it applies until then its predecessor gets as well). */
@@ -63,7 +78,7 @@ object SubscribableProjectionActor {
     var received = false
     val handed = mutable.HashSet[String]()
     val held = mutable.ArrayBuffer[SendUpdate]()
-    // Asked of this instance before the subscriptions came: ids with who asked.
+    // Asked of this instance before the subscriptions came: ids with who asked; at most `maxSubscriptions` each (F409).
     var cancelled = Set[(String, ActorRef)]()
     var renewed = Set[(String, ActorRef)]()
   }
@@ -100,10 +115,8 @@ abstract class SubscribableProjectionActor(updatesCacheTTL: Duration = Duration.
       val (others, own) = subscriptionsToCancel.partition(id => subscriptions.get(id).exists(_.listener != sender()))
       if (others.nonEmpty) log.warning("Projection " + projectionName + ": " + sender() + " may not cancel subscriptions of another listener: " + others.mkString(", "))
       own.foreach(handleUnsubscribe)
-      handover.foreach { h =>
-        if (!h.received) h.cancelled ++= own.map(_ -> sender())
-        own.foreach(id => h.predecessor ! EndedInSuccessor(id, Some(sender())))
-      }
+      own.foreach(endInPredecessor(_, sender()))
+      handover.filter(_.cancelled.size > maxSubscriptions).foreach(takeOverNow(_, "too many cancellations wait for its subscriptions"))
       sender() ! ProjectionSubscriptionsCancelled(own)
     case RenewSubscription(subscriptionId) => renewSubscription(subscriptionId)
     case ClearIdleSubscriptions => clearIdleSubscriptions()
@@ -112,26 +125,36 @@ abstract class SubscribableProjectionActor(updatesCacheTTL: Duration = Duration.
       case Some(h) => deliverDuringHandover(h, update)
     }
     case SubscriptionsHandedOver(handed) => takeOver(handed)
-    case EndedInSuccessor(id, by) => if (subscriptions.get(id).exists(s => by.forall(_ == s.listener))) handleUnsubscribe(id)
-    case StopPushing => subscriptions.keys.toVector.foreach(handleUnsubscribe)
-    case HandoverEnds(predecessor) => handover.filter(_.predecessor == predecessor).foreach { h =>
-      log.warning("Projection " + projectionName + ": the replaced build still runs; its subscribers get their updates from the new one now, " +
-        h.held.size + " that waited first")
-      endHandover(h)
+    case EndedInSuccessor(id, listener) =>
+      if (subscriptions.get(id).exists(_.listener == listener)) handleUnsubscribe(id)
+      endInPredecessor(id, listener)
+    case TakenInSuccessor(id, listener) =>
+      // F408: once handed over, the successor tells the one that had it.
+      if (replacedBy.isEmpty) subscriptions.get(id).filter(_.listener != listener).foreach(cancelled)
+      handleUnsubscribe(id)
+      handover.foreach(_.predecessor ! TakenInSuccessor(id, listener))
+    case PushedAll => handover.filter(_.predecessor == sender()).foreach(endHandover)
+    case UpdatesMissed(ids) => handover.filter(_.predecessor == sender()).foreach { h =>
+      val missed = ids.filter(h.handed.contains) // one made here since missed nothing
+      h.handed --= missed
+      toldToReload(missed)
     }
-    case Terminated(predecessor) if handover.exists(_.predecessor == predecessor) => handover.foreach(pushHeld) // it pushed all it had
+    case Terminated(predecessor) if handover.exists(_.predecessor == predecessor) => handover.foreach(takeOverNow(_, "it stopped before it had pushed all"))
     case Terminated(listener) if byListener.contains(listener) => byListener.get(listener).toList.flatten.foreach(handleUnsubscribe)
   }
 
   override protected def onRetired(successor: Option[ActorRef]): Unit = {
-    handover.foreach(endHandover) // replaced itself, before the one it replaced stopped
+    handover.foreach(takeOverNow(_, "the one that replaced it retires first"))
     if (replacedBy.isEmpty) successor.foreach(onReplacedBy)
+    replacedBy.foreach(_ ! PushedAll)
   }
 
   // ************** The switch to a new build (F406)
 
   private var handover: Option[Handover] = None // while the instance this one replaces still runs
   private var replacedBy: Option[ActorRef] = None // which has its subscriptions; it pushes for them until it stops
+  private var takenOverFrom: Option[ActorRef] = None // the one this instance waited no longer for: it pushes nothing any more
+  private val gate = gates.computeIfAbsent(self, _ => new PushGate)
 
   private[projection] override def onReplacedBy(successor: ActorRef): Unit = {
     replacedBy = Some(successor)
@@ -143,49 +166,102 @@ abstract class SubscribableProjectionActor(updatesCacheTTL: Duration = Duration.
     handover = Some(new Handover(predecessor, context.system.scheduler.scheduleOnce(within, self, HandoverEnds(predecessor))(context.dispatcher)))
   }
 
+  private[projection] override def onHandoverEnds(predecessor: ActorRef): Unit =
+    handover.filter(_.predecessor == predecessor).foreach(takeOverNow(_, "it did not finish in time"))
+
   // One this instance has already was taken again here, under the same id: the newer one stays.
   private def takeOver(handed: Seq[SubscriptionInfo]): Unit = {
     val (taken, fresh) = handed.partition(s => subscriptions.contains(s.subscriptionId))
-    taken.filter(s => subscriptions(s.subscriptionId).listener != s.listener).foreach(s => s.listener ! ProjectionSubscriptionsCancelled(List(s.subscriptionId)))
-    handover match {
-      case None => fresh.foreach(add)
-      case Some(h) =>
+    taken.filter(s => subscriptions(s.subscriptionId).listener != s.listener).foreach(cancelled)
+    // F407: handed over after this one stopped waiting for it: what was applied meanwhile was pushed to none of them.
+    if (takenOverFrom.contains(sender())) fresh.foreach(cancelled)
+    else {
+      val now = Instant.now()
+      def asked(ids: Handover => Set[(String, ActorRef)], s: SubscriptionInfo): Boolean = handover.exists(ids(_).contains(s.subscriptionId -> s.listener))
+      val wanted = fresh.filterNot(asked(_.cancelled, _)).map(s => if (asked(_.renewed, s)) s.copy(renewal = now) else s)
+      val added = admitted(wanted)
+      added.foreach(add)
+      handover.foreach { h =>
+        h.handed ++= added.iterator.map(_.subscriptionId)
         h.received = true
-        fresh.filterNot(s => h.cancelled.contains(s.subscriptionId -> s.listener)).foreach { s =>
-          add(if (h.renewed.contains(s.subscriptionId -> s.listener)) s.copy(renewal = Instant.now()) else s)
-          h.handed += s.subscriptionId
-        }
+        answerRenewals(h)
+      }
+      replacedBy.foreach(_ ! SubscriptionsHandedOver(added)) // replaced itself before they came
     }
-    replacedBy.foreach(_ ! SubscriptionsHandedOver(fresh)) // replaced itself before they came
+  }
+
+  // F409: as many as there is room for, those renewed last first; the others are told, and the one replaced pushes for
+  // them no more.
+  private def admitted(wanted: Seq[SubscriptionInfo]): Seq[SubscriptionInfo] = {
+    val room = math.max(maxSubscriptions - subscriptions.size, 0)
+    if (wanted.size <= room) wanted else {
+      val (kept, refused) = wanted.sortBy(_.renewal)(Ordering[Instant].reverse).splitAt(room)
+      log.warning("Projection " + projectionName + " holds " + maxSubscriptions + " subscriptions; " + refused.size + " of the replaced build are refused")
+      refused.foreach { s =>
+        handover.foreach(_.predecessor ! EndedInSuccessor(s.subscriptionId, s.listener))
+        cancelled(s)
+      }
+      kept
+    }
+  }
+
+  private def cancelled(s: SubscriptionInfo): Unit = s.listener ! ProjectionSubscriptionsCancelled(List(s.subscriptionId))
+
+  // Its listener ended it: the one replaced pushes for it no more, nor hands it over.
+  private def endInPredecessor(subscriptionId: String, listener: ActorRef): Unit = handover.foreach { h =>
+    if (!h.received) {
+      h.cancelled += subscriptionId -> listener
+      h.renewed -= subscriptionId -> listener
+    }
+    h.predecessor ! EndedInSuccessor(subscriptionId, listener)
+  }
+
+  // F408: who renewed one that did not come, or is another's, subscribes again (F133).
+  private def answerRenewals(h: Handover): Unit = {
+    h.renewed.filterNot { case (id, listener) => subscriptions.get(id).exists(_.listener == listener) }
+      .foreach { case (id, listener) => listener ! ProjectionSubscriptionsCancelled(List(id)) }
+    h.renewed = Set.empty
+    h.cancelled = Set.empty
   }
 
   // The subscriptions made here get it now. It waits for the others only while there is one of its type.
   private def deliverDuringHandover(h: Handover, update: SendUpdate): Unit = {
     deliverUpdate(update.update, update.typeName, id => !h.handed.contains(id))
     if (h.handed.nonEmpty && subscriptionsPerType.get(update.typeName).exists(_.exists(h.handed.contains))) h.held += update
-    if (h.held.size >= MaxHeldUpdates) {
-      log.warning("Projection " + projectionName + ": " + h.held.size + " updates wait for the replaced build to stop; they are pushed now")
-      endHandover(h)
-    }
+    if (h.held.size >= MaxHeldUpdates) takeOverNow(h, "too many updates wait for it")
   }
 
-  // The one replaced did not stop yet: from now on this one pushes for its subscriptions too.
+  // The one replaced has pushed all it had: what waited for that comes after it.
   private def endHandover(h: Handover): Unit = {
-    context.unwatch(h.predecessor)
-    h.predecessor ! StopPushing
-    pushHeld(h)
-  }
-
-  private def pushHeld(h: Handover): Unit = {
     handover = None
     h.end.cancel()
+    context.unwatch(h.predecessor)
     h.held.foreach(update => pushUpdate(update.update, update.typeName, h.handed.contains))
-    // The one replaced stopped before it handed any over: who renewed one meanwhile subscribes again (F133).
-    if (!h.received) h.renewed.filterNot { case (id, _) => subscriptions.contains(id) }
-      .foreach { case (id, listener) => listener ! ProjectionSubscriptionsCancelled(List(id)) }
+    answerRenewals(h)
+  }
+
+  // F407: it waits no longer for the one replaced, which pushes nothing from now on. That one may have had updates that
+  // this one applied before the switch, so nobody can tell what its subscribers miss: they are told to subscribe again.
+  private def takeOverNow(h: Handover, why: String): Unit = {
+    Option(gates.get(h.predecessor)).foreach(_.close())
+    takenOverFrom = Some(h.predecessor)
+    log.warning("Projection " + projectionName + " waits no longer for the replaced build to push its last updates (" + why + "): " + h.held.size +
+      " that waited are pushed, and its " + h.handed.size + " subscribers are told to subscribe again, as they may miss some")
+    endHandover(h)
+    toldToReload(h.handed.toSet)
+  }
+
+  // Of one replaced itself, its successor has them, and tells them once this one has pushed all.
+  private def toldToReload(ids: Set[String]): Unit = if (ids.nonEmpty) {
+    if (replacedBy.isEmpty) ids.flatMap(subscriptions.get).groupBy(_.listener).foreach { case (listener, ended) =>
+      listener ! ProjectionSubscriptionsCancelled(ended.map(_.subscriptionId).toList)
+    } else replacedBy.foreach(_ ! UpdatesMissed(ids))
+    ids.foreach(handleUnsubscribe)
   }
 
   override protected def receiveUpdate = super.receiveUpdate orElse receiveSubscription
+
+  private[projection] def maxSubscriptions: Int = MaxSubscriptions // for tests
 
   private val subscriptions = mutable.HashMap[String, SubscriptionInfo]()
   private val subscriptionsPerType = mutable.HashMap[String, mutable.LinkedHashSet[String]]()
@@ -198,6 +274,7 @@ abstract class SubscribableProjectionActor(updatesCacheTTL: Duration = Duration.
   override def postStop(): Unit = {
     ticks.cancel()
     handover.foreach(_.end.cancel())
+    gates.remove(self)
     super.postStop()
   }
 
@@ -217,15 +294,15 @@ abstract class SubscribableProjectionActor(updatesCacheTTL: Duration = Duration.
       // F161: an id used again replaces its subscription; a listener it took the id from is told it is cancelled.
       subscriptions.get(subscriptionId).filter(_.listener != listener)
         .foreach(replaced => replaced.listener ! ProjectionSubscriptionsCancelled(List(subscriptionId)))
-      if (subscriptions.size >= MaxSubscriptions && !subscriptions.contains(subscriptionId)) {
-        log.warning("Projection " + projectionName + " holds " + MaxSubscriptions + " subscriptions; " + subscriptionId + " is refused")
+      if (subscriptions.size >= maxSubscriptions && !subscriptions.contains(subscriptionId)) {
+        log.warning("Projection " + projectionName + " holds " + maxSubscriptions + " subscriptions; " + subscriptionId + " is refused")
         listener ! ProjectionSubscriptionsCancelled(List(subscriptionId))
         return
       }
       add(SubscriptionInfo(subscriptionId, listener, filter, typeName, Instant.now()))
       handover.foreach { h =>
         h.handed -= subscriptionId
-        h.predecessor ! EndedInSuccessor(subscriptionId, None)
+        h.predecessor ! TakenInSuccessor(subscriptionId, listener)
       }
 
       listener ! SubscribedForProjectionUpdates(subscriptionId)
@@ -288,7 +365,7 @@ abstract class SubscribableProjectionActor(updatesCacheTTL: Duration = Duration.
       subscriptionsPerType.get(typeName).iterator.flatten.filter(to).flatMap(subscriptions.get).foreach { subscription =>
         // F161: each subscription on its own: a filter that throws keeps the update from no other.
         Try(subscription.acceptor.asInstanceOf[Any => Option[_]](u)) match { // and translate data to message for subscriber
-          case Success(result) => result.foreach(r => subscription.listener ! SubscriptionUpdated(subscription.subscriptionId, r)) // and send message if not None
+          case Success(result) => result.foreach(r => gate.push(subscription.listener ! SubscriptionUpdated(subscription.subscriptionId, r))) // and send message if not None
           case Failure(e) => log.error(e, "Projection " + projectionName + ": the filter of subscription " + subscription.subscriptionId + " failed on an update")
         }
       }
@@ -302,7 +379,7 @@ abstract class SubscribableProjectionActor(updatesCacheTTL: Duration = Duration.
   // F241: so is one that is not the subscription's listener, which keeps it from keeping another's subscription alive.
   private def renewSubscription(subscriptionId: String): Unit = {
     subscriptions.get(subscriptionId).filter(_.listener == sender()) match {
-      case None if handover.exists(!_.received) => handover.foreach(_.renewed += subscriptionId -> sender()) // F406: it may be on its way
+      case None if handover.exists(h => !h.received && h.renewed.size < maxSubscriptions) => handover.foreach(_.renewed += subscriptionId -> sender()) // F406: it may be on its way
       case None => sender() ! ProjectionSubscriptionsCancelled(List(subscriptionId))
       case Some(subscription) => subscriptions += subscriptionId -> subscription.copy(renewal = Instant.now())
     }

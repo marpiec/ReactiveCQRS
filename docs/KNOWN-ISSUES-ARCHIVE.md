@@ -8,6 +8,47 @@ lists them all. Each entry is as it was when it was closed. Severity and confide
 
 ### Managed projections in 1.0.10
 
+#### F407 — After a switch whose old build did not finish in time, a subscriber can end with an older state than it was shown
+- **High, confirmed by its tests** · **Fixed for 1.0.12** (22/12/2026, unreleased) · `SubscribableProjectionActor`
+- Continues F406. At `handoverWithin`, or with 10 000 updates waiting, the new build sent the old one `StopPushing` and pushed at
+  once. An old build held up in a listener still had updates queued before that message, and pushed them on waking, after the newer
+  ones. One that stopped by itself dropped what it had queued, and one that handed its subscriptions over after the limit left them
+  without the updates applied meanwhile, both without a word.
+- **Fix:** every push goes through a gate of its instance (`PushGate`), which its successor closes in place, without a message, so nothing of the old build comes
+  after the new one's. As the updates it still had may be lost, its subscribers get `ProjectionSubscriptionsCancelled`:
+  they subscribe again and reload. A switch whose old build finishes (it says so, `PushedAll`) loses nothing and tells nobody.
+- **Test:** `SubscribablePushSpec`: those of F407 (three seen red).
+- **Found:** the [review of 1.0.11](REVIEW-1.0.11.md).
+
+#### F408 — A renewal sent to a new build at its switch can stay without an answer
+- **Medium, confirmed by its tests** · **Fixed for 1.0.12** (22/12/2026, unreleased) · `SubscribableProjectionActor.takeOver`
+- A renewal that came before the old build's subscriptions was answered only if they never came. Of one that was not among them, or was
+  another listener's, nobody heard. Nor did a listener whose id another took at the new build before they came.
+- **Fix:** they are answered `ProjectionSubscriptionsCancelled` once the subscriptions came (`answerRenewals`), and the listener that lost its
+  id is told (`TakenInSuccessor`). A cancel reaches every build that still runs, also with three in a row.
+- **Test:** `SubscribablePushSpec`: those of F408 and F409 (seen red), and the three builds in a row.
+- **Found:** the review of 1.0.11, and the tests of its fixes.
+
+#### F409 — The subscriptions handed over at a switch pass the limit of subscriptions
+- **Medium, confirmed by its test** · **Fixed for 1.0.12** (22/12/2026, unreleased) · `SubscribableProjectionActor.admitted`
+- `MaxSubscriptions` (100 000, F216) was checked for a new subscription only, and what was asked before they came was kept without a limit.
+- **Fix:** those made at the new build stay, then those renewed last, as many as fit; each other listener is told
+  `ProjectionSubscriptionsCancelled`. As many renewals and cancels wait at most: a renewal beyond is answered at once, and too many cancels
+  end the wait as at the limit of time (F407), so none is lost.
+- **Test:** `SubscribablePushSpec`: that of F409 (seen red).
+- **Found:** the review of 1.0.11.
+
+#### F410 — A build whose readers are all stuck blames an aggregate whose read never began
+- **Medium, confirmed by its test** · **Fixed for 1.0.12** (22/12/2026, unreleased) · `ProjectionBuilder.firstSteps`
+- Continues F404. A read that heeds no interrupt keeps its thread after it was given up. With every reader so taken, the next aggregate
+  timed out in the queue, was reported as slow, and each time doubled the wait.
+- **Fix:** the log and the status name the reads that hold the readers and for how long, and `socketTimeout`, which ends them; only a
+  read that began makes the next wait longer. The readers stay as many as they are: a read that never ends still needs `socketTimeout`.
+- **Test:** `ProjectionBuilderSpec`: that of F410 (seen red).
+- **Found:** the review of 1.0.11, which also asked for a measurement of what F403 keeps between polls: with 250 aggregates walked a poll, 200 000 or
+  1 000 000 waiting, 21 to 29 ms and 25 MB more a poll, once in 30 seconds (measured on 22/12/2026 on the developer's computer, without the
+  database, 30 polls each); left as it is.
+
 #### F406 — A push subscriber misses what is committed while a replaced build is taken off the event buses
 - **Medium, confirmed by its tests** · **Fixed for 1.0.11** (22/12/2026, unreleased) · `ProjectionSupervisor.switchNow`, `SubscribableProjectionActor`, `EventsBusActor`
 - The new build applied events from the switch on, but got the push subscriptions only when the old one was retired, once every
@@ -16,7 +57,7 @@ lists them all. Each entry is as it was when it was closed. Severity and confide
 - **Fix:** the old build hands its subscriptions over first (`ReplacedBy`), and only then do the buses let it go, each once it answered
   all it was sent or held for it (`RemoveOnceAnswered`). The new one holds its updates for those subscriptions until the old one stopped
   (`Replaces`; at most `handoverWithin` and 10 000 updates). So an event reaches the old build, or finds the subscriptions at the new one.
-  An update can come twice, the newest last.
+  An update can come twice, the newest last; where the old one does not finish in time, see F407.
 - **Left:** what lives in memory only: a node that stops, a singleton that moves. An event whose publication comes after the switch though
   the new build read it from the store before (its owner's node stopped between the commit and the publication), and versions a squash
   replaced while the old build still had to read them (F365), are in the read model and pushed to nobody. `ServeStale` pushes nothing while it builds.

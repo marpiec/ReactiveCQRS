@@ -10,7 +10,7 @@ import io.reactivecqrs.core.eventbus.EventsBusActor
 import io.reactivecqrs.core.eventbus.EventsBusActor.RegisterSubscribers
 import io.reactivecqrs.core.eventstore.{AggregateScope, EventStoreState, PostgresEventStoreState, StoredAggregate}
 import io.reactivecqrs.core.metrics.{Metrics, ReactiveMetrics, RecordingMetrics}
-import io.reactivecqrs.core.projection.SubscribableProjectionActor.{SubscribedForProjectionUpdates, SubscriptionUpdated}
+import io.reactivecqrs.core.projection.SubscribableProjectionActor.{ProjectionSubscriptionsCancelled, SubscribedForProjectionUpdates, SubscriptionUpdated}
 import io.reactivecqrs.core.projection._
 import io.reactivecqrs.core.rebuild.ProjectionBuilder.{BuildCaughtUp, BuildStatus, BuilderSettings, GetBuildStatus}
 import io.reactivecqrs.core.rebuild.ProjectionSupervisor._
@@ -852,8 +852,11 @@ class ProjectionsSpec extends CommonSpec {
           ref.askFor[PurgeCheckAnswer](PurgeCheck(SpaceId(0)), 5.seconds).refusal.get must include("built again")
           if (attempt == 2) {
             ref.askFor[Any](RebuildProjection, 5.seconds) mustBe a[RebuildStarted]
-            Iterator.continually(builds(ref)).takeWhile(_.active.exists(_.number == 1)).filter(_.building.isDefined)
-              .foreach(_.activeWork mustBe None) // F405: nobody has to ask for what is being done
+            Iterator.continually(builds(ref)).takeWhile(_.active.exists(_.number == 1)).filter(_.building.isDefined).foreach { during =>
+              during.activeWork mustBe None // F405: nobody has to ask for what is being done
+              val purge = ref.askFor[PurgeCheckAnswer](PurgeCheck(SpaceId(0)), 5.seconds)
+              if (builds(ref).active.exists(_.number == 1)) purge.refusal must not be empty // and it is safe meanwhile
+            }
             awaitAssert(linesOf(ref, note) mustBe None, 20.seconds)
             awaitAssert(registry.projection(name).flatMap(_.pendingTarget) mustBe None, 10.seconds)
           }
@@ -1188,6 +1191,7 @@ class ProjectionsSpec extends CommonSpec {
 
       listener.expectNoMessage(1.second)
       listener.expectMsg(5.seconds, SubscriptionUpdated("subscription", NoteLines("silent", Vector("a", "b"))))
+      listener.expectMsg(5.seconds, ProjectionSubscriptionsCancelled(List("subscription"))) // F407
       bus.fishForSpecificMessage(5.seconds) { case EventsBusActor.RemoveSubscriber(`old`, false) => () }
       bus.fishForSpecificMessage(5.seconds) { case EventsBusActor.RemoveSubscriber(`old`, false) => () } // again, until it answers
       val watcher = TestProbe()

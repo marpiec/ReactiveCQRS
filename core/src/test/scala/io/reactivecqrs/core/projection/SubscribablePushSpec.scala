@@ -1,6 +1,7 @@
 package io.reactivecqrs.core.projection
 
 import java.time.Instant
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
 import io.reactivecqrs.api._
@@ -16,11 +17,14 @@ import scala.concurrent.duration._
 
 case class PushedNote(text: String)
 case class PushedNoteWritten(text: String) extends Event[PushedNote]
+/** Holds the projection up until `released`. */
+case class HoldUp(released: CountDownLatch)
 case class SubscribeToTexts(subscriptionId: String, listener: ActorRef, filter: String => Option[String])
 
 /** Pushes each written text to its subscribers; its listener fails after pushing, as many times as `failures` says.
-  * `early`: it pushes in its first part, outside the transaction (F262). */
-class PushingProjection(val subscriptionsState: SubscriptionsState, failures: AtomicInteger, parallel: Int, early: Boolean = false)
+  * `early`: it pushes in its first part, outside the transaction (F262).*/
+class PushingProjection(val subscriptionsState: SubscriptionsState, failures: AtomicInteger, parallel: Int, early: Boolean = false,
+                        override val maxSubscriptions: Int = SubscribableProjectionActor.MaxSubscriptions)
   extends SubscribableProjectionActor(options = ProjectionActorOptions.DEFAULT.withRetries(Backoff(20.millis, 50.millis, maxAttempts = 5))
     .copy(parallelUpdateProcessing = parallel)) {
 
@@ -39,6 +43,7 @@ class PushingProjection(val subscriptionsState: SubscriptionsState, failures: At
 
   override protected def receiveSubscriptionRequest: Receive = {
     case SubscribeToTexts(subscriptionId, listener, filter) => handleSubscribe[String, String](subscriptionId, listener, filter)
+    case HoldUp(released) => released.await(20, TimeUnit.SECONDS)
   }
 
   override protected def receiveQuery: Receive = PartialFunction.empty
@@ -51,9 +56,9 @@ class SubscribablePushSpec extends CommonSpec {
 
   private val noteType = AggregateType.of[PushedNote]
 
-  private class Fixture(failures: Int = 0, parallel: Int = 0, early: Boolean = false) {
+  private class Fixture(failures: Int = 0, parallel: Int = 0, early: Boolean = false, max: Int = SubscribableProjectionActor.MaxSubscriptions) {
     val bus = TestProbe()
-    val projection: ActorRef = system.actorOf(Props(new PushingProjection(new MemorySubscriptionsState, new AtomicInteger(failures), parallel, early)))
+    val projection: ActorRef = system.actorOf(Props(new PushingProjection(new MemorySubscriptionsState, new AtomicInteger(failures), parallel, early, max)))
 
     def subscribe(subscriptionId: String, listener: TestProbe, filter: String => Option[String] = Some(_)): Unit = {
       projection ! SubscribeToTexts(subscriptionId, listener.ref, filter)
@@ -134,8 +139,8 @@ class SubscribablePushSpec extends CommonSpec {
 
     /** A projection that serves `listener` as "s", and the one that replaces it, told so as a supervisor tells them; `late`:
       * the one replaced is told by the test. */
-    class Switch(within: FiniteDuration = 1.minute, late: Boolean = false) {
-      val (old, fresh) = (new Fixture, new Fixture)
+    class Switch(within: FiniteDuration = 1.minute, late: Boolean = false, max: Int = SubscribableProjectionActor.MaxSubscriptions) {
+      val (old, fresh) = (new Fixture, new Fixture(max = max))
       val (listener, supervisor) = (TestProbe(), TestProbe())
       old.subscribe("s", listener)
       fresh.projection ! Replaces(old.projection, within)
@@ -146,6 +151,19 @@ class SubscribablePushSpec extends CommonSpec {
       }
       if (!late) replaceOld()
       def pushed(texts: String*): Unit = texts.foreach(text => listener.expectMsg(3.seconds, SubscriptionUpdated("s", text)))
+      /** The old one is held up in a listener, with an update it has still to push behind it. */
+      def stalledWith(text: String): CountDownLatch = {
+        val (first, released) = (new CountDownLatch(1), new CountDownLatch(1))
+        old.projection ! HoldUp(first)
+        old.bus.send(old.projection, IdentifiableEvents[PushedNote](noteType, AggregateId(TestIds.aggregate()),
+          Seq(EventInfo[PushedNote](AggregateVersion(1), PushedNoteWritten(text), UserId(1), Instant.now))))
+        old.projection ! HoldUp(released)
+        first.countDown()
+        old.bus.fishForSpecificMessage(5.seconds) { case _: MessageAck => () } // applied; the push waits behind the second
+        released
+      }
+      /** Its subscriber has to subscribe again and to read what it shows. */
+      def toldToReload(): Unit = listener.expectMsg(3.seconds, ProjectionSubscriptionsCancelled(List("s")))
     }
 
     Scenario("the old one pushes what it still gets, then the new one what it had meanwhile, in order") {
@@ -165,11 +183,12 @@ class SubscribablePushSpec extends CommonSpec {
       s.listener.expectNoMessage(200.millis)
     }
 
-    Scenario("one that stops by itself, or runs on past the limit, keeps no update waiting") {
+    Scenario("one that stops by itself, or runs on past the limit, keeps no update waiting; its subscribers are told to reload, as they may miss one (F407)") {
       val stopped = new Switch
       stopped.fresh.written("one")
       system.stop(stopped.old.projection)
       stopped.pushed("one")
+      stopped.toldToReload()
 
       val early = new Switch(late = true) // before it handed its subscriptions over
       early.listener.send(early.fresh.projection, RenewSubscription("s"))
@@ -180,6 +199,8 @@ class SubscribablePushSpec extends CommonSpec {
       val endless = new Switch(within = 500.millis)
       endless.fresh.written("one")
       endless.pushed("one")
+      endless.toldToReload()
+      endless.fresh.subscribe("s", endless.listener)
       endless.old.written("late") // the new one pushes for it now, and an earlier state must not come last
       endless.fresh.written("two")
       endless.pushed("two")
@@ -229,11 +250,109 @@ class SubscribablePushSpec extends CommonSpec {
       s.fresh.bus.send(s.fresh.projection, IdentifiableEvents[PushedNote](noteType, id, (1 to MaxHeldUpdates).map(v =>
         EventInfo[PushedNote](AggregateVersion(v), PushedNoteWritten(v.toString), UserId(1), Instant.now))))
       s.pushed((1 to MaxHeldUpdates).map(_.toString): _*)
+      s.toldToReload()
+      s.fresh.subscribe("s", s.listener)
       s.fresh.written("next")
       s.pushed("next")
     }
 
-    Scenario("one replaced again before the one before it stopped pushes what waited, and the last one has every subscription") {
+    Scenario("F407 an old one that wakes after the limit pushes nothing any more, also what it had before, and its subscribers are told to reload") {
+      val s = new Switch(within = 500.millis)
+      val released = s.stalledWith("older")
+      s.fresh.written("newer")
+      s.pushed("newer")
+      s.toldToReload()
+      s.fresh.subscribe("s", s.listener)
+      released.countDown()
+      s.listener.expectNoMessage(500.millis)
+      s.fresh.written("next")
+      s.pushed("next")
+    }
+
+    Scenario("F407 so with one that is held up while the most updates wait") {
+      val s = new Switch
+      val released = s.stalledWith("older")
+      val id = AggregateId(TestIds.aggregate())
+      s.fresh.bus.send(s.fresh.projection, IdentifiableEvents[PushedNote](noteType, id, (1 to MaxHeldUpdates).map(v =>
+        EventInfo[PushedNote](AggregateVersion(v), PushedNoteWritten(v.toString), UserId(1), Instant.now))))
+      s.pushed((1 to MaxHeldUpdates).map(_.toString): _*)
+      s.toldToReload()
+      released.countDown()
+      s.listener.expectNoMessage(500.millis)
+    }
+
+    Scenario("F407 one that the supervisor cut off, before the new one's own limit, did not push all, though it retires") {
+      val s = new Switch
+      s.fresh.written("one")
+      s.supervisor.send(s.fresh.projection, HandoverEnds(s.old.projection))
+      s.old.projection ! Retire(Some(s.fresh.projection))
+      s.pushed("one")
+      s.toldToReload()
+      s.fresh.subscribe("s", s.listener)
+      s.fresh.written("two")
+      s.pushed("two")
+      s.listener.expectNoMessage(200.millis)
+    }
+
+    Scenario("F407 one that hands its subscriptions over only after the limit: updates passed them by, so their listeners are told") {
+      val s = new Switch(within = 300.millis, late = true)
+      s.fresh.written("missed")
+      Thread.sleep(600)
+      s.replaceOld()
+      s.toldToReload()
+      s.old.written("late")
+      s.listener.expectNoMessage(300.millis)
+    }
+
+    Scenario("F408 a renewal asked before the subscriptions came is answered when its subscription is not among them, or is another's") {
+      val s = new Switch(late = true)
+      val (absent, foreign) = (TestProbe(), TestProbe())
+      absent.send(s.fresh.projection, RenewSubscription("absent"))
+      foreign.send(s.fresh.projection, RenewSubscription("s"))
+      s.listener.send(s.fresh.projection, RenewSubscription("s"))
+      Seq(absent, foreign).foreach(_.expectNoMessage(200.millis))
+
+      s.replaceOld()
+
+      absent.expectMsg(3.seconds, ProjectionSubscriptionsCancelled(List("absent")))
+      foreign.expectMsg(3.seconds, ProjectionSubscriptionsCancelled(List("s")))
+      Seq(absent, foreign, s.listener).foreach(_.expectNoMessage(200.millis))
+    }
+
+    Scenario("F409 the subscriptions handed over count: beyond the most, those renewed longest ago are refused, those made here stay") {
+      val s = new Switch(late = true, max = 2)
+      val (own, second, third) = (TestProbe(), TestProbe(), TestProbe())
+      Thread.sleep(5)
+      s.old.subscribe("second", second)
+      s.fresh.subscribe("own", own)
+      s.fresh.subscribe("s", third) // another took the id: that is no more than before
+
+      s.replaceOld()
+
+      s.toldToReload() // once
+      second.expectMsg(3.seconds, ProjectionSubscriptionsCancelled(List("second")))
+      s.old.written("of the old one") // for none: every subscription it had ended
+      s.old.projection ! Retire(Some(s.fresh.projection))
+      s.fresh.written("one")
+      own.expectMsg(3.seconds, SubscriptionUpdated("own", "one"))
+      third.expectMsg(3.seconds, SubscriptionUpdated("s", "one"))
+      Seq(own, second, third, s.listener).foreach(_.expectNoMessage(200.millis))
+
+      val crowd = new Switch(late = true, max = 2)
+      val (recent, latest) = (TestProbe(), TestProbe())
+      Thread.sleep(5)
+      crowd.old.subscribe("recent", recent)
+      Thread.sleep(5)
+      crowd.old.subscribe("latest", latest)
+      crowd.replaceOld()
+      crowd.toldToReload() // "s", the oldest
+      crowd.old.projection ! Retire(Some(crowd.fresh.projection))
+      crowd.fresh.written("two")
+      recent.expectMsg(3.seconds, SubscriptionUpdated("recent", "two"))
+      latest.expectMsg(3.seconds, SubscriptionUpdated("latest", "two"))
+    }
+
+    Scenario("one replaced again before the one before it stopped pushes what waited, and the last one tells its subscribers to reload") {
       val s = new Switch
       s.fresh.written("one")
       val last = new Fixture
@@ -243,9 +362,41 @@ class SubscribablePushSpec extends CommonSpec {
       s.supervisor.expectMsg(3.seconds, HandedOver)
       last.written("two")
       s.fresh.projection ! Retire(Some(last.projection))
-      s.pushed("one", "two")
+      s.pushed("one")
+      s.toldToReload()
+      last.subscribe("s", s.listener)
       last.written("three")
       s.pushed("three")
+    }
+
+    Scenario("F407 three builds in a row, each done with its updates: none is lost, and a cancel at the last one ends it in all") {
+      val s = new Switch
+      val other = TestProbe()
+      s.old.subscribe("late", other) // the old one had handed its subscriptions over: not this one's
+      s.fresh.written("two")
+      val last = new Fixture
+      last.projection ! Replaces(s.fresh.projection, 1.minute)
+      last.projection ! Activate
+      s.supervisor.send(s.fresh.projection, ReplacedBy(last.projection))
+      s.supervisor.expectMsg(3.seconds, HandedOver)
+      last.written("three")
+      s.old.written("one")
+      s.old.projection ! Retire(Some(last.projection))
+      s.pushed("one", "two")
+      s.fresh.projection ! Retire(Some(last.projection))
+      s.pushed("three")
+
+      val c = new Switch
+      val third = new Fixture
+      third.projection ! Replaces(c.fresh.projection, 1.minute)
+      third.projection ! Activate
+      c.supervisor.send(c.fresh.projection, ReplacedBy(third.projection))
+      c.supervisor.expectMsg(3.seconds, HandedOver)
+      c.listener.send(third.projection, CancelProjectionSubscriptions(List("s")))
+      c.listener.expectMsg(3.seconds, ProjectionSubscriptionsCancelled(List("s")))
+      Thread.sleep(200)
+      c.old.written("of the first")
+      c.listener.expectNoMessage(300.millis)
     }
   }
 }

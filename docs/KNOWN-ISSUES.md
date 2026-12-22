@@ -7,6 +7,8 @@ into milestones.
 
 Fixed for 1.0.11 (22/12/2026): F403 (the middle of a large outbox), F404 (a build's read that does not end) and F405 (a read
 model that has to be built again), and F406 (push updates lost at a switch), found on the way; each in the archive. The
+[review of 1.0.11](REVIEW-1.0.11.md) found F407 to F409 (a switch whose old build does not finish, renewals and the limit of
+subscriptions at a switch) and F410 (what a build says when its readers are stuck), fixed for 1.0.12. The
 [handoff](REACTIVE-CQRS-HANDOFF.md) has the measurements and what is left to test.
 
 The [1.0.9 improvement plan](IMPROVEMENT-PLAN.md) tracks the follow-up work. Fixed in 1.0.10 (not

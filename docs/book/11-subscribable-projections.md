@@ -249,6 +249,9 @@ Subscriptions live in the projection's memory, not in the database, and they do 
 - A projection keeps at most 100 000 subscriptions; one more is answered
   `ProjectionSubscriptionsCancelled` at once. Each update runs the filter of every subscription of
   its type, so keep filters cheap.
+- When a new build of a managed projection takes over, it takes the subscriptions too, and you notice nothing. Only when the
+  old build does not finish its last updates in time ([chapter 21](21-rebuilds-and-repairs.md)) do its subscribers get
+  `ProjectionSubscriptionsCancelled`, because an update may be lost.
 - **`RenewSubscription(id)`** for a subscription the projection knows renews it, and gets no answer.
   For one it does not know, the answer is **`ProjectionSubscriptionsCancelled(List(id))`**: the
   subscription expired, or the projection restarted, or, in a cluster, it moved to another node

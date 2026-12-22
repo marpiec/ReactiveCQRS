@@ -254,6 +254,9 @@ Subskrypcje żyją w pamięci projekcji, a nie w bazie danych, i nie żyją wiec
 - Projekcja trzyma najwyżej 100 000 subskrypcji; kolejna dostaje od razu
   `ProjectionSubscriptionsCancelled`. Każda aktualizacja uruchamia filtr każdej subskrypcji swojego
   typu, więc filtry powinny być tanie.
+- Gdy nowa budowa projekcji zarządzanej przejmuje pracę, przejmuje też subskrypcje, a ty niczego nie zauważasz. Tylko
+  wtedy, gdy stara budowa nie skończy na czas swoich ostatnich aktualizacji ([rozdział 21](21-rebuilds-and-repairs.md)), jej
+  subskrybenci dostają `ProjectionSubscriptionsCancelled`, bo któraś aktualizacja mogła przepaść.
 - **`RenewSubscription(id)`** dla subskrypcji, którą projekcja zna, odnawia ją i nie dostaje
   odpowiedzi. Dla nieznanej odpowiedzią jest **`ProjectionSubscriptionsCancelled(List(id))`**:
   subskrypcja wygasła, projekcja się zrestartowała albo, w klastrze, przeniosła się na inny węzeł

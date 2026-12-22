@@ -64,11 +64,15 @@ case class ConnectedTo(bus: ActorRef)
 case object Activate
 // F406: at a switch both instances run for a moment. The one replaced hands its push subscriptions over at once and goes on
 // pushing for them what it still gets, until no bus sends it anything and it stops (`Retire`); what the new one has for
-// them meanwhile it pushes after that. So no update is lost, the newest comes last, and some may come twice.
+// them meanwhile it pushes after that. So no update is lost, the newest comes last, and some may come twice. One that does
+// not finish in time is cut off, and its subscribers are told to subscribe again (F407).
 
 /** To the instance that starts to serve, before `Activate`: `predecessor` still pushes for the subscriptions it hands
   * over, at most `within`; then the new one pushes for them, whatever the predecessor does. */
 case class Replaces(predecessor: ActorRef, within: FiniteDuration)
+/** To the instances that serve or are replaced: `predecessor`'s time is over, and the buses drop what they had for it: the one
+  * that replaces it waits for it no longer (F407). */
+case class HandoverEnds(predecessor: ActorRef)
 /** To the instance replaced: `successor` serves from now on; answered `HandedOver` once it has the push subscriptions. */
 case class ReplacedBy(successor: ActorRef)
 /** The answer to `ReplacedBy`. */
@@ -327,6 +331,7 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   // F406: see `Replaces` and `ReplacedBy`; for a projection that pushes to subscribers.
   private[projection] def onReplacing(predecessor: ActorRef, within: FiniteDuration): Unit = ()
   private[projection] def onReplacedBy(successor: ActorRef): Unit = ()
+  private[projection] def onHandoverEnds(predecessor: ActorRef): Unit = ()
 
   /** Removes, in the given transaction, what the projection derived from the target of a targeted rebuild (D63), whose
     * events it is then given again from their first: a document per aggregate, a space's documents (`clearSpace`).
@@ -528,6 +533,7 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
         onActivated()
       }
     case Replaces(predecessor, within) => onReplacing(predecessor, within)
+    case HandoverEnds(predecessor) => onHandoverEnds(predecessor)
     case ReplacedBy(successor) =>
       onReplacedBy(successor)
       sender() ! HandedOver

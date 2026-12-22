@@ -1216,8 +1216,11 @@ sends the new one `Replaces(old, within)` before `Activate`, and the old one `Re
 `SubscriptionsHandedOver`, with the filters, which must not use its stores, and goes on pushing. Only once it answered `HandedOver` do the buses get `RemoveOnceAnswered`:
 the old one is sent no new event, and is removed when it answered all that was sent to it or held for it (F93). So an event
 either reaches the old build, which pushes it, or comes to the new one after the subscriptions did. The new one pushes at once to the
-subscriptions made with it, and holds its updates for those handed over until the old one stopped (`Terminated`): updates may come twice, the newest last. It holds them for at most `handoverWithin` (30 seconds)
-and 10 000 of them (`MaxHeldUpdates`), then pushes them and tells the old one to push no more; the supervisor takes an old build that did
+subscriptions made with it, and holds its updates for those handed over until the old one has pushed all it had (`PushedAll`, sent as it retires): updates may come twice, the newest last. It holds them for at most `handoverWithin` (30 seconds)
+and 10 000 of them (`MaxHeldUpdates`). Then, or when the old one stops before it is done, it closes the old one's `PushGate` (F407): each push of an
+instance goes through its gate, and both run in one JVM, so the old one pushes nothing from that moment, even held up in a listener. It pushes what it held, and sends
+those subscribers `ProjectionSubscriptionsCancelled`, as the old one may have had updates that nobody pushes now: they subscribe again and reload. Renewals and
+cancels that come before the subscriptions wait for them and are answered then (F408); the subscriptions handed over count to `MaxSubscriptions`, those renewed last first (F409). The supervisor tells an old build's successor so too (`HandoverEnds`), and takes one that did
 not finish by then off the buses at once (`RemoveSubscriber`, repeated until each answered). Outside a switch this costs a check whether one is under way.
 
 ### 6.7 `AggregateListenerActor`
@@ -1346,7 +1349,8 @@ handlers. It runs on the build dispatcher (§4.4) and reads synchronously on its
    `restoreTimeout` (2 minutes) for an aggregate, then gives the page up, interrupts its reads and reads it again,
    waiting twice as long each time in a row, up to 64 times (F404): a dead connection holds up nothing for long, and an
    aggregate that only takes long is read in the end. A driver need not heed the interrupt; its read then keeps one of
-   the pool's threads until it ends, so set `socketTimeout` too. A page is at most `pageSize` aggregates and about
+   the pool's threads until it ends, so set `socketTimeout` too; when such reads hold every thread, the log and the status name
+   them, not the aggregate that waits for a thread (F410). A page is at most `pageSize` aggregates and about
    `pageBytes` (64 MB), which reads under way at once can exceed; a page its bytes cut short is not the type's last. A
    chunk is at most `chunkEvents` (1 000) events and `chunkBytes` (16 MB), at least one event each
    (F126), and ends before an item that would not fit (F140). In both, events count with their stored
