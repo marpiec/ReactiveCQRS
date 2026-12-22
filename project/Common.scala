@@ -5,7 +5,7 @@ object Common {
 
   def settings(moduleName: String) = Seq[Setting[_]](
 
-    version := "1.0.11",
+    version := "1.0.12",
 
     organization := "io.reactivecqrs",
     name := s"reactivecqrs-$moduleName",
