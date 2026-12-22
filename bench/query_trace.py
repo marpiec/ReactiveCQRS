@@ -52,7 +52,10 @@ def compare(control, treatment, skip_queries="0"):
         raise ValueError("Expected matched control and rebuild runs")
     if any(x["target"] != y["target"] for x, y in zip(a, b)):
         raise ValueError("Unmatched target order")
-    indices = [i for i, r in enumerate(b) if r["phase"] == 1][int(skip_queries):]
+    build = [i for i, r in enumerate(b) if r["phase"] == 1]
+    if not build or build[-1] == len(b) - 1:
+        raise ValueError("Expected a complete build within the load interval")
+    indices = build[int(skip_queries):]
     if not indices:
         raise ValueError("No build samples remain")
     print(control, treatment, "matched query indices", indices[0], indices[-1])
@@ -61,6 +64,12 @@ def compare(control, treatment, skip_queries="0"):
         report(name + " all", window, stages)
         report(name + " fourth", [r for r in window if r["target"] == 3], stages)
         report(name + " others", [r for r in window if r["target"] != 3], stages)
+        for target in sorted({r["target"] for r in window} - {3}):
+            report(f"{name} target {target}", [r for r in window if r["target"] == target], stages)
+        # Match by ordinal even when the sender is catching up. Include retirement.
+        post = run[build[-1] + 1:build[-1] + 1001]
+        report(name + " post", post, stages)
+        report(name + " post fourth", [r for r in post if r["target"] == 3], stages)
 
 
 if __name__ == "__main__":

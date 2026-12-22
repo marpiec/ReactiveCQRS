@@ -435,12 +435,19 @@ class PostgresSubscriptionsState(typesNamesState: TypesNamesState, eventsLogger:
       changes.grouped(1000).foreach { group =>
         val values = List.fill(group.size)("(?::smallint, ?::bigint, ?::int, ?::int)").mkString(",")
         val params = group.flatMap(c => Seq[Any](c.kind.id, c.id.asLong, c.from.asInt, c.to.asInt))
+        // A new subscriber may be absent from PostgreSQL statistics. A plain join can then
+        // scan all its subscriptions once per group. Drive locking lookups from sorted keys
+        // so each parameterized scan can use the full unique index even before ANALYZE.
         val updated = SQL(s"""WITH changes(kind, agg, expected, next_version) AS (VALUES $values),
                              | locked AS (
-                             |   SELECT s.id, c.next_version FROM subscriptions s JOIN changes c
-                             |     ON s.subscription_type = c.kind AND s.aggregate_id = c.agg
-                             |   WHERE s.subscriber_type_id = ? AND s.aggregate_version = c.expected
-                             |   ORDER BY s.subscription_type, s.aggregate_id FOR UPDATE OF s)
+                             |   SELECT hit.id, c.next_version
+                             |   FROM (SELECT * FROM changes ORDER BY kind, agg) c
+                             |   CROSS JOIN LATERAL (
+                             |     SELECT s.id FROM subscriptions s
+                             |     WHERE s.subscriber_type_id = ? AND s.subscription_type = c.kind
+                             |       AND s.aggregate_id = c.agg AND s.aggregate_version = c.expected
+                             |     FOR UPDATE OF s
+                             |   ) hit)
                              |UPDATE subscriptions s SET aggregate_version = locked.next_version
                              | FROM locked WHERE s.id = locked.id""".stripMargin).bind((params :+ subscriberId): _*).update()
         if (updated != group.size) throw new OptimisticLockingFailed(

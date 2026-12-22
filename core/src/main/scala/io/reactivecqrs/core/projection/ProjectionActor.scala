@@ -1171,26 +1171,45 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   }
 
   // D61, D100: keep sequential advancement for creates, repeated keys and nontransactional listeners.
+  private[reactivecqrs] def newWriteTrace(): LocalWriteTrace = null
+
   private def runTogether(works: Seq[Work]): Unit = {
     val from = System.nanoTime()
-    commitTogether(works)
+    val trace = newWriteTrace()
+    if (trace != null) {
+      trace.began = from
+      trace.dueKeys = due.size + group.size
+    }
+    commitTogether(works, trace)
     val (measures, tags) = (metrics, metricTags + ("work" -> (if (works.forall(_.batch.fromBuilder)) "build" else "live")))
     measures.time("reactivecqrs.projection.transaction", tags, System.nanoTime() - from)
     measures.count("reactivecqrs.projection.batches", tags, works.size)
   }
 
-  private def commitTogether(works: Seq[Work]): Unit = committing(subscriptionsState.localTx { session =>
+  private def commitTogether(works: Seq[Work], trace: LocalWriteTrace): Unit = committing(subscriptionsState.localTx { session =>
+    if (trace != null) trace.entered = System.nanoTime()
+    def listen(work: Work): Unit = {
+      val start = if (trace == null) 0L else System.nanoTime()
+      asHistory(work.batch.fromBuilder)(work.apply(if (work.noTransaction) null else session))
+      if (trace != null) {
+        trace.listener += System.nanoTime() - start
+        trace.events += work.batch.events.size
+        trace.versions += work.batch.to.asInt - work.batch.applied.asInt
+      }
+    }
     // At low arrival rates the plan and lock overhead of a VALUES join can exceed a few point updates.
     if (works.size >= 8 && works.forall(w => !w.noTransaction && w.batch.applied != AggregateVersion.ZERO) &&
       works.distinctBy(_.key).size == works.size) {
+      if (trace != null) trace.grouped = true
       subscriptionsState.advanceGroup(subscriberName, works) { work =>
-        asHistory(work.batch.fromBuilder)(work.apply(session))
+        listen(work)
         VersionChange(work.key.subscriptionType, work.key.aggregateId, work.batch.applied, work.batch.to)
       }(session)
     } else works.foreach { work =>
-      asHistory(work.batch.fromBuilder)(work.apply(if (work.noTransaction) null else session))
+      listen(work)
       advance(work.key, work.batch.applied, work.batch.to)(session)
     }
+    if (trace != null) trace.leaving = System.nanoTime()
   })
 
   // F161: what listeners ask to run after their transaction, kept for the attempt at work on its thread (the actor's,

@@ -1,5 +1,7 @@
 # Query latency during rebuilds on ReactiveCQRS 1.0.12
 
+See the [grouped update fix](#grouped-version-update-investigation-and-fix) for the latest results and remaining build latency.
+
 ## Experiment
 
 The [architecture review](../ARCHITECTURE-REVIEW-1.0.12.md) raised three competing explanations for slow queries. A managed query could wait at the supervisor, wait behind projection updates, or spend time acquiring a database connection and reading a document. The existing handler metric starts after pending writes are flushed.
@@ -44,6 +46,92 @@ Of the 212.01 ms mean mailbox wait for F's slowest 27 queries, 93.97 ms overlapp
 
 First measure write transaction duration and batch size across these turns, then compare fewer concurrent restore readers at the same offered rate. Retain the query visibility barrier. These measurements give little reason to raise the query connection limit or prioritize query SQL tuning.
 
+## Repeat on the quieter Windows host
+
+**The largest repeatable slowdown came after activation.** Across three matched pairs, all 495 queries exceeding 50 ms in the first 1,000 requests after observed activation went to the replacement target. None of the matched controls exceeded 50 ms. The replacement's median alone was 67–86 ms in these windows. The five-minute rebuild run's median of minute p99s (2.22 ms) hides this episode.
+
+G–L used the compiled classes from `8a4c14bd`, JDK 25.0.4.1 and local PostgreSQL 17. The workload above used offset 12 throughout. Java process samples every ten seconds starting during G showed only the six sequential benchmark JVMs. Sampling cannot exclude brief competitors or other host activity. All six processes exited successfully with zero failures, final counter checks and outbox drain in 0–1 ms. Each two-minute run handled 120,000 increments and 12,000 queries, each five-minute run 300,000 and 30,000. All builds finished under load. Trace sums, nonnegative residuals and target order passed validation.
+
+Each pair shows control → rebuild p99 in ms. The four numbered columns cover the build only. Post covers the next 1,000 scheduled queries including retirement, about ten seconds. The final column selects the fourth target within that same post window.
+
+| Run order | Build seconds / matched queries | All | 0 state | 1 events | 2 view | 3 fourth | Post all | Post fourth |
+|---|---|---|---|---|---|---|---|---|
+| G then H, 2 min | 11.4 / 1,139 | 2.59 → 22.30 | 2.33 → 21.15 | 4.01 → 25.03 | 2.40 → 11.75 | 3.40 → 29.39 | 4.93 → 197.12 | 12.06 → 220.39 |
+| I then J, 2 min | 9.7 / 971 | 1.71 → 8.63 | 1.54 → 5.80 | 1.90 → 8.63 | 0.99 → 8.37 | 1.85 → 12.35 | 2.59 → 170.47 | 4.15 → 202.24 |
+| K then L, 5 min | 9.7 / 970 | 1.87 → 15.46 | 0.97 → 8.10 | 1.09 → 15.46 | 1.16 → 7.72 | 2.11 → 26.51 | 1.99 → 188.96 | 3.98 → 241.88 |
+
+Only H had samples after skipping 1,000 build queries. The remaining 139 gave 3.64 → 3.71 ms p99, too few for a stable tail estimate. In successive post windows of 1,000 queries, counts above 50 ms were 187, 188, 159 and 100 in H (last window partial), 149 then 151 then zero in I, and 159, 119 then 130 in L with none in its remaining 12,830 queries. H ended before recovery could be confirmed.
+
+Mean elapsed ms for the slowest 1% in each rebuild window. Earlier queries, explicit flushes, other turns and outside subdivide mailbox time. Own flush follows mailbox time.
+
+| Window | n | Mailbox | Earlier queries | Explicit flushes | Other turns | Outside | Own flush | Read |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| H build | 12 | 21.21 | 0 | 21.16 | 0.02 | 0.03 | 7.01 | 1.06 |
+| I build | 10 | 4.36 | 0 | 4.28 | 0.04 | 0.04 | 5.44 | 2.49 |
+| L build | 10 | 12.72 | 0 | 12.68 | 0.01 | 0.03 | 8.75 | 0.32 |
+| H post | 10 | 138.90 | 95.52 | 43.02 | 0.16 | 0.20 | 76.96 | 0.14 |
+| I post | 10 | 162.31 | 75.40 | 86.72 | 0.09 | 0.11 | 34.23 | 0.12 |
+| L post | 10 | 166.25 | 123.39 | 42.50 | 0.13 | 0.24 | 56.20 | 0.13 |
+
+Mailbox or own flush dominated every post tail request. Mean routing stayed under 0.03 ms and acquisition under 0.005 ms there. Earlier query turns include their own write barriers. These timings locate the delay but cannot separate SQL execution, lock waits, commit, GC or scheduling inside a turn.
+
+### Fourth-target writes and reader count
+
+M (control), N (four restore readers) and O (two) repeated the two-minute workload in that order with [transaction recording](../../bench/src/main/scala/io/reactivecqrs/bench/TransactionTrace.scala) enabled. All passed. Recording retains samples on heap, so compare within this series. M is reused with each build's own boundaries. Query p99 and transaction p99 are in ms. The transaction columns cover fourth-target live work in the post window.
+
+| Pair | Build seconds | Build query p99 | Post query p99 | Post transaction p99 | Mean batches per transaction | p99 batches |
+|---|---:|---|---|---|---|---|
+| M → N | 9.7 | 2.95 → 5.34 | 2.67 → 182.07 | 1.03 → 96.81 | 1.09 → 4.61 | 2 → 40 |
+| M → O | 10.3 | 2.92 → 5.22 | 2.56 → 145.81 | 0.96 → 103.22 | 1.08 → 7.11 | 2 → 41 |
+
+[ProjectionActor.runTogether](../../core/src/main/scala/io/reactivecqrs/core/projection/ProjectionActor.scala) emits duration and batch count consecutively on the same thread after successful grouped work. Duration includes the transaction wrapper. It excludes failed attempts and does not isolate listener SQL. The [summary](../../bench/transaction_trace.py) bins completions by elapsed time from load start, using the first build query, first post query and 1,001st post query as boundaries. The projection name can span both generations. Batch counts do not measure event versions.
+
+In N and O, respectively, 294 of 2,140 and 325 of 1,384 live post transactions on the fourth target carried at least eight batches. **All 48 and 44 transactions over 50 ms were in that group.** Single-batch p99 was 0.66 and 0.72 ms. The other event listener's overall post transaction p99 stayed at 0.95 and 1.13 ms. Eight is where the grouped version update becomes eligible subject to other conditions. A backlog can itself increase group size, so this association cannot identify the responsible SQL path.
+
+1. Prioritize the successor's live writes. Split elapsed time into listener document operations, version updates and commit. Record versions per group, actual update path and backlog at activation. Compare equally sized groups before and after the switch.
+2. Then test a smaller live batch cap in a separate change. Measure query p99, recovery duration, freshness, throughput and drain together. Keep the pre-query visibility barrier and F308 constraints.
+3. Keep the current reader default. Halving readers left a large post spike and extended this build. One observation per setting with a shared control cannot establish a benefit. Query pool expansion and read SQL tuning have little support here.
+
+
+Focused checks passed on this host after retrying an sbt startup failure. ProjectionGroupsSpec and ProjectionDeliverySpec passed 58 tests combined, and ProjectionsSpec passed 64. The full suite was not run.
+
+## Grouped version update investigation and fix
+
+The old grouped update could scan every subscription for a new subscriber while PostgreSQL statistics still described only its predecessors. The [plan reproduction](../../bench/subscription_plan.sql) analyzes four subscribers with 20,000 rows each, inserts a fifth, and applies eight changes in a temporary table. On PostgreSQL 17 the original subscriber-only index scan returned 20,000 rows. The join discarded 159,992 candidate pairs. The [new query](../../core/src/main/scala/io/reactivecqrs/core/projection/SubscriptionsState.scala) sorts the input keys and locks each matching row through a lateral lookup using subscriber, kind and aggregate ID. It retains the expected-version predicate, affected-row check and rollback behavior. The fixture measured 66.594 → 0.135 ms, with eight single-row index probes. Cache state and timing vary. The plan demonstrates the mechanism in isolation. We did not capture plans inside the slow application transactions.
+
+The live trace supports that explanation. In T, groups of exactly eight averaged 1.17 ms advancing versions before activation (5 samples) and 77.32 ms afterward (10 samples). The 57 post transactions over 50 ms averaged 95.44 ms advancing, 0.93 ms reading, 0.99 ms writing and 0.31 ms finishing. In U versus Y, mean advancement for eight-batch post transactions fell from 28.15 ms (194 groups) to 0.41 ms (19 groups). The queue changed the distribution of sizes. Comparing all transactions alone would obscure that difference.
+
+### Cap sweep
+
+All runs used four readers, offset 12, probes, both traces and the earlier workload. The cap applies to ordinary grouped transactions on the fourth projection. Bulk replay can exceed it. P–U used the original SQL, then V–Z and V0 used the fix. U and Y ran three minutes, the others two. Q only had about 1.5 seconds of load left after activation, so its post window is omitted. All twelve runs passed counter and outbox checks at the offered rate, with drain at most 1 ms. The post column covers the next 1,000 queries across all targets. The last column counts fourth-target queries over 50 ms from activation through the end of load, so observation lengths differ.
+
+| Run | SQL | Cap | Build s | Build p99 ms | Post p99 ms | Fourth post p99 ms | Fourth slow to end |
+|---|---|---:|---:|---:|---:|---:|---:|
+| P | original | 100 | 9.5 | 32.57 | 2.10 | 1.75 | 2 |
+| Q | original | 8 | 46.5 | 5.25 | — | — | — |
+| R | original | 32 | 13.5 | 9.22 | 4307.83 | 4438.36 | 342 |
+| S | original | 16 | 9.4 | 34.35 | 2.48 | 3.32 | 0 |
+| T | original | 100 | 9.4 | 6.85 | 189.39 | 260.39 | 530 |
+| U | original | 8 | 13.4 | 24.38 | 5842.72 | 5929.01 | 303 |
+| V | fixed | 100 | 8.3 | 39.93 | 2.36 | 2.36 | 0 |
+| W | fixed | 32 | 8.8 | 17.70 | 11.28 | 28.75 | 0 |
+| X | fixed | 16 | 9.5 | 26.79 | 2.13 | 8.00 | 0 |
+| Y | fixed | 8 | 9.0 | 14.41 | 1.76 | 2.36 | 0 |
+| Z | fixed | 100 | 8.4 | 14.88 | 2.06 | 4.00 | 0 |
+
+**Keep the default cap of 100.** The original problem was intermittent even at the same cap. The fixed series showed no sustained post-activation stalls. With few repetitions and sequential ordering, these data do not establish an optimal cap. The three continuously measured projections had median minute freshness p95s of 3.14–7.72 ms across fixed rebuild runs. Fourth-target freshness is not separately measured. Its last query above 50 ms is only a recovery indicator.
+
+Both fixed default builds still exceeded the matching V0 control's 2.52 ms build-window p99. Post p99 was 2.91 ms in V0 for both matches. Mailbox wait and own flush dominated all nine slowest build queries in each fixed default run. Measuring write contention during replay remains worthwhile. Keep the visibility barrier.
+
+After the fix, PostgresSubscriptionsStateSpec, ProjectionGroupsSpec and ProjectionDeliverySpec passed 74 tests combined. ProjectionsSpec passed 64. The full suite was not run.
+
+### Reproduce the write investigation
+
+Run `psql -X -v ON_ERROR_STOP=1 -f bench/subscription_plan.sql` against the benchmark database. The fixture rolls back both plans. Use the G–O launcher below with transaction tracing enabled on every run, four readers, the durations above and `"cap=$cap"` from the table. Use IDs p1 through z1 and v0 (control at cap 100). To reproduce the original series use the pre-fix grouped SQL shown in the fixture. Recompile between variants.
+
+Run `py -B bench/write_profile.py target/query-y1.csv target/tx-y1.csv` for each complete window. The [profile](../../bench/write_profile.py) validates fourth-target live intervals, groups by exact batch size and path, and compares the ten seconds preceding the first observed post query with the next 1,000 queries. Completion time selects transactions. Both generations can contribute. Setup includes connection checkout and transaction entry. The document modify callback divides read from write, including application overhead. Advance is time inside the transaction outside listener callbacks, including version bookkeeping. Finish includes commit and callbacks. Due counts pending keys plus staged batches at transaction start, excluding messages still waiting in the mailbox. These are elapsed intervals, not server-side SQL timings.
+
+
 ## Reading the trace
 
 The trace is local to one JVM. Each sampled request uses a fresh message with a monotonic clock. The intervals add up to the original client latency, measured from just before launching the paired command through the query completion callback. Lateness relative to the intended send schedule is separate.
@@ -70,6 +158,7 @@ The [analysis script](../../bench/query_trace.py) validates stage sums, target o
 Use the [benchmark database setup](README.md) on an isolated local database. From the repository root in PowerShell, compile once and launch each JVM sequentially. The classpath command below uses the Windows path separator.
 
 ```powershell
+New-Item -ItemType Directory -Force target | Out-Null
 sbt "bench/Compile/compile" "export bench/Compile/fullClasspath" *> target/query-compile.log
 $cp = Get-Content target/query-compile.log | Where-Object { $_ -match 'bench.*classes;' } | Select-Object -Last 1
 foreach ($id in 'a0','b1','c1','d0','e0','f1') {
@@ -84,3 +173,22 @@ py bench/query_trace.py target/query-e0.csv target/query-f1.csv
 ```
 
 The original A–D runs preceded the actor-turn breakdown. Reproduction with the current source collects that extra detail for every traced run. Omit the trace property for routine sustained runs. The CSV is written once after requests complete.
+
+For G–O use the same exported classpath and fresh output names. Run from the repository root. G–L used the previous benchmark binary with its default four readers. The following uses the updated benchmark with equivalent settings.
+
+```powershell
+foreach ($id in 'g0','h1','i1','j0','k0','l1','m0','n1','o1') {
+  $minutes = if ($id -in 'k0','l1') { 5 } else { 2 }
+  $readers = if ($id -eq 'o1') { 2 } else { 4 }
+  $extra = @()
+  if ($id -in 'm0','n1','o1') { $extra = @("-Dbench.transactionTrace=target/tx-$id.csv") }
+  java -Xmx512m @extra "-Dbench.queryTrace=target/query-$id.csv" "-Xlog:gc:file=target/query-$id.gc" -cp $cp io.reactivecqrs.bench.Sustained "minutes=$minutes" keys=20000 rate=1000 queries=100 "rebuild=$($id[1])" probe=1 offset=12 "readers=$readers" *> "target/query-$id.log"
+  if ($LASTEXITCODE -or !(Select-String -Path "target/query-$id.log" -Pattern MEDIAN)) { throw "Failed run $id" }
+}
+foreach ($pair in 'g0h1','j0i1','k0l1','m0n1','m0o1') {
+  py bench/query_trace.py "target/query-$($pair.Substring(0,2)).csv" "target/query-$($pair.Substring(2)).csv"
+}
+foreach ($id in 'n1','o1') {
+  py -B bench/transaction_trace.py "target/query-$id.csv" target/tx-m0.csv "target/tx-$id.csv"
+}
+```
