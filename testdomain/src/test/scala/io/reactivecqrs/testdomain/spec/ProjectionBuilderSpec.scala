@@ -226,8 +226,12 @@ class ThreadsReplaySource(context: AggregateContext[_], eventStore: EventStoreSt
                           broken: Set[AggregateId] = Set.empty) extends ReplaySource(context.asInstanceOf[AggregateContext[Any]], eventStore) {
   private val running = new AtomicInteger()
   val mostAtOnce = new AtomicInteger()
+  val firstEight = new AtomicInteger()
+  private val started = new AtomicInteger()
   override def stateAt(id: AggregateId, version: Option[AggregateVersion]): Any = {
-    mostAtOnce.accumulateAndGet(running.incrementAndGet(), math.max)
+    val active = running.incrementAndGet()
+    mostAtOnce.accumulateAndGet(active, math.max)
+    if (started.incrementAndGet() <= 8) firstEight.accumulateAndGet(active, math.max)
     try {
       if (slow.contains(id)) Thread.sleep(pause)
       if (broken.contains(id)) throw new IllegalStateException("note " + id.asLong + " cannot be restored")
@@ -1009,6 +1013,9 @@ class ProjectionBuilderSpec extends CommonSpec {
       Then("four threads restored several states at once, one thread one at a time")
       oneSource.mostAtOnce.get mustBe 1
       fourSource.mostAtOnce.get must be > 1
+      if (system.settings.config.getBoolean("reactivecqrs.rebuild.serial-first-page"))
+        fourSource.firstEight.get mustBe 1
+      else fourSource.firstEight.get must be > 1
 
       And("the projection got the same items in the same chunks' order, by aggregate, and holds the same states as the live one")
       fourOrder mustBe oneOrder

@@ -1,6 +1,6 @@
 # Query latency during rebuilds on ReactiveCQRS 1.0.12
 
-See the [grouped update fix](#grouped-version-update-investigation-and-fix) for the latest results and remaining build latency.
+See the [grouped update fix](#grouped-version-update-investigation-and-fix) and [replay startup results](#query-latency-during-replay).
 
 ## Experiment
 
@@ -131,6 +131,47 @@ Run `psql -X -v ON_ERROR_STOP=1 -f bench/subscription_plan.sql` against the benc
 
 Run `py -B bench/write_profile.py target/query-y1.csv target/tx-y1.csv` for each complete window. The [profile](../../bench/write_profile.py) validates fourth-target live intervals, groups by exact batch size and path, and compares the ten seconds preceding the first observed post query with the next 1,000 queries. Completion time selects transactions. Both generations can contribute. Setup includes connection checkout and transaction entry. The document modify callback divides read from write, including application overhead. Advance is time inside the transaction outside listener callbacks, including version bookkeeping. Finish includes commit and callbacks. Due counts pending keys plus staged batches at transaction start, excluding messages still waiting in the mailbox. These are elapsed intervals, not server-side SQL timings.
 
+
+## Query latency during replay
+
+**For latency-sensitive rebuilds, try `reactivecqrs.rebuild.serial-first-page = true` in the host's application.conf.** This opt-in [builder setting](../../core/src/main/scala/io/reactivecqrs/core/rebuild/ProjectionBuilder.scala) allows one outstanding aggregate read at a time for the first nonempty bulk page. The usual parallel submission window resumes on the next page, including after a byte-limited page. The executor, replay order, commit behavior and query visibility barrier stay unchanged. A retry before progress keeps the limit. The setting is per actor system and also applies when resuming a bulk pass.
+
+Leave the [default](../../core/src/main/resources/reference.conf) off when rebuild speed matters more or early histories can be very slow. A slow first-page history will hold up the next read. A build fitting in one page loses all within-page parallelism. The setting does not bound the time a live query waits.
+
+### Why test the first page?
+
+In V and Z, 20 of 24 and 15 of 16 build queries above 10 ms fell in the first 100 scheduled requests. In V a live fourth-target transaction ending 276 ms after launch spent 19 ms reading and 21 ms writing documents. The first recorded bulk transaction started around 567 ms after launch. This suggested contention during initial reads. It does not isolate a particular CPU, database or JVM resource.
+
+The following runs used the indexed SQL, default cap, 12-second offset, two minutes, both traces and the earlier workload. Exclude the interrupted session and runs overlapping a busy Java workload. The new series ran in order Q then reverse order R. The other Java process used about 53 CPU seconds across the nine runs including the control. This was a low-load host, without strict resource isolation.
+
+| Readers | Page | Build seconds Q / R | Build p99 ms Q / R | First 100 p99 ms Q / R |
+|---:|---:|---:|---:|---:|
+| 4 | 1,000 | 6.0 / 8.3 | 3.49 / 47.81 | 3.82 / 77.37 |
+| 4 | 100 | 8.4 / 9.8 | 6.52 / 10.81 | 8.84 / 26.89 |
+| 2 | 1,000 | 9.1 / 8.6 | 8.85 / 4.57 | 7.07 / 4.56 |
+| 1 | 1,000 | 10.4 / 10.3 | 4.32 / 3.92 | 5.10 / 4.41 |
+
+One reader throughout produced the most consistent low p99 here, with longer builds. To limit that cost we tested serialization just for startup, with four readers and 1,000 aggregates per page. Each cell below shows default → serial first page, regardless of launch order. Build windows follow each run's own observed activation. First 100 compares equal query counts, about one second. The remaining windows differ in length.
+
+| Pair and order | Build seconds | First 100 p99 ms | Remaining build p99 ms | Whole build p99 ms | Build queries over 10 ms | Next 1,000 p99 ms |
+|---|---|---|---|---|---|---|
+| A serial first | 9.1 → 10.9 | 61.77 → 7.74 | 5.32 → 12.31 | 30.61 → 11.44 | 22 → 11 | 1.72 → 4.47 |
+| B default first | 9.0 → 8.9 | 13.81 → 5.30 | 6.83 → 5.80 | 9.61 → 5.80 | 8 → 2 | 3.37 → 1.79 |
+| C serial first | 8.2 → 9.0 | 8.50 → 3.13 | 4.02 → 4.68 | 5.36 → 4.68 | 3 → 2 | 1.55 → 5.86 |
+
+The median of the three run p99s fell from 9.61 to 5.80 ms. The shared no-rebuild control ctrlQ0 measured 1.56–1.62 ms across matched ordinals. Later replay and post-activation latency worsened in two pairs. Eleven fourth-target queries exceeded 50 ms after activation in plainB1, zero in the other five runs. These are small samples with variable baseline latency. All 15 runs passed counter checks, reported zero failures and drained in 0–1 ms.
+
+### Repeat the startup comparison
+
+Use the launcher below with `readers=4 page=1000 cap=100`, both traces and new run names. Add `"-Dreactivecqrs.rebuild.serial-first-page=true"` before the main class for stage runs only. Run stageA1, plainA1, plainB1, stageB1, stageC1, plainC1 and a control ctrlQ0. For multi-character names take the rebuild flag from `$id[-1]`. The Q/R sweep used base, page, low and one as prefixes in table order (e.g. baseQ1), without the serial flag. The page and reader options map to BuilderSettings.pageSize and restoreThreads.
+
+```powershell
+py -B bench/replay_windows.py target/query-plainA1.csv target/query-stageA1.csv
+py -B bench/query_trace.py target/query-ctrlQ0.csv target/query-stageA1.csv
+```
+
+
+All 26 ProjectionBuilderSpec tests passed with the default. The multithreaded ordering scenario also passed in a separate JVM with the flag enabled, checking one concurrent first-page read and parallel reads later. The full repository suite was not run.
 
 ## Reading the trace
 

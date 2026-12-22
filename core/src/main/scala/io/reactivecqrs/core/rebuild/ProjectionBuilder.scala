@@ -191,6 +191,7 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
 
   // D96: the threads the bulk pass reads its aggregates on, when more than one.
   private val readers = math.max(1, settings.restoreThreads)
+  private val serialFirstPage = context.system.settings.config.getBoolean("reactivecqrs.rebuild.serial-first-page")
   private val restorers = new ThreadPoolExecutor(readers, readers, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue[Runnable]())
   // F410: the reads that have a thread now, those given up among them, and since when.
   private val underWay = new ConcurrentHashMap[Callable[_], (StoredAggregate, Long)]()
@@ -527,7 +528,9 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
     val pending = mutable.Queue.empty[(StoredAggregate, ReadTask, Future[Result])]
     val remaining = aggregates.iterator
     // Keep fast readers busy behind a slow prefix without submitting a future for every listed id.
-    val window = if (readers == 1) 1 else readers * 8
+    // Bound submissions rather than changing the executor. A failed page retries with
+    // the same limit. A byte-limited page counts as soon as it makes progress.
+    val window = if (readers == 1 || (serialFirstPage && aggregatesRead == 0L)) 1 else readers * 8
     var accepted = 0L
     try {
       var more = true
