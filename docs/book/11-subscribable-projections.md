@@ -325,8 +325,9 @@ that have nothing to load.
 > transaction is rolled back (another cart in the same group failed, or your listener threw after
 > calling `sendUpdate`), nothing is pushed, and the run that succeeds pushes once. But a push can
 > still be lost, when the node stops right after the commit, and a page can see an update again from
-> the updates cache when it subscribes. The read model is the truth: push whole documents with
-> their version rather than differences, and reload when a subscription is cancelled.
+> the updates cache when it subscribes, or while a managed projection switches to a new build. The
+> read model is the truth: push whole documents with their version rather than differences, and
+> reload when a subscription is cancelled.
 
 > **Warning:** every update runs the filter of every subscription of its type, one after another,
 > on the projection's thread. Keep filters to a quick comparison. A filter that throws is logged,
@@ -348,7 +349,9 @@ that have nothing to load.
 > can use too), so a listener may call it even from the threads of `parallelUpdateProcessing`. When a
 > managed projection switches to a new build (chapter 10), the old instance hands its
 > subscriptions, filters included, to the new one, and pages do not notice; that is also why a
-> filter must not use the old build's stores. The once-a-minute tick that expires subscriptions
+> filter must not use the old build's stores. The old instance first pushes what the event bus had
+> sent it, then the new one pushes what it has for those pages: none is lost at the switch, some may
+> come twice, and the newest comes last. The once-a-minute tick that expires subscriptions
 > also trims the updates cache. See [ARCHITECTURE.md, section 6.6](../ARCHITECTURE.md).
 
 The library's own tests use subscribable projections in `SubscribableSpec` (in the `core` module)

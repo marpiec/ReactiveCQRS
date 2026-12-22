@@ -359,8 +359,10 @@ val outboxPoller = system.actorOf(Props(new OutboxPollerActor(eventStore, eventB
 Wartości domyślne: `firstPollAfter` 10 sekund, `pollInterval` 30 sekund, `maxTracked` 100 000, a w
 `RedeliveryPolicy.Options`: `attemptsAfter` 3 i 6 minut, `giveUpAfter` 10 minut,
 `maxRepublishPerPoll` 1 000 i `retryGivenUpEvery` 30 minut. Gdy czeka więcej koszyków niż `maxTracked`,
-poller czyta też 50 000 najnowszych, więc koszyki czekające na subskrybenta, którego długo nie ma, nie
-zasłonią nowszego zgubionego dostarczenia. Koszyk, który poller zobaczy po raz pierwszy późno, dostaje
+poller czyta też najnowsze (o połowę mniej), więc koszyki czekające na subskrybenta, którego długo nie
+ma, nie zasłonią nowszego zgubionego dostarczenia. Te pośrodku przechodzi po kawałku: przy każdym
+przeglądzie tyle koszyków, ile wynosi ćwierć `maxRepublishPerPoll`.
+Koszyk, który poller zobaczy po raz pierwszy późno, dostaje
 po swojej ponownej publikacji tyle samo czasu co każdy inny, zanim zostanie zgłoszony.
 `OutboxStatus.gaveUp` wymienia 100 czekających najdłużej, a `gaveUpTotal` liczy wszystkie.
 

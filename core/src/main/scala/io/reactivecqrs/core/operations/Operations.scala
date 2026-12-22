@@ -199,6 +199,7 @@ class Operations(sources: OperationsSources) extends Actor with MyActorLogging {
       .map(last => Problem(ProblemCode.BuildStandsStill, name, "its build has taken no step for " + BlockingSession.lasting(java.time.Duration.between(last, at)) +
         ": a long read, one large record, or a wait in the database", Some(last), Seq(Affected(name, inBuild = true))))
     val work = builds.activeWork.map {
+      case ActiveWork.ReplacementRequired(why) => Problem(ProblemCode.ReadModelNeedsRebuild, name, why, affects = Seq(Affected(name)))
       case ActiveWork.CatchingUp(failure, waitsTurn) => Problem(ProblemCode.ReadModelCatchesUp, name, (if (waitsTurn) "it waits for its turn to take" else "it takes") +
         " what changed while a build that was given up was made" + failure.fold("")(f => "; last time " + f), affects = Seq(Affected(name)))
       case ActiveWork.RebuildingPart(target, _, Some(failure), _) => Problem(ProblemCode.PartRebuildFails, name, "rebuilding " + describe(target) + " fails: " + failure, affects = Seq(Affected(name)))

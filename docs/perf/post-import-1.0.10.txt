@@ -1,0 +1,28 @@
+== after-import-d ==
+SUSTAINED minutes=5 rate=1000 keys=20000 queries=100 fillfactor=0 rebuild=true
+MINUTE 0 cmd95=2.72 cmd99=6.88 state95=8.18 events95=10.09 view95=8.16 query95=1.21 late99=15.61 query99=6.17 outbox=0 gc=577ms
+MINUTE 1 cmd95=2.67 cmd99=4.40 state95=8.00 events95=9.73 view95=7.98 query95=1.04 late99=15.70 query99=3.05 outbox=0 gc=563ms
+MINUTE 2 cmd95=3.05 cmd99=11.92 state95=9.31 events95=11.48 view95=9.24 query95=7.31 late99=15.89 query99=81.62 outbox=0 gc=654ms
+MINUTE 3 cmd95=2.63 cmd99=4.18 state95=7.00 events95=8.69 view95=7.10 query95=0.98 late99=15.68 query99=3.31 outbox=0 gc=556ms
+MINUTE 4 cmd95=2.74 cmd99=7.86 state95=7.29 events95=8.87 view95=7.21 query95=1.02 late99=15.67 query99=2.99 outbox=0 gc=535ms
+PHASE normal commands=289471 cmd99=5.27 queries=28947 query99=9.75 replacementQueries=7237 replacement99=64.80
+PHASE building commands=10343 cmd99=19.51 queries=1035 query99=112.00 replacementQueries=258 replacement99=123.27
+PHASE retiring commands=186 cmd99=3.48 queries=18 query99=92.99 replacementQueries=5 replacement99=92.99
+MEDIAN cmd95=2.70 cmd99=6.13 state95=7.64 events95=9.30 view95=7.60 query95=1.03 late99=15.69 query99=3.18 failures=0 drain=1 ms rebuild=10.2s
+WAL 2121 MB, 7414 bytes per command
+TABLE subscriptions updates=1196977 hot=99.7% size=11.0->14.3 MB autovacuums=5
+TABLE aggregates updates=299385 hot=99.6% size=4.5->4.8 MB autovacuums=5
+== after-import-e ==
+SUSTAINED minutes=5 rate=1000 keys=20000 queries=100 fillfactor=0 rebuild=true
+MINUTE 0 cmd95=52.07 cmd99=816.90 state95=1100.47 events95=1491.61 view95=1117.69 query95=804.11 late99=15.75 query99=1843.16 outbox=0 gc=652ms
+MINUTE 1 cmd95=2.73 cmd99=5.67 state95=7.76 events95=10.06 view95=7.73 query95=1.96 late99=15.62 query99=5.92 outbox=0 gc=648ms
+MINUTE 2 cmd95=2.44 cmd99=10.01 state95=8.56 events95=14.55 view95=8.37 query95=4.31 late99=15.48 query99=113.29 outbox=0 gc=768ms
+MINUTE 3 cmd95=2.43 cmd99=3.56 state95=7.10 events95=8.78 view95=7.06 query95=1.13 late99=15.69 query99=4.24 outbox=0 gc=577ms
+MINUTE 4 cmd95=2.47 cmd99=12.06 state95=6.96 events95=8.66 view95=6.83 query95=1.03 late99=15.67 query99=3.79 outbox=0 gc=585ms
+PHASE normal commands=285685 cmd99=90.54 queries=28568 query99=851.31 replacementQueries=7142 replacement99=1000.81
+PHASE building commands=14150 cmd99=32.99 queries=1415 query99=270.65 replacementQueries=353 replacement99=433.60
+PHASE retiring commands=165 cmd99=13.98 queries=17 query99=10.77 replacementQueries=5 replacement99=4.27
+MEDIAN cmd95=2.45 cmd99=7.84 state95=7.43 events95=9.42 view95=7.39 query95=1.54 late99=15.65 query99=5.08 failures=0 drain=1 ms rebuild=14.1s
+WAL 1194 MB, 4172 bytes per command
+TABLE subscriptions updates=1197318 hot=99.8% size=10.9->14.0 MB autovacuums=5
+TABLE aggregates updates=299208 hot=99.8% size=4.5->4.7 MB autovacuums=5

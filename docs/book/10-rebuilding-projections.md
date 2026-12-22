@@ -323,7 +323,10 @@ Both live in `io.reactivecqrs.core.rebuild.ProjectionSupervisor`.
 > still be served as it was. You do not need to send anything. The catch-up is recorded, so it runs
 > again if the application stops before it ends, and a purge of an organization is refused until then.
 > An aggregate deleted for good meanwhile leaves the read model only if the projection implements
-> `clearForRebuild`; otherwise the log says so, and its documents stay until the projection is built again.
+> `clearForRebuild`. Without it, the documents of deleted aggregates stay, so the projection has to be
+> built again: `activeWork` is then `ReplacementRequired`, and `GetProblems`
+> ([chapter 18](18-production.md)) lists `READ_MODEL_NEEDS_REBUILD`. Send `RebuildProjection`. Until the
+> new build serves, purges stay refused, also after a restart.
 
 > **Tip:** the function is given the build, and the build knows its own version (`build.version`).
 > An instance made for the active build of version 1 keeps version 1's behaviour while version 2
@@ -676,6 +679,10 @@ Things that help:
   only its own thread; the others read on. Each thread holds a database connection
   while it reads, so size the connection pool for `buildsAtOnce` × `restoreThreads` on top of your
   live work ([chapter 18](18-production.md), step 1). The projection applies the chunks one at a time.
+  When an aggregate is not read within `BuilderSettings.restoreTimeout` (2 minutes), the build names it in
+  the log and in its status and reads it again, waiting twice as long each time. So a dead connection
+  does not stop a build, and neither does a very long history. Set `socketTimeout` in the JDBC URL as well:
+  it ends the read that was given up.
 - **State-only projections do less work.** When every listener of a projection is an
   `AggregateListener`, as in `CartNames`, the build skips the history: it hands over each
   aggregate's final state, once.

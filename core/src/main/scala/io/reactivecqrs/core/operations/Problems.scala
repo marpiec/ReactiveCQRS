@@ -25,6 +25,8 @@ object ProblemAction {
   case object SkipGap extends ProblemAction
   /** Leave the aggregate out of the read model: `SkipAggregate`, or `SkipFailedVersion`. */
   case object Skip extends ProblemAction
+  /** Build the read model again: `RebuildProjection`. */
+  case object Rebuild extends ProblemAction
   /** Start the node, or the application, again. */
   case object RestartNode extends ProblemAction
   /** Look at the database: whether it runs, can be reached, has space, and which session holds a lock. */
@@ -68,6 +70,8 @@ object ProblemCode {
   case object ReadModelDown extends ProblemCode("READ_MODEL_DOWN", NeedsOperator, CallSupport, RestartNode)
   /** A build fails for a reason of the application's own; it is tried again. */
   case object BuildFails extends ProblemCode("BUILD_FAILS", NeedsOperator, CallSupport)
+  /** The read model that serves may show what was deleted for good, until it is built again. */
+  case object ReadModelNeedsRebuild extends ProblemCode("READ_MODEL_NEEDS_REBUILD", NeedsOperator, Rebuild)
   /** A build neither moved for a while, nor failed, nor waits for a lock. */
   case object BuildStandsStill extends ProblemCode("BUILD_STANDS_STILL", RetriesItself, CheckDatabase, CallSupport)
   /** A build waits until the event bus of a node confirms its subscriptions. */
@@ -109,7 +113,7 @@ object ProblemCode {
 
   /** Every code, in the order they are listed among problems of one severity. */
   val all: Seq[ProblemCode] = Seq(DatabaseNoConnection, DatabaseNoSpace, DatabaseReadOnly, DatabaseLock, DatabaseTimeout, DatabaseNoResources,
-    DatabaseConflict, DatabaseOther, NodeLost, NodeSilent, NoAnswer, ReadModelDown, SubscriberStopped, RegistryChanged, BuildLacksContext, BuildFails, OnlineJobFailed,
+    DatabaseConflict, DatabaseOther, NodeLost, NodeSilent, NoAnswer, ReadModelDown, SubscriberStopped, RegistryChanged, BuildLacksContext, BuildFails, ReadModelNeedsRebuild, OnlineJobFailed,
     RecordHasAGap, RecordFails, MoreRecords, EventsUndelivered, BuildWaitsForBus, BuildStandsStill, PartRebuildFails, VersionsDiffer,
     ReadModelCatchesUp, SubscriberBehind, BuildHeld, RecordNotRestored, OnlineJobLeftSome, TablesNotDropped, TablesOfNoOne)
 

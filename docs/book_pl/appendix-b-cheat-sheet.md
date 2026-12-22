@@ -138,7 +138,7 @@ Jeden na system. Komunikaty z `io.reactivecqrs.core.delivery.OutboxPollerActor._
 
 | Wysyłasz | Dostajesz | Warto wiedzieć |
 |---|---|---|
-| `GetOutboxStatus` | `OutboxStatus(waiting, gaveUp, gaveUpTotal)` | `waiting`: ile agregatów miało zdarzenia czekające w outboxie przy ostatnim przeglądzie pollera (czyta najwyżej 100 000, a ponad to 50 000 najnowszych). `gaveUp`: 100 zgłoszonych jako niedostarczone, które czekają najdłużej, każdy jako `WaitingInOutbox(aggregateType, aggregateId, oldestVersion, since)`; `gaveUpTotal`: wszystkie. |
+| `GetOutboxStatus` | `OutboxStatus(waiting, gaveUp, gaveUpTotal)` | `waiting`: ile agregatów miało zdarzenia czekające w outboxie przy ostatnim przeglądzie pollera (czyta najwyżej 100 000, a ponad to 50 000 najnowszych i część tych pośrodku). `gaveUp`: 100 zgłoszonych jako niedostarczone, które czekają najdłużej, każdy jako `WaitingInOutbox(aggregateType, aggregateId, oldestVersion, since)`; `gaveUpTotal`: wszystkie. |
 | `Poll` | Nic | Czyta outbox od razu. Własny timer pollera wysyła ten komunikat co 30 sekund, pierwszy raz 10 sekund po starcie. |
 
 ---
@@ -307,6 +307,7 @@ To wartości zapisane w kodzie; ostatnia kolumna mówi, gdzie je zmienić.
 | Budowy jednocześnie | 2 | `ProjectionsSettings(buildsAtOnce)` |
 | Projekcje, które jednocześnie przebudowują w miejscu typ albo organizację | 2 | `ProjectionsSettings(repairsAtOnce)` |
 | Nieudane usunięcie wycofanej budowy jest ponawiane | co 10 minut | `ProjectionsSettings(dropRetryAfter)` |
+| Zastąpiona budowa kończy to, co wysłały jej szyny zdarzeń | w ciągu 30 sekund | `ProjectionsSettings(handoverWithin)` |
 | Scheduler squasha | pierwszy przebieg po 1 minucie, potem co godzinę, do 100 agregatów na typ w jednym przebiegu | `SquashSchedulerOptions` |
 | Subskrypcje push | wygasają po 10 minutach bez odnowienia | `SubscribableProjectionActor(subscriptionTTL)` |
 | Wątki dla właścicieli i krótkich operacji na bazie danych | 32 | `reactivecqrs.blocking-dispatcher` |

@@ -464,6 +464,54 @@ class EventsBusActorSpec extends CommonSpec {
     }
   }
 
+  Feature("A subscriber that leaves once it answered (F406)") {
+
+    Scenario("it gets no new event, and is removed when it answered what it was sent; others get the new ones, whose owner does not wait for it") {
+      val (a, leaving, owner, supervisor) = (TestProbe(), TestProbe(), TestProbe(), TestProbe())
+      val bus = busWith(a, leaving)
+      val (x, y) = (newId(), newId())
+      publish(bus, owner, x, 1)
+      delivered(a); delivered(leaving)
+      ack(bus, a, x, 1)
+
+      supervisor.send(bus, RemoveOnceAnswered(leaving.ref))
+      publish(bus, owner, y, 1)
+      delivered(a) mustBe Seq(1)
+      ack(bus, a, y, 1)
+      acked(owner) mustBe Seq(1) // y's
+      publish(bus, owner, x, 1, 2) // from the outbox: 1 still waits for it, 2 is new
+      delivered(leaving) mustBe Seq(1)
+      delivered(a) mustBe Seq(2)
+      ack(bus, a, x, 2)
+      acked(owner) mustBe Seq(2)
+      supervisor.expectNoMessage(200.millis)
+
+      ack(bus, leaving, x, 1)
+      supervisor.expectMsg(3.seconds, SubscriberRemoved(leaving.ref))
+      acked(owner) mustBe Seq(1)
+      leaving.expectNoMessage(200.millis)
+      statusOf(bus) mustBe DeliveryStatus(0, Nil, Nil, 0, Map.empty)
+    }
+
+    Scenario("one that answered all is removed at once, one that stops when it stops, and a RemoveSubscriber waits for nothing") {
+      val (idle, stopping, slow, owner, supervisor) = (TestProbe(), TestProbe(), TestProbe(), TestProbe(), TestProbe())
+      val bus = busWith(idle, stopping, slow)
+      supervisor.send(bus, RemoveOnceAnswered(idle.ref))
+      supervisor.expectMsg(3.seconds, SubscriberRemoved(idle.ref))
+
+      publish(bus, owner, newId(), 1)
+      delivered(stopping); delivered(slow)
+      supervisor.send(bus, RemoveOnceAnswered(stopping.ref))
+      supervisor.send(bus, RemoveOnceAnswered(slow.ref))
+      system.stop(stopping.ref)
+      supervisor.expectMsg(3.seconds, SubscriberRemoved(stopping.ref))
+      statusOf(bus).stopped mustBe empty // nothing of the outbox waits for it
+      supervisor.send(bus, RemoveSubscriber(slow.ref))
+      supervisor.expectMsg(3.seconds, SubscriberRemoved(slow.ref))
+      acked(owner) mustBe Seq(1)
+    }
+  }
+
   Feature("Re-publication while a delivery waits") {
 
     Scenario("sends the event again only to the subscribers that have not acknowledged it") {
@@ -700,6 +748,27 @@ class EventsBusActorSpec extends CommonSpec {
       owner.expectNoMessage(300.millis)
       republisher.expectNoMessage(100.millis)
       statusOf(bus) mustBe DeliveryStatus(0, Nil, Nil, 0, Map.empty)
+    }
+
+    Scenario("F406 a subscriber that leaves gets what was held for it first") {
+      val (slow, owner, commandBus, republisher, supervisor) = (TestProbe(), TestProbe(), TestProbe(), TestProbe(), TestProbe())
+      val bus = windowedBus(1, Long.MaxValue, slow)
+      bus ! RegisterPublisher(cartType, commandBus.ref)
+      val Seq(x, y) = Seq(newId(), newId()): @unchecked
+      publish(bus, owner, x, 1)
+      publish(bus, owner, y, 1)
+      deliveredTo(slow) mustBe (x -> Seq(1))
+
+      supervisor.send(bus, RemoveOnceAnswered(slow.ref))
+      ack(bus, slow, x, 1)
+      commandBus.expectMsg(3.seconds, RepublishRange(y, AggregateVersion(1), slow.ref))
+      supervisor.expectNoMessage(200.millis)
+      publishTo(bus, republisher, y, slow.ref, 1)
+      deliveredTo(slow) mustBe (y -> Seq(1))
+      ack(bus, slow, y, 1)
+
+      supervisor.expectMsg(3.seconds, SubscriberRemoved(slow.ref))
+      Set(acked(owner), acked(owner)) mustBe Set(Seq(1))
     }
 
     Scenario("F379 a delivery whose versions the store has no more frees the window, and is not acknowledged to the owner") {

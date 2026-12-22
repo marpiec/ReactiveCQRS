@@ -269,7 +269,7 @@ class PostgresSubscriptionsState(typesNamesState: TypesNamesState, eventsLogger:
     loadLocks(((aggregateId.asLong % LOAD_STRIPES) + LOAD_STRIPES).toInt % LOAD_STRIPES)
 
   // S1: every event updates its row and no index covers what changes, so with room left in the row's page PostgreSQL
-  // leaves the indexes alone. A table made before 1.0.9 keeps its settings; ARCHITECTURE §7 has the statement.
+  // leaves the indexes alone. A table made before 1.0.10 keeps its settings; ARCHITECTURE §7 has the statement.
   private def createSubscriptionsTable() = DB.autoCommit { implicit session =>
     sql"""
          CREATE TABLE IF NOT EXISTS subscriptions (

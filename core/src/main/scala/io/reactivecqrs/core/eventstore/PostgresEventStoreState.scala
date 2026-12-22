@@ -944,29 +944,68 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
   }
 
   // F300: the rows' ids grow with time, so each end is read by the primary key, however large the outbox is. Of the oldest
-  // rows, an aggregate's first is its oldest; of the newest, its oldest is looked up. Each statement gets half the time.
-  override def readOutbox(limit: Int, newest: Int, timeout: FiniteDuration): Seq[WaitingInOutbox] = DB.localTx { implicit session =>
-    SQL("SET LOCAL statement_timeout = " + math.max(timeout.toMillis / 2, 1)).execute()
-    def waiting(rs: WrappedResultSet) = WaitingInOutbox(AggregateType(typesNamesState.classNameById(rs.short(1))), AggregateId(rs.long(2)),
-      AggregateVersion(rs.int(3)), utcTime(rs.underlying, 4))
+  // rows, an aggregate's first is its oldest; of the newest, its oldest is looked up. Each of the at most five statements
+  // gets its part of the time. Rows of aggregates the store does not have are left out; when that leaves none of the
+  // oldest, the rest is looked at all the same.
+  override def readOutbox(limit: Int, newest: Int, walk: Int, timeout: FiniteDuration): Seq[WaitingInOutbox] = DB.localTx { implicit session =>
+    SQL("SET LOCAL statement_timeout = " + math.max(timeout.toMillis / 5, 1)).execute()
     val oldest =
-      sql"""SELECT aggregates.type_id, o.aggregate_id, o.version, o.since, o.rows FROM
-           |   (SELECT aggregate_id, MIN(version) AS version, MIN(event_time) AS since, COUNT(*) AS rows FROM
+      sql"""SELECT aggregates.type_id, o.aggregate_id, o.version, o.since, o.rows_read FROM
+           |   (SELECT aggregate_id, MIN(version) AS version, MIN(event_time) AS since, SUM(COUNT(*)) OVER () AS rows_read FROM
            |     (SELECT aggregate_id, version, event_time FROM events_to_publish ORDER BY event_id LIMIT $outboxRowsRead) r
            |    GROUP BY aggregate_id) o
            | JOIN aggregates ON aggregates.id = o.aggregate_id AND aggregates.base_id = aggregates.id
            | ORDER BY o.since, o.aggregate_id LIMIT $limit""".stripMargin
-        .map(rs => waiting(rs) -> rs.long(5)).list()
-    if (oldest.size < limit && oldest.map(_._2).sum < outboxRowsRead || newest <= 0) oldest.map(_._1)
-    else {
-      val known = oldest.map(_._1.aggregateId).toSet
-      oldest.map(_._1) ++
+        .map(rs => waitingOf(rs) -> rs.long(5)).list()
+    val all = oldest.size < limit && oldest.headOption.exists(_._2 < outboxRowsRead)
+    if (all || newest <= 0) {
+      outboxWalk = None
+      oldest.map(_._1)
+    } else {
+      val old = oldest.map(_._1.aggregateId).toSet
+      val latest =
         sql"""SELECT aggregates.type_id, n.aggregate_id, o.version, o.event_time FROM
              |   (SELECT aggregate_id, MAX(event_id) AS last FROM (SELECT aggregate_id, event_id FROM events_to_publish ORDER BY event_id DESC LIMIT $outboxRowsRead) r
              |    GROUP BY aggregate_id ORDER BY last DESC LIMIT $newest) n
              | CROSS JOIN LATERAL (SELECT version, event_time FROM events_to_publish p WHERE p.aggregate_id = n.aggregate_id ORDER BY version LIMIT 1) o
              | JOIN aggregates ON aggregates.id = n.aggregate_id AND aggregates.base_id = aggregates.id""".stripMargin
-          .map(waiting).list().filterNot(w => known.contains(w.aggregateId))
+          .map(waitingOf).list()
+      val ends = oldest.map(_._1) ++ latest.filterNot(w => old.contains(w.aggregateId))
+      ends ++ nextOfWalk(walk, ends.map(_.aggregateId).toSet)
+    }
+  }
+
+  private def waitingOf(rs: WrappedResultSet) = WaitingInOutbox(AggregateType(typesNamesState.classNameById(rs.short(1))), AggregateId(rs.long(2)),
+    AggregateVersion(rs.int(3)), utcTime(rs.underlying, 4))
+
+  // F403: what waits between the two ends is walked through, a part at each poll, up to the newest row there was when the
+  // walk began, so that new rows do not keep it from starting again. Only the poller reads, one read at a time; a restart
+  // begins a new walk.
+  private case class OutboxWalk(after: Long, upTo: Long)
+  @volatile private var outboxWalk = Option.empty[OutboxWalk]
+
+  // The next `atMost` aggregates of the walk that are not among `known`, each at its oldest row. So many rows are asked for
+  // that these are among them, unless the walk, or the rows a read may look at, end first.
+  private def nextOfWalk(atMost: Int, known: Set[AggregateId])(implicit session: DBSession): Seq[WaitingInOutbox] = {
+    def begun = sql"SELECT MAX(event_id) FROM events_to_publish".map(_.longOpt(1)).single().flatten.map(OutboxWalk(Long.MinValue, _))
+    outboxWalk.orElse(begun).filter(_ => atMost > 0).toSeq.flatMap { walk =>
+      val asked = atMost + known.size
+      val rows = sqls"FROM events_to_publish WHERE event_id > ${walk.after} AND event_id <= ${walk.upTo} ORDER BY event_id LIMIT $outboxRowsRead"
+      val passed =
+        sql"""SELECT a.type_id, r.aggregate_id, r.version, r.event_time, r.event_id
+             |  FROM (SELECT event_id, aggregate_id, version, event_time $rows) r
+             |  LEFT JOIN aggregates a ON a.id = r.aggregate_id AND a.base_id = a.id
+             |  WHERE NOT EXISTS (SELECT 1 FROM events_to_publish p WHERE p.aggregate_id = r.aggregate_id AND p.version < r.version)
+             |  ORDER BY r.event_id LIMIT $asked""".stripMargin
+          .map(rs => rs.long(5) -> rs.shortOpt(1).map(_ => waitingOf(rs))).list()
+      val found = passed.collect { case (id, Some(waiting)) if !known.contains(waiting.aggregateId) => id -> waiting }
+      val reached =
+        if (found.size > atMost) Some(found(atMost - 1)._1)
+        else if (passed.size == asked) Some(passed.last._1)
+        else sql"SELECT MAX(event_id), COUNT(*) FROM (SELECT event_id $rows) r".map(rs => rs.longOpt(1) -> rs.long(2)).single()
+          .collect { case (Some(last), read) if read == outboxRowsRead => last } // the rows it may look at ended, not the walk
+      outboxWalk = reached.map(id => walk.copy(after = id))
+      found.take(atMost).map(_._2)
     }
   }
 

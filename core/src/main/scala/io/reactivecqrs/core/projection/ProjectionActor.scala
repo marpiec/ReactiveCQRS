@@ -62,6 +62,17 @@ case class BindSubscriber(subscriber: String)
 case class ConnectedTo(bus: ActorRef)
 /** The built instance serves from now on: `rebuilding` ends and `onActivated()` runs. */
 case object Activate
+// F406: at a switch both instances run for a moment. The one replaced hands its push subscriptions over at once and goes on
+// pushing for them what it still gets, until no bus sends it anything and it stops (`Retire`); what the new one has for
+// them meanwhile it pushes after that. So no update is lost, the newest comes last, and some may come twice.
+
+/** To the instance that starts to serve, before `Activate`: `predecessor` still pushes for the subscriptions it hands
+  * over, at most `within`; then the new one pushes for them, whatever the predecessor does. */
+case class Replaces(predecessor: ActorRef, within: FiniteDuration)
+/** To the instance replaced: `successor` serves from now on; answered `HandedOver` once it has the push subscriptions. */
+case class ReplacedBy(successor: ActorRef)
+/** The answer to `ReplacedBy`. */
+case object HandedOver
 /** The instance's build is retired (D57): its push subscriptions go to `successor`, its parked queries are answered with
   * `None`, and it stops. */
 case class Retire(successor: Option[ActorRef])
@@ -313,6 +324,10 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
   /** Called when the instance's build is retired, before it stops. */
   protected def onRetired(successor: Option[ActorRef]): Unit = ()
 
+  // F406: see `Replaces` and `ReplacedBy`; for a projection that pushes to subscribers.
+  private[projection] def onReplacing(predecessor: ActorRef, within: FiniteDuration): Unit = ()
+  private[projection] def onReplacedBy(successor: ActorRef): Unit = ()
+
   /** Removes, in the given transaction, what the projection derived from the target of a targeted rebuild (D63), whose
     * events it is then given again from their first: a document per aggregate, a space's documents (`clearSpace`).
     * A projection that does not implement it refuses targeted rebuilds. */
@@ -512,6 +527,10 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
         activated = true
         onActivated()
       }
+    case Replaces(predecessor, within) => onReplacing(predecessor, within)
+    case ReplacedBy(successor) =>
+      onReplacedBy(successor)
+      sender() ! HandedOver
     case ResetForRebuild(target, aggregatesOf) =>
       val aggregateIds = aggregatesOf()
       subscriptionsState.localTx { session =>

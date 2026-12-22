@@ -1,8 +1,8 @@
 # ReactiveCQRS improvement plan
 
-**Revised 21/12/2026 · base commit `1d15cd7b` (1.0.9) · state of 22/12/2026: the library's part of stages 1 to 4 is implemented, in the working tree, not released**
+**Revised 21/12/2026 · base commit `1d15cd7b` (1.0.9) · state of 22/12/2026: the library's part of stages 1 to 4 is implemented in 1.0.10 (commit `67def0c2`), not released**
 
-[Done](#done) says what each item became and what it left open. Still open: two measurements (the sustained benchmark and S1), the steps that need a real cluster or a real load to be judged (A2 step 2, A3 step 2, A4 step 3 on three nodes), and stage 5. The sections of the finished items stay as they were planned: their facts describe the base commit, not today's code, which [ARCHITECTURE](ARCHITECTURE.md) describes.
+[Done](#done) tracks the implementation. The [sustained benchmark and S1](perf/sustained-1.0.9.md) have results. Repeatability, placement and real network tests remain open. The first production cluster will start on the new protocol. No legacy cluster rollout is required. See the [handoff](REACTIVE-CQRS-HANDOFF.md) for the follow-up work after `67def0c2`.
 
 **How to read it.** *Code*: read in the code at the base commit. *Measured*: from a report named next to the number. *Estimated*: arithmetic, shown. A gain without a number is not known yet. Sizes are estimates of the change, not of time: S is a few lines and their tests, M one component, L needs a design first. F- and D-numbers are in [KNOWN-ISSUES](KNOWN-ISSUES.md).
 
@@ -46,12 +46,15 @@ What is open of stage 3 must end before the first cluster deployment. Release ea
 
 ## Done
 
+Follow-up after `67def0c2` passed 499 core, 323 testdomain and 110 examples tests. See
+[recovery and load validation](perf/recovery-1.0.10.md) for the separate-process and heap checks.
+
 | Item | Result | Left open |
 |---|---|---|
 | C1 · One owner per physical table (F361) | Claims are checked by physical name, also without the unique index | — |
 | C2 · Unfinished builds of an older context are abandoned (F362) | The active build keeps serving when the new build fails | A crash between the abandon and the replacement is not tested |
 | C3 · Every bus confirms an added build (F364) | The slot, the removals and the switch wait for it | C10 |
-| C4 · A rollback's catch-up is recorded (F363, F311, F313) | It runs again after a stop | A projection without `clearForRebuild` only gets a warning |
+| C4 · F363, F311, F313 | A refused sweep keeps the catch-up marker, blocks purge and is listed as `READ_MODEL_NEEDS_REBUILD` (F405) | Neula has to show the new state and code |
 | P1 · No read before a full replacement | 2 400 fewer reads per 2 400 commands (measured) | Large unchanged documents cost about the same as before |
 | P2 · Grouped subscription writes (D100) | About 2 400 statements became 41 to 64 at 4 000 commands/s (measured) | Inserts and groups under eight keys go one at a time |
 | C5 · F281 | `ServeUnchanged` goes only to an instance other than the one being built | — |
@@ -64,18 +67,18 @@ What is open of stage 3 must end before the first cluster deployment. Release ea
 | O1, library · F366 | `GetBuilds` says what a build waits for, what the serving build does and what could not be dropped | Neula shows none of it yet |
 | O2, O3, O5, library | `Operations.start` on each node; `GetProblems` answers for the whole cluster with stable codes, a severity and the actions; `DatabaseSessions` names the sessions that hold locks | Neula: `operator.sh problems`, the status, the playbook's entry per code |
 | O4, library | `UpdatePlan.read` says what the next start builds and why; `projection_history` keeps each finished build | Neula: the plan in the check, `update.sh report`; the acceptance test on a real copy |
-| C10 | `ClusterFaultsSpec`: lost, late and repeated confirmations, a joining node, a moving supervisor, a network that comes back | It runs in one JVM; a real network is E2's and `kind`'s |
+| C10 | ClusterFaultsSpec covers message faults. ClusterProcesses verifies handover and abrupt seed loss across three JVMs | Test partitions and healing on separate machines |
 | A3, step 1 · F365, F331 | A delivery over the limit goes as a reference; the subscriber reads the versions from the store, with the state at the delivered version. Both cases failed first on two nodes | Step 2 (a lower threshold) only if measured |
 | A4, steps 1 and 2 · F329 | Command sizes are estimated; only one near the limit, and the first of each class, is serialized | Step 2: Neula's 1057 commands and 19 answers cross nodes, after 8 types were mended (measured by its sweep test, 22/12/2026). Open: step 3 (`Local` against `Sharded` on three nodes) |
-| A5 | Rows from before a node was lost are due at the next poll, once | E2's fault test was not repeated |
+| A5 | The three-process E2 check verified the last delivery and empty outbox after seed loss | Repeat with loss of a non-singleton node under sustained load |
 | A2, step 1 | One setting, `pekko.cluster.singleton.role`, on every node; the other nodes start only proxies (`SingletonRolesSpec`) | Step 2 |
 | B5 · F305, F217 (the drop) | A child of the supervisor drops, by key and page by page, and tries a failed drop again every 10 minutes | Query p99 during a drop of 5 million rows was not measured |
 | A6 | Three dispatchers: owners 32 threads, projections 16, builds 8 (estimates); one warning when the pool has fewer connections than they need | Command p99 with every projection's table locked was not measured; a test shows that commands keep their threads |
 | B2 | A state costs one statement; the squash point is read with the events | Several short aggregates in one statement: not planned |
-| B1 | States count in pages and chunks with an estimated size | The 512 MB build was not run |
-| B3 | Each reader takes the next aggregate; the order of the results stays | Not timed |
+| B1 | Checked counter rebuilds under a 512 MiB heap | Stress large state roots and interrupt-resistant drivers |
+| B3 | Bounded read-ahead, ordered emission, and a wait for each aggregate that doubles when it was not enough (F404) | Profile long mixed histories |
 | B4 | Rebuilds of a type or an organization, and catch-ups, take turns of their own (`repairsAtOnce`, 2), the smaller first; one aggregate's never waits | Per runtime, as the build slots: A2 step 2 must make both cluster-wide |
-| D1 · F300, F299 | A poll reads at most 1 000 000 rows at each end of the outbox, and the database ends a slow read; a bus re-publishes what it kept at 40 aggregates a second | Rows in the middle of a very large outbox wait until those before them are gone |
+| D1 · F300, F299 | A poll goes on through what waits between the oldest and the newest, a quarter of its re-publications at a time (F403) | Test frequent poller restarts: each begins the walk again |
 
 All suites passed on the base commit's code on 21/12/2026: 429 core, 276 testdomain and 110 examples tests. On the state of 22/12/2026, after the two reviews and the live test: 498 core, 321 testdomain and 110 examples tests, all passed (measured, one module after another).
 

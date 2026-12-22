@@ -17,7 +17,7 @@ import io.reactivecqrs.core.rebuild.{ProjectionBuilder, ReplaySource}
 import io.reactivecqrs.core.types.PostgresTypesNamesState
 import io.reactivecqrs.core.uid.{PostgresUidGenerator, UidGeneratorActor}
 import io.reactivecqrs.core.util.BlockingDispatcher
-import io.reactivecqrs.testkit.{CommonSpec, TestDatabase}
+import io.reactivecqrs.testkit.{CommonSpec, LogCapture, TestDatabase}
 import org.apache.pekko.actor.{Actor, ActorRef, OneForOneStrategy, Props, SupervisorStrategy}
 import org.apache.pekko.testkit.TestProbe
 import scalikejdbc._
@@ -869,6 +869,52 @@ class ProjectionBuilderSpec extends CommonSpec {
       val ids = large.map(_.asLong).toSet
       chunks.asScala.map(_.count(ids.contains)).max mustBe 2
       documents(store, large).keySet mustBe large.toSet
+    }
+
+    Scenario("a stalled bulk restore is interrupted and its page retried without losing any state") {
+      val live = new Live(Nil)
+      val notes = (1 to 5).map(n => live.create("stall " + n))
+      live.delivered(notes)
+      val interrupted = new java.util.concurrent.atomic.AtomicBoolean()
+      val once = new java.util.concurrent.atomic.AtomicBoolean()
+      val source = new ReplaySource(noteContext.asInstanceOf[AggregateContext[Any]], eventStore) {
+        override def stateAt(id: AggregateId, version: Option[AggregateVersion]): Any = {
+          if (id == notes.head && once.compareAndSet(false, true)) {
+            try Thread.sleep(5000) catch { case e: InterruptedException => interrupted.set(true); throw e }
+          }
+          super.stateAt(id, version)
+        }
+      }
+      val store = lines("m4b_stall")
+      val target = onBlocking(Props(new NoteStates("m4b-stall", subscriptions, store)))
+      build(target, "m4b-stall", settings = BuilderSettings(retryAfter = 100.millis, restoreTimeout = 1.second),
+        replaySources = Map(AggregateType.of[BuildNote] -> source))
+      interrupted.get mustBe true
+      documents(store, notes).keySet mustBe notes.toSet
+    }
+
+    Scenario("F404 a read that takes longer than restoreTimeout each time, and heeds no interrupt, ends all the same, and is named meanwhile") {
+      val live = new Live(Nil)
+      val notes = (1 to 3).map(n => live.create("slow " + n))
+      live.delivered(notes)
+      val source = new ReplaySource(noteContext.asInstanceOf[AggregateContext[Any]], eventStore) {
+        override def stateAt(id: AggregateId, version: Option[AggregateVersion]): Any = {
+          if (id == notes(1)) { // as a driver does, which waits for the database whatever its thread is told
+            val until = System.nanoTime() + 700.millis.toNanos
+            while (System.nanoTime() < until) try Thread.sleep(20) catch { case _: InterruptedException => () }
+          }
+          super.stateAt(id, version)
+        }
+      }
+      val store = lines("m4b_slow")
+      val target = onBlocking(Props(new NoteStates("m4b-slow", subscriptions, store)))
+      val log = new LogCapture(system)
+      try {
+        build(target, "m4b-slow", settings = BuilderSettings(retryAfter = 50.millis, restoreTimeout = 200.millis),
+          replaySources = Map(AggregateType.of[BuildNote] -> source))
+        awaitAssert(log.containing("BuildNote " + notes(1).asLong) must not be empty, 5.seconds)
+      } finally log.close()
+      documents(store, notes).keySet mustBe notes.toSet
     }
 
     Scenario("B3 a long history holds up its own thread only: the others read on past it, and the order stays") {

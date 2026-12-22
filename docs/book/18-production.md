@@ -534,7 +534,7 @@ Watch, as for any busy PostgreSQL: connections in use (`pg_stat_activity`), auto
 tables (`pg_stat_user_tables`), and table and index sizes. The hot tables are `events_to_publish`
 (the outbox: an insert and a delete per event), `subscriptions` (an update per event per projection)
 and `aggregates` (an update per command). Give the outbox a low autovacuum scale factor, so it runs often.
-Since 1.0.9 the library makes the other two with one, and with some free room in every page, so most
+Since 1.0.10 the library makes the other two with one, and with some free room in every page, so most
 updates leave the indexes alone. If your database is older, give it the same, once, at any time:
 
 ```sql

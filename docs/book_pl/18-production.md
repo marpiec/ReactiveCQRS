@@ -540,7 +540,7 @@ Obserwuj to samo, co w każdym mocno obciążonym PostgreSQL: używane połącze
 autovacuum na gorących tabelach (`pg_stat_user_tables`) oraz rozmiary tabel i indeksów. Gorące tabele
 to `events_to_publish` (outbox: jedno wstawienie i jedno usunięcie na zdarzenie), `subscriptions`
 (jedna aktualizacja na zdarzenie na projekcję) i `aggregates` (jedna aktualizacja na polecenie). Ustaw
-outboxowi niski współczynnik skali autovacuum, żeby uruchamiał się często. Od wersji 1.0.9 biblioteka
+outboxowi niski współczynnik skali autovacuum, żeby uruchamiał się często. Od wersji 1.0.10 biblioteka
 tworzy z nim dwie pozostałe tabele i zostawia w każdej stronie trochę wolnego miejsca, więc większość
 aktualizacji nie rusza indeksów. Jeśli Twoja baza jest starsza, daj jej to samo, raz, w dowolnej chwili:
 

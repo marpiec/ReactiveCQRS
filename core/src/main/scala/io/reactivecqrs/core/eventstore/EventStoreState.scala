@@ -202,8 +202,9 @@ abstract class EventStoreState {
 
   /** The outbox poller's read (F122, F260): the `limit` aggregates waiting the longest and, when there are more, `newest`
     * of the newest too, each aggregate once. The PostgreSQL store reads a bounded number of rows at each end, whatever
-    * the outbox holds, and the database ends the read by `timeout` (F300). */
-  def readOutbox(limit: Int, newest: Int, timeout: FiniteDuration): Seq[WaitingInOutbox] = {
+    * the outbox holds, and the database ends the read by `timeout` (F300); of what waits between the ends it adds the next
+    * `walk` aggregates at each read, until it went through all of them and starts again (F403). */
+  def readOutbox(limit: Int, newest: Int, walk: Int, timeout: FiniteDuration): Seq[WaitingInOutbox] = {
     val oldest = readWaitingInOutbox(limit)
     if (oldest.size < limit) oldest else {
       val known = oldest.map(_.aggregateId).toSet

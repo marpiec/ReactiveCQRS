@@ -24,6 +24,25 @@ class OutboxPollerActorSpec extends CommonSpec {
 
   Feature("The outbox status") {
 
+    Scenario("F403 an aggregate the walk through the outbox comes back to is not re-published again before its time") {
+      val before = Instant.now.minusSeconds(3600)
+      val rows = (1 to 3).map(_ => WaitingInOutbox(noteType, AggregateId(TestIds.aggregate()), AggregateVersion(1), before))
+      val n = new AtomicInteger()
+      val outbox = new MemoryEventStoreState {
+        override def readOutbox(limit: Int, newest: Int, walk: Int, timeout: FiniteDuration): Seq[WaitingInOutbox] =
+          rows.take(Seq(3, 2, 1, 3)(n.getAndIncrement()))
+      }
+      val bus = TestProbe()
+      val poller = system.actorOf(Props(new OutboxPollerActor(outbox, bus.ref, OutboxPollerOptions(
+        firstPollAfter = 1.hour, pollInterval = 1.hour, maxTracked = 2))))
+      for (count <- Seq(3, 2, 1, 3)) {
+        poller ! Poll
+        awaitAssert(poller.askFor[OutboxStatus](GetOutboxStatus, 3.seconds).waiting mustBe count, 3.seconds, 20.millis)
+      }
+      bus.receiveN(3, 3.seconds)
+      bus.expectNoMessage(200.millis)
+    }
+
     Scenario("counts every aggregate waiting at the last poll, also those postponed beyond a poll's re-publications (F169)") {
       val before = Instant.now.minusSeconds(3600) // written before the poller started: each is due at once
       val waiting = (1 to 5).map(_ => WaitingInOutbox(noteType, AggregateId(TestIds.aggregate()), AggregateVersion(1), before))

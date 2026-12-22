@@ -35,11 +35,14 @@ import io.reactivecqrs.core.util.Errors
   * @param repairsAtOnce how many projections may at the same time rebuild a type or an organization in place, or catch up
   *                      after an abandoned build; the others wait, the smaller work first (B4). Apart from `buildsAtOnce`,
   *                      so none waits for a full build; the rebuild of one aggregate never waits
+  * @param handoverWithin at a switch, how long the replaced build may take to finish what the event buses sent it before
+  *                       it is made to stop (F406). Push subscribers get no update of the new build before that
   */
 case class ProjectionsSettings(eventStore: EventStoreState, subscriptionsState: SubscriptionsState, registry: ProjectionRegistry,
                                contexts: Seq[AggregateContext[_]], builder: BuilderSettings = BuilderSettings(),
                                buildsAtOnce: Int = 2, restartAfter: FiniteDuration = 10.seconds, holdBuilds: Option[BuildHold] = None,
-                               dropOrphans: Boolean = true, dropRetryAfter: FiniteDuration = 10.minutes, repairsAtOnce: Int = 2)
+                               dropOrphans: Boolean = true, dropRetryAfter: FiniteDuration = 10.minutes, repairsAtOnce: Int = 2,
+                               handoverWithin: FiniteDuration = 30.seconds)
 
 /**
   * CR-2, D89: full builds of managed projections (their bulk passes, which read the whole store) wait while `heldBy`
@@ -201,6 +204,10 @@ object ProjectionSupervisor {
   /** O1: what the build that serves is still doing to its own tables. */
   sealed trait ActiveWork
   object ActiveWork {
+    /** It may still hold aggregates that were deleted for good while an abandoned build was built, as it could not clear
+      * them (`clearForRebuild`): it has to be built again (`RebuildProjection`), and no purge runs before. None of this once
+      * a build is in progress. */
+    case class ReplacementRequired(reason: String) extends ActiveWork
     /** It takes what it missed while an abandoned build was built (C4); `failure`: what that last stopped with; it runs again.
       * `waitsTurn`: as many projections do such work as may at once (`ProjectionsSettings.repairsAtOnce`). */
     case class CatchingUp(failure: Option[String], waitsTurn: Boolean = false) extends ActiveWork
@@ -240,6 +247,7 @@ object ProjectionSupervisor {
   private case object CatchUp
   private case object ReadJobs
   private case object ConfirmSubscriptions
+  private case class RemoveNow(retired: ActorRef) // F406
   /** C4: the line of a projection's pending targets that says its active build owes a catch-up. */
   private[rebuild] val CatchUpMark = "catch-up"
   private case object RestartBuild
@@ -508,6 +516,7 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
   private var waits = Option.empty[(BuildWait, Instant)]
   private var failedLogged = -1 // the number of failed subscriptions last logged, so the line is not repeated every 30 s
   private var catchUpFailure = Option.empty[String]
+  private var refusedSweep = Option.empty[String]
   // B5: what was retired or belongs to no build is dropped by a child on a thread of its own.
   private lazy val retirement = context.actorOf(Props(new Retirement(spec, settings, self)).withDispatcher(BlockingDispatcher.builds), childName("retirement", 0))
   private var dropping = Set[Int]() // the builds it drops, or tries again to
@@ -556,7 +565,8 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
 
   private def activeWork: Option[ActiveWork] = {
     val waiting = jobs.filter(_.build.isEmpty)
-    targeted.filter(_.job.build.isEmpty).map(t => ActiveWork.RebuildingPart(t.target, waiting.size, t.resetFailed.orElse(t.failure), t.retry.contains(AwaitsTurn)))
+    refusedSweep.filter(_ => building.isEmpty).map(ActiveWork.ReplacementRequired)
+      .orElse(targeted.filter(_.job.build.isEmpty).map(t => ActiveWork.RebuildingPart(t.target, waiting.size, t.resetFailed.orElse(t.failure), t.retry.contains(AwaitsTurn))))
       .orElse(if (building.isEmpty && (catchUpDue || catchingUp.isDefined)) Some(ActiveWork.CatchingUp(catchUpFailure, turnAsked)) else None)
       .orElse(waiting.headOption.map(j => ActiveWork.RebuildingPart(j.target, waiting.size - 1, None, turnAsked)))
       .filter(_ => active.isDefined)
@@ -690,6 +700,7 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     // know, so it catches up after any abandoned build; where it missed nothing, the reconciliation applies nothing.
     // The mark stays in the registry until the catch-up ended or another build replaced the active one.
     catchUpDue = registered.active.isDefined && registered.pendingTarget.exists(_.split("\n").contains(CatchUpMark))
+    refusedSweep = None // recheck on restart, including after deploying clearForRebuild
     if (UpdatePlan.versionChanged(registered, spec.version)) {
       startBuild()
       registered = registry.projection(spec.name).get
@@ -895,6 +906,7 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       connect()
     }
     case DeletedSweep.Swept(removed, refused) if catchingUp.contains(sender()) =>
+      refusedSweep = refused.map(why => "it may still show records that were deleted for good, as it cannot clear them (" + why + "): it has to be built again")
       if (removed > 0) log.warning("Projection " + spec.name + ": the active build forgot " + removed + " aggregates that the store no longer has (F311)")
       refused.foreach(why => log.warning("Projection " + spec.name + " has versions of aggregates that the store no longer has and cannot clear what " +
         "it derived from them (" + why + "). Those deleted for good while it served unchanged keep their documents until it is built again"))
@@ -905,10 +917,14 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
         runNextJob() // F388: those that waited for its end
       }
     case BuildCaughtUp if catchingUp.contains(sender()) =>
-      log.info("Projection " + spec.name + ": the active build caught up with what it missed while the abandoned build was built")
+      // Reconciliation can restore surviving aggregates but cannot see a permanently deleted one.
+      // Keep the durable obligation and purge guard without continuously occupying a repair slot.
+      catchUpDue = refusedSweep.isDefined
+      catchUpRests = catchUpDue
+      if (!catchUpDue) log.info("Projection " + spec.name + ": the active build caught up with what it missed while the abandoned build was built")
       catchingUp = None
       catchUpFailure = None
-      saveJobs() // without the catch-up's mark
+      saveJobs()
       runNextJob() // F367: those that waited for its end
     case CatchUp =>
       catchUpRests = false
@@ -930,6 +946,8 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     case check: PurgeCheck => (building, targeted.map(_.job).orElse(jobs.headOption), active) match {
       case (Some(b), _, _) => sender() ! PurgeCheckAnswer(spec.name, Some("build " + b.record.number + " of projection " + spec.name + " is in progress"))
       // F313: a catch-up reads aggregates that the purge deletes; what it read before could be written after.
+      case _ if refusedSweep.isDefined =>
+        sender() ! PurgeCheckAnswer(spec.name, Some("projection " + spec.name + " has to be built again: it could not clear what was deleted for good"))
       case _ if catchUpDue || catchingUp.isDefined =>
         sender() ! PurgeCheckAnswer(spec.name, Some("projection " + spec.name + " is catching up after an abandoned build"))
       case (_, Some(j), _) => sender() ! PurgeCheckAnswer(spec.name, Some("the rebuild of " + j.target + " by projection " + spec.name + " is in progress"))
@@ -972,6 +990,8 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
         }
         checkSwitchIn(30.seconds)
       }
+    case HandedOver => handedOver(sender())
+    case RemoveNow(old) => removeNow(old)
     case SubscriberRemoved(old) => removedFrom(old, sender())
     case RebuildProjection => rebuild()
     case SkipAggregate(aggregateId) => serving match {
@@ -1084,8 +1104,10 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     }
     if (switched.contains(true)) {
       log.info("Projection " + spec.name + " switched to build " + b.record.number + " (version " + b.record.version + ")")
-      b.ref ! Activate
       val old = active.filterNot(_.record.number == b.record.number)
+      // F406: before it serves, so nothing is pushed for the old one's subscribers ahead of what the old one still has.
+      old.foreach(o => b.ref ! Replaces(o.ref, settings.handoverWithin))
+      b.ref ! Activate
       logged("could not record its build's history")(registry.finished(spec.name, b.record.number, old.map(_.record.version), recordsRead))
       active = Some(b)
       building = None
@@ -1094,6 +1116,8 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       troubleOver()
       nothingWaited()
       // C4: the build that owed a catch-up is replaced by one built from the store.
+      refusedSweep = None
+      catchUpRests = false
       if (catchUpDue || catchingUp.isDefined) {
         catchingUp.foreach(context.stop)
         catchingUp = None
@@ -1104,9 +1128,10 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
       old.foreach { o =>
         retiring += o.ref -> o.record
         retiredAt += o.record.number -> Instant.now
+        o.ref ! ReplacedBy(b.ref)
         if (o.subscribed && buses.nonEmpty) {
           removing += o.ref -> buses.keySet
-          buses.keys.foreach(_ ! RemoveSubscriber(o.ref))
+          removeNowIn(settings.handoverWithin, o.ref)
         } else o.ref ! Retire(active.map(_.ref))
       }
     } else if (switched.contains(false)) {
@@ -1128,7 +1153,22 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     runNextJob()
   }
 
-  // No bus waits for the old instance any more: it hands its push subscriptions to the new one and stops.
+  // F406: only now that its successor has its push subscriptions: what a bus sends the successor alone finds them there.
+  private def handedOver(old: ActorRef): Unit = removing.get(old).foreach(_.foreach(_ ! RemoveOnceAnswered(old)))
+
+  // F406: it did not finish in time, stopped, or a bus did not answer: the buses that have it let it go at once, and are
+  // asked again until they answer.
+  private def removeNow(old: ActorRef): Unit = removing.get(old).foreach { waiting =>
+    log.warning("Projection " + spec.name + ": the replaced build " + retiring.get(old).fold("stopped")(b => s"${b.number} did not finish in ${settings.handoverWithin}") +
+      "; it is taken off the event bus of " + waiting.map(_.path.address).mkString(", ") + " at once, and its push subscribers may miss an update")
+    waiting.foreach(_ ! RemoveSubscriber(old))
+    removeNowIn(settings.restartAfter, old)
+  }
+
+  private def removeNowIn(wait: FiniteDuration, old: ActorRef): Unit =
+    context.system.scheduler.scheduleOnce(wait, self, RemoveNow(old))(context.dispatcher)
+
+  // No bus waits for the old instance any more: it stops.
   private def removedFrom(old: ActorRef, bus: ActorRef): Unit = removing.get(old).foreach { waiting =>
     val left = waiting - bus
     if (left.nonEmpty) removing += old -> left else {
@@ -1373,7 +1413,9 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
   private def terminated(ref: ActorRef): Unit = if (buses.contains(ref) || unanswered.contains(ref)) busEnded(ref) else {
     reports -= ref
     retiring.remove(ref) match {
-      case Some(retired) => drop(retired)
+      case Some(retired) =>
+        drop(retired)
+        removeNow(ref) // where it stopped by itself, before the buses let it go
       case None if catchingUp.contains(ref) =>
         log.warning("Projection " + spec.name + ": the active build's catch-up stopped" + causeOf(ref) + "; it runs again in " + settings.restartAfter)
         catchingUp = None

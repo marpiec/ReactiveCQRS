@@ -831,6 +831,36 @@ class ProjectionsSpec extends CommonSpec {
       third.stop()
     }
 
+    Scenario("a refused deletion sweep remains visible across restart until a full replacement") {
+      val name = "m4p-refused-delete"
+      val table = "m4p_refused_delete"
+      val note = staleBuildOf(name, table) { (node, id) =>
+        node.send(EraseBuildNote(userId, id, AggregateVersion(2)))
+        awaitAssert(eventStore.storedVersion(id) mustBe None, 20.seconds)
+      }
+      def start(p: Projections) = Seq(p.start[ManagedNotes](name, 1, name + "-" + systems) { b =>
+        new ManagedNotes(subscriptions, new PostgresDocumentStore[NoteLines](b.documentStore(table), mpjsons,
+          new NoopDocumentStoreCache), shout = false, resetFailure = _ => Some(new UnsupportedOperationException("no clearForRebuild")))
+      })
+      for (attempt <- 1 to 2) {
+        val back = new Node()(start)
+        val ref = back.supervisors.head
+        try {
+          awaitAssert(builds(ref).activeWork.collect { case ActiveWork.ReplacementRequired(why) => why }
+            .exists(_.contains("built again")) mustBe true, 10.seconds)
+          registry.projection(name).flatMap(_.pendingTarget).get must include("catch-up")
+          ref.askFor[PurgeCheckAnswer](PurgeCheck(SpaceId(0)), 5.seconds).refusal.get must include("built again")
+          if (attempt == 2) {
+            ref.askFor[Any](RebuildProjection, 5.seconds) mustBe a[RebuildStarted]
+            Iterator.continually(builds(ref)).takeWhile(_.active.exists(_.number == 1)).filter(_.building.isDefined)
+              .foreach(_.activeWork mustBe None) // F405: nobody has to ask for what is being done
+            awaitAssert(linesOf(ref, note) mustBe None, 20.seconds)
+            awaitAssert(registry.projection(name).flatMap(_.pendingTarget) mustBe None, 10.seconds)
+          }
+        } finally back.stop()
+      }
+    }
+
     Scenario("F311 after a rollback, a note deleted for good while the active build served unchanged leaves it") {
       Given("a note erased while version 1 served unchanged for the build of version 2")
       var kept: AggregateId = null
@@ -1103,6 +1133,115 @@ class ProjectionsSpec extends CommonSpec {
       node.stop()
     }
 
+    Scenario("F406 a subscriber gets what is committed while a bus is late to let the replaced build go, before what comes after it") {
+      Given("a subscriber of a projection asked by two buses, of which one confirms no removal")
+      var supervisor: ActorRef = null
+      val node = new Node()(projections => { supervisor = notesProjection(projections, "m4p-push-late", 1, "m4p_push_late"); Seq(supervisor) })
+      val note = node.create("late", "a")
+      switchedTo(supervisor, 1)
+      val lateBus = TestProbe()
+      lateBus.send(supervisor, EventsBusActor.GetSubscriptionRequests(supervisor))
+      lateBus.fishForSpecificMessage(10.seconds) { case _: EventsBusActor.SubscriptionRequests => () }
+      val listener = TestProbe()
+      supervisor ! SubscribeToNotes("subscription", listener.ref)
+      listener.expectMsg(5.seconds, SubscribedForProjectionUpdates("subscription"))
+
+      When("it is built again and switched, and a line is added")
+      supervisor.askFor[RebuildStarted](RebuildProjection, 5.seconds) mustBe RebuildStarted(2)
+      val fresh = lateBus.fishForSpecificMessage(10.seconds) { case EventsBusActor.AddSubscriptions(requests, _) => requests.map(_.subscriber).distinct }
+      lateBus.reply(EventsBusActor.SubscriptionsAdded(fresh))
+      switchedTo(supervisor, 2)
+      val old = lateBus.fishForSpecificMessage(10.seconds) { case EventsBusActor.RemoveOnceAnswered(subscriber) => subscriber }
+      Thread.sleep(500) // the node's own bus let the old build go
+      node.send(AddBuildNoteLine(userId, note, AggregateVersion(2), "b"))
+      awaitAssert(linesOf(supervisor, note) mustBe Some(NoteLines("late", Vector("a", "b"))), 10.seconds)
+
+      Then("the subscriber gets it once the late bus let the old build go, and the next one after it")
+      listener.expectNoMessage(300.millis) // the old build may still have an earlier one for it
+      lateBus.send(supervisor, EventsBusActor.SubscriberRemoved(old))
+      listener.expectMsg(5.seconds, SubscriptionUpdated("subscription", NoteLines("late", Vector("a", "b"))))
+      node.send(AddBuildNoteLine(userId, note, AggregateVersion(3), "c"))
+      listener.expectMsg(5.seconds, SubscriptionUpdated("subscription", NoteLines("late", Vector("a", "b", "c"))))
+      node.stop()
+    }
+
+    Scenario("F406 a bus that never lets the replaced build go holds its subscribers' updates only for a while, and is told to remove it at once") {
+      val runtime = new Projections(system, ProjectionsSettings(eventStore, subscriptions, registry, Seq(new BuildNoteContext),
+        BuilderSettings(pageSize = 20, chunkEvents = 10), restartAfter = 1.second, handoverWithin = 2.seconds))
+      val node = new Node()(_ => Nil)
+      val note = node.create("silent", "a")
+      val supervisor = notesProjection(runtime, "m4p-push-silent", 1, "m4p_push_silent")
+      val bus = TestProbe()
+      bus.send(supervisor, EventsBusActor.GetSubscriptionRequests(supervisor))
+      bus.fishForSpecificMessage(10.seconds) { case _: EventsBusActor.SubscriptionRequests => () }
+      switchedTo(supervisor, 1)
+      val listener = TestProbe()
+      supervisor ! SubscribeToNotes("subscription", listener.ref)
+      listener.expectMsg(5.seconds, SubscribedForProjectionUpdates("subscription"))
+
+      supervisor.askFor[RebuildStarted](RebuildProjection, 5.seconds) mustBe RebuildStarted(2)
+      val fresh = bus.fishForSpecificMessage(10.seconds) { case EventsBusActor.AddSubscriptions(requests, _) => requests.map(_.subscriber).distinct }
+      bus.reply(EventsBusActor.SubscriptionsAdded(fresh))
+      val old = bus.fishForSpecificMessage(60.seconds) { case EventsBusActor.RemoveOnceAnswered(subscriber) => subscriber }
+      bus.send(fresh.head, AggregateWithType[BuildNote](AggregateType.of[BuildNote], note, AggregateVersion(3), Seq(AggregateVersion(3)),
+        Some(BuildNote("silent", Vector("a", "b"), 0))))
+
+      listener.expectNoMessage(1.second)
+      listener.expectMsg(5.seconds, SubscriptionUpdated("subscription", NoteLines("silent", Vector("a", "b"))))
+      bus.fishForSpecificMessage(5.seconds) { case EventsBusActor.RemoveSubscriber(`old`, false) => () }
+      bus.fishForSpecificMessage(5.seconds) { case EventsBusActor.RemoveSubscriber(`old`, false) => () } // again, until it answers
+      val watcher = TestProbe()
+      watcher.watch(old)
+      bus.send(supervisor, EventsBusActor.SubscriberRemoved(old))
+      watcher.expectTerminated(old, 5.seconds)
+      Singletons.stop(system, supervisor)
+      node.stop()
+    }
+
+    Scenario("F406 a subscriber gets every update committed while a projection is built again and switched, over and over") {
+      var supervisor: ActorRef = null
+      val node = new Node(settings = BuilderSettings())(projections => { supervisor = notesProjection(projections, "m4p-push-load", 1, "m4p_push_load"); Seq(supervisor) })
+      node.create("first")
+      switchedTo(supervisor, 1)
+      val received = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+      val listener = system.actorOf(Props(new org.apache.pekko.actor.Actor {
+        def receive: Receive = { case SubscriptionUpdated(_, NoteLines(title, _)) => received.add(title) }
+      }))
+      supervisor ! SubscribeToNotes("subscription", listener)
+      supervisor.askFor[Any](GetNoteLines(AggregateId(-1)), 5.seconds) // it is subscribed
+
+      val writing = new java.util.concurrent.atomic.AtomicBoolean(true)
+      import system.dispatcher
+      val writers = scala.concurrent.Future.sequence((1 to 4).map(w => scala.concurrent.Future(scala.concurrent.blocking {
+        var written = Vector.empty[(String, AggregateId)]
+        while (writing.get) {
+          val title = "note " + w + "-" + written.size
+          written :+= title -> node.create(title)
+          Thread.sleep(5)
+        }
+        written
+      })))
+      try (2 to 6).foreach { build =>
+        supervisor.askFor[RebuildStarted](RebuildProjection, 5.seconds) mustBe RebuildStarted(build)
+        switchedTo(supervisor, build)
+        Thread.sleep(200)
+      } finally writing.set(false)
+
+      val written = scala.concurrent.Await.result(writers, 30.seconds).flatten
+      written.size must be > 50
+      try awaitAssert(written.map(_._1).filterNot(received.contains) mustBe empty, 10.seconds)
+      finally {
+        system.stop(listener)
+        node.stop()
+        // The next builds of the spec's store read every note, some one at a time.
+        DB.localTx { implicit session =>
+          val ids = written.map(_._2.asLong)
+          Seq(sqls"events_to_publish", sqls"events").foreach(table => sql"DELETE FROM $table WHERE aggregate_id IN ($ids)".update())
+          sql"DELETE FROM aggregates WHERE id IN ($ids)".update()
+        }
+      }
+    }
+
     Scenario("with the buses of two nodes (M5), the build replaced at a switch stops only once both removed it") {
       Given("a projection asked by two buses")
       val runtime = new Projections(system, ProjectionsSettings(eventStore, subscriptions, registry, Seq(new BuildNoteContext),
@@ -1134,8 +1273,8 @@ class ProjectionsSpec extends CommonSpec {
 
       When("it confirms, the build runs and switches: both buses are told to remove the build it replaces")
       busB.reply(EventsBusActor.SubscriptionsAdded(fresh))
-      val old = busA.fishForSpecificMessage(60.seconds) { case EventsBusActor.RemoveSubscriber(subscriber, false) => subscriber }
-      busB.fishForSpecificMessage(10.seconds) { case EventsBusActor.RemoveSubscriber(subscriber, false) => subscriber } mustBe old
+      val old = busA.fishForSpecificMessage(60.seconds) { case EventsBusActor.RemoveOnceAnswered(subscriber) => subscriber }
+      busB.fishForSpecificMessage(10.seconds) { case EventsBusActor.RemoveOnceAnswered(subscriber) => subscriber } mustBe old
       val watcher = TestProbe()
       watcher.watch(old)
 

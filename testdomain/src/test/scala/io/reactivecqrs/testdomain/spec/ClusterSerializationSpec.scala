@@ -115,6 +115,7 @@ class ClusterSerializationSpec extends AnyFeatureSpec with Matchers with Eventua
         RequestRepublish(ref, cart, id, v3), Republish(cart, id),
         GetSubscriptionRequests(ref), SubscriptionRequests(Seq(SubscribeForEvents(cart, ref), SubscribeForAggregates(cart, ref)), ref),
         AddSubscriptions(Seq(SubscribeForAggregatesWithEvents(cart, ref))), SubscriptionsAdded(Seq(ref)), RemoveSubscriber(ref, keepOutbox = true), SubscriberRemoved(ref),
+        RemoveOnceAnswered(ref), // F406
         GetDeliveryStatus, DeliveryStatus(1, Seq(Undelivered(cart, id, v3, "projection", AggregatesDelivery, now)), Seq("stopped"))
       ).foreach(message => roundTrip(message) mustBe message)
     }
@@ -132,6 +133,7 @@ class ClusterSerializationSpec extends AnyFeatureSpec with Matchers with Eventua
           notDropped = Seq(NotDropped(Some(1), Seq("projection_carts_v1"), 8192L, StaysBecause.DropFailed("e", Some("LOCK")), now),
             NotDropped(None, Seq("projection_carts"), 0L, StaysBecause.NotKnownAsIts("rows"), now), NotDropped(None, Seq("x"), 0L, StaysBecause.DropIsOff, now))),
         Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.Turn)), Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.ChangedRegistry)),
+        Builds("carts", None, None, caughtUp = false, activeWork = Some(ActiveWork.ReplacementRequired("deleted"))),
         Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.BusConfirmation(Seq("a:1"))), activeWork = Some(ActiveWork.CatchingUp(None))),
         Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.TargetedRebuilds(1, None))),
         Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.MissingContext(Seq("Cart")))), Builds("carts", None, None, caughtUp = false, waitsFor = Some(BuildWait.Hold("h"))),

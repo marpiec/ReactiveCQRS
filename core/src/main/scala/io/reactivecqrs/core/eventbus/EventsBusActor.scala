@@ -91,7 +91,11 @@ object EventsBusActor {
   case class SubscriptionsAdded(subscribers: Seq[ActorRef])
   /** Removes a subscriber's subscriptions; answered `SubscriberRemoved`. */
   case class RemoveSubscriber(subscriber: ActorRef, keepOutbox: Boolean = false)
-  /** The answer to `RemoveSubscriber`. */
+  /** F406: removes a subscriber as `RemoveSubscriber` does, once it has answered all it was sent and all that is held for
+    * it: it is sent no new event from now on, and `SubscriberRemoved` comes when it has applied (or failed) the rest. A
+    * `RemoveSubscriber` sent meanwhile removes it at once. */
+  case class RemoveOnceAnswered(subscriber: ActorRef)
+  /** The answer to `RemoveSubscriber` and `RemoveOnceAnswered`. */
   case class SubscriberRemoved(subscriber: ActorRef)
 
   // From subscribers: a delivery of one kind applied (or applied before), a delivery the subscriber gave up on (D20a),
@@ -210,6 +214,8 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
   private var subscriptions = Map[AggregateType, Vector[SubscribeRequest]]()
   private var publishers = Map[AggregateType, ActorRef]()
   private var stopped = Set[ActorRef]()
+  // F406: the subscribers that leave once they answered what they were sent, and who asked for it.
+  private var leaving = Map[ActorRef, ActorRef]()
 
   private var awaitingRegistration = Set[ActorRef]()
   private var registrationRequested = false
@@ -278,6 +284,11 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
     case RemoveSubscriber(subscriber, keepOutbox) =>
       awaitingRegistration -= subscriber
       removeSubscriber(subscriber, keepOutbox)
+      sender() ! SubscriberRemoved(subscriber)
+      startIfRegistered()
+    case RemoveOnceAnswered(subscriber) => // nothing was sent yet
+      awaitingRegistration -= subscriber
+      removeSubscriber(subscriber, keepOutbox = false)
       sender() ! SubscriberRemoved(subscriber)
       startIfRegistered()
     case GetDeliveryStatus => sender() ! status
@@ -436,8 +447,12 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
     case RemoveSubscriber(subscriber, keepOutbox) =>
       removeSubscriber(subscriber, keepOutbox)
       sender() ! SubscriberRemoved(subscriber)
+    case RemoveOnceAnswered(subscriber) =>
+      leaving += subscriber -> sender()
+      leaveIfAnswered(subscriber)
     case GetDeliveryStatus => sender() ! status
     case Status.Failure(e) => failedToAnswer(e)
+    case Terminated(subscriber) if leaving.contains(subscriber) => leave(subscriber) // it was to stop: nothing replaces it
     case Terminated(subscriber) => stoppedOrUnregistered(subscriber)
     case Tick =>
       // F129: a registered subscriber asked since the start (its singleton moved, or registered late) is asked every
@@ -446,6 +461,7 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
       asking.foreach(r => r ! GetSubscriptionRequests(r))
       flow.expire(System.nanoTime())
       flow.withBehind.toSeq.foreach(pull)
+      leaving.keys.foreach(leaveIfAnswered)
       checkDeadlines()
       sampleLevels()
       republishKept()
@@ -479,9 +495,12 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
 
     // A new event goes to every subscription; an event that still waits goes again only to the subscriptions it waits
     // for, sent or held. A re-publication to one subscriber sends it everything it asked for. What only such a
-    // re-publication left waiting (no publisher) a full one adopts, as a new event (F264).
-    def wanted(s: SubscribeRequest, event: EventInfo[Any]): Boolean =
-      onlyTo.isDefined || deliveries.get(EventKey(aggregateId, event.version)).forall(d => d.publisher.isEmpty || d.waitsFor(_ == Target(s.subscriber, s.kind)))
+    // re-publication left waiting (no publisher) a full one adopts, as a new event (F264). A subscriber that leaves takes
+    // only what waits for it already (F406).
+    def wanted(s: SubscribeRequest, event: EventInfo[Any]): Boolean = onlyTo.isDefined || {
+      val delivery = deliveries.get(EventKey(aggregateId, event.version))
+      delivery.exists(_.waitsFor(_ == Target(s.subscriber, s.kind))) || !leaving.contains(s.subscriber) && delivery.forall(_.publisher.isEmpty)
+    }
     val forEach = live.map(s => s -> events.filter(e => wanted(s, e))).filter(_._2.nonEmpty)
 
     // F222: a message to a subscriber on another node carries its own copy of the state, which its window counts too;
@@ -506,6 +525,10 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
     }
     val sentTo = sends.map { case (s, _) => Target(s.subscriber, s.kind) }.toSet
     val heldFor = holds.map { case (s, _) => Target(s.subscriber, s.kind) }.toSet
+    // F406: a subscriber that leaves is sent no event new to this bus, though perhaps an earlier one of this publication.
+    def takingNew(targets: Set[Target]): Set[Target] =
+      if (leaving.isEmpty || onlyTo.isDefined) targets else targets.filterNot(t => leaving.contains(t.subscriber))
+    val (newSentTo, newHeldFor) = (takingNew(sentTo), takingNew(heldFor))
 
     // F188: while a registered subscriber has not answered, no event is complete; its aggregate is re-published once all did.
     if (unanswered.nonEmpty && onlyTo.isEmpty) republishLater(aggregateType, aggregateId)
@@ -516,13 +539,13 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
         case None =>
           // An event not waiting yet goes to every live subscription, sent or held. A stopped subscriber takes nothing,
           // so its events stay in the outbox until it is back after a restart.
-          val delivery = Delivery(aggregateType, if (onlyTo.isEmpty) Some(publisher) else None, now, now, sentTo, heldFor,
+          val delivery = Delivery(aggregateType, if (onlyTo.isEmpty) Some(publisher) else None, now, now, newSentTo, newHeldFor,
             incomplete = ofStopped.nonEmpty || unanswered.nonEmpty, stallLogged = false, permanentDelete = event.event.isInstanceOf[PermanentDeleteEvent[_]])
           if (delivery.done) finished :+= (delivery -> key) else deliveries.put(key, delivery)
         case Some(waiting) if onlyTo.isEmpty && waiting.publisher.isEmpty =>
           // F264: its owner hears of it when every subscription has it, as of a new event.
-          deliveries.put(key, waiting.copy(publisher = Some(publisher), firstSent = now, lastSent = now, awaiting = waiting.awaiting ++ sentTo,
-            held = waiting.held -- sentTo ++ heldFor, incomplete = waiting.incomplete || ofStopped.nonEmpty || unanswered.nonEmpty, stallLogged = false))
+          deliveries.put(key, waiting.copy(publisher = Some(publisher), firstSent = now, lastSent = now,
+            awaiting = waiting.awaiting ++ newSentTo ++ waiting.held.intersect(sentTo), held = waiting.held -- sentTo ++ newHeldFor, incomplete = waiting.incomplete || ofStopped.nonEmpty || unanswered.nonEmpty, stallLogged = false))
         case Some(waiting) =>
           // What was held for a subscriber that takes it now (a pull's part) is sent: it may stall from now on, not from
           // when it was held.
@@ -622,6 +645,15 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
     versions.headOption.foreach(first => flow.answered(target.subscriber, SentKey(aggregateId, first.asInt, target.kind)))
     narrow(versions.map(EventKey(aggregateId, _)).flatMap(key => deliveries.get(key).map(key -> _)), _ == target, incomplete)
     pull(target.subscriber)
+    if (leaving.contains(target.subscriber)) leaveIfAnswered(target.subscriber)
+  }
+
+  // F406: every update of what it was sent is on its way by then, as it answers after it committed.
+  private def leaveIfAnswered(subscriber: ActorRef): Unit = if (flow.idle(subscriber)) leave(subscriber)
+
+  private def leave(subscriber: ActorRef): Unit = leaving.get(subscriber).foreach { asker =>
+    removeSubscriber(subscriber, keepOutbox = false)
+    asker ! SubscriberRemoved(subscriber)
   }
 
   // Acknowledges the owners of the completed deliveries, grouped by owner and aggregate; incomplete ones keep their
@@ -665,6 +697,7 @@ class EventsBusActor(options: DeliveryOptions = DeliveryOptions(), eventsLogger:
     subscriptions = subscriptions.map { case (aggregateType, requests) => aggregateType -> requests.filterNot(_.subscriber == subscriber) }.filter(_._2.nonEmpty)
     answeredWith = answeredWith.map { case (r, subscribers) => r -> (subscribers - subscriber) }
     stopped -= subscriber
+    leaving -= subscriber
     flow.remove(subscriber)
     noLongerUnanswered(subscriber)
     narrow(deliveries.entriesWhere(_.waitsFor(_.subscriber == subscriber)), _.subscriber == subscriber, incomplete = keepOutbox)

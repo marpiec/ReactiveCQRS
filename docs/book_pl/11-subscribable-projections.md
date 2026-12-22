@@ -333,8 +333,9 @@ przydaje się subskrybentom, którzy nie mają czego wczytywać.
 > zatwierdzona, nigdy wcześniej. Jeśli transakcja zostanie wycofana (zawiódł inny koszyk z tej samej
 > grupy albo twój listener rzucił wyjątek po wywołaniu `sendUpdate`), nic nie zostaje wypchnięte, a
 > przebieg, który się powiedzie, wypycha aktualizację raz. Ale aktualizacja wciąż może przepaść, gdy
-> węzeł zatrzyma się tuż po zatwierdzeniu, a strona może przy subskrypcji zobaczyć aktualizację drugi
-> raz, z pamięci podręcznej aktualizacji. Prawdą jest model odczytu: wypychaj całe dokumenty z ich
+> węzeł zatrzyma się tuż po zatwierdzeniu, a strona może zobaczyć aktualizację drugi raz: przy
+> subskrypcji, z pamięci podręcznej aktualizacji, albo gdy projekcja zarządzana przełącza się na nową
+> budowę. Prawdą jest model odczytu: wypychaj całe dokumenty z ich
 > wersją, a nie różnice, i wczytuj wszystko od nowa, gdy subskrypcja zostanie anulowana.
 
 > **Ostrzeżenie:** każda aktualizacja uruchamia po kolei filtr każdej subskrypcji swojego typu, w
@@ -358,7 +359,9 @@ przydaje się subskrybentom, którzy nie mają czego wczytywać.
 > twoje projekcje), więc listener może je wywołać nawet z wątków `parallelUpdateProcessing`. Gdy
 > projekcja zarządzana przełącza się na nową budowę (rozdział 10), stara instancja przekazuje nowej
 > swoje subskrypcje, razem z filtrami, a strony niczego nie zauważają; dlatego też filtr nie może
-> korzystać z magazynów starej budowy. Sprawdzanie raz na minutę, które kończy wygasłe subskrypcje,
+> korzystać z magazynów starej budowy. Najpierw stara instancja wypycha to, co szyna zdarzeń zdążyła jej
+> wysłać, a potem nowa to, co ma dla tych stron: przy przełączeniu żadna aktualizacja nie ginie,
+> niektóre mogą przyjść dwa razy, a najnowsza przychodzi ostatnia. Sprawdzanie raz na minutę, które kończy wygasłe subskrypcje,
 > przy okazji przycina pamięć podręczną aktualizacji. Zobacz
 > [ARCHITECTURE.md, sekcja 6.6](../ARCHITECTURE.md).
 

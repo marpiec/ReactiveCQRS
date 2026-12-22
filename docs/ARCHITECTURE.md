@@ -8,7 +8,7 @@ to the library's behaviour.
 > the changes of milestones M1 (to `cc8925c`), M2 (the delivery module, to `v1.0.0-M2`), M3 (the
 > aggregate owner, to `v1.0.0-M3`), M4 (projection builds), M5 (the cluster), M6 (organizations and
 > the data lifecycle) and M7 (the saga runner, the release's findings), and checked against that
-> code at each milestone review, the last on 18/10/2026; the parts changed for 1.0.9 (not released yet)
+> code at each milestone review, the last on 18/10/2026; the parts changed for 1.0.10 (not released yet)
 > were read again on 22/12/2026. Where a milestone changed the code, references name
 > methods; the remaining line numbers are from `4b5060f` and may have drifted
 > by a few lines. Defaults and limits quoted below are the literal values in the code;
@@ -802,8 +802,14 @@ outbox (`maxTracked`, F122). Nor does the read (F300): it takes at most `outboxR
 rows (1 000 000, a parameter of `PostgresEventStoreState`) from the outbox's old end, by primary key,
 and groups those. When there are more aggregates or rows, it reads the newest `maxTracked / 2` from
 as many rows at the new end too, so aggregates that wait for a subscriber that stays away cannot hide a
-newer lost delivery (F260). The database ends a read that is slow (each of its two statements
-may run half of `readTimeout`, 5 minutes); a read whose connection was lost and that never ends is
+newer lost delivery (F260), and goes on through what waits between the two (F403): from the row it reached at the
+poll before, the next `maxRepublishPerPoll / 4` aggregates that are at neither end, each at its oldest row. A poll
+re-publishes at least that many beside the retries of those given up, so what the walk passes gets its turn, unless
+more is due than a poll re-publishes; then it does at a later round. A round ends at the newest row there was when it
+began, and the next begins at the oldest again; so does a restart. Rows of an aggregate the store does not have are
+passed by. The poller remembers the re-publications of the last `retryGivenUpEvery` also of aggregates that a poll did
+not read, so none is re-published again before its time. The database ends a read that is slow (each of its at most five
+statements may run a fifth of `readTimeout`, 5 minutes); a read whose connection was lost and that never ends is
 given up after `readTimeout`, logged, and read again (F186). The pure `RedeliveryPolicy`
 decides (an aggregate first seen late, re-published once for all its attempts, is given up only as
 long after that as the last attempt gets, F268):
@@ -897,7 +903,7 @@ bus (F79).
 **Subscribers that come and go (M4).** After the start, a projection's supervisor adds the
 subscriptions of a build it starts later (`AddSubscriptions`, answered with `SubscriptionsAdded`;
 adding twice changes nothing, so it is sent again until answered, F364) and removes those of a build it
-retires (`RemoveSubscriber`, answered with `SubscriberRemoved`): the deliveries that waited for
+retires (`RemoveSubscriber`, or `RemoveOnceAnswered` at a switch, which first lets it answer what it was sent, F406; answered with `SubscriberRemoved`): the deliveries that waited for
 a removed subscriber end for it, and one it was the last to answer acknowledges its owner, so no
 outbox row waits for a retired build (unlike a subscriber that stops, whose rows stay). An
 instance that stopped by itself is removed only once its replacement is subscribed, and with
@@ -1156,8 +1162,8 @@ true from `BuildFromStore` until `Activate`, when the built instance starts to s
 `onActivated()` runs, and whenever a listener applies what a builder gives a live instance (a
 targeted rebuild's chunks and handed-over items, F114): a listener with side effects checks it,
 as the events it is given then are history. `Retire(successor)` ends a retired build's instance: `onRetired(successor)` runs (a
-`SubscribableProjectionActor` hands its push subscriptions over, with their filters, which must
-not use the old build's stores), parked queries are answered with `None`, and it stops.
+`SubscribableProjectionActor` handed its push subscriptions over by then, §6.6), parked queries are answered with
+`None`, and it stops.
 
 ### 6.4 Options (`ProjectionActorOptions`)
 
@@ -1192,8 +1198,8 @@ projection has caught up.
 Adds push subscriptions for clients: `handleSubscribe[DATA, UPDATE](id, listener, filter)`
 and `sendUpdate[DATA](u)` deliver `SubscriptionUpdated(id, update)`. Subscriptions expire
 after 10 minutes without `RenewSubscription`; an optional `updatesCacheTTL` replays recent
-updates to new subscribers. Subscriptions live in the instance's memory: a retired build hands
-them to its successor, but an instance that stops (a singleton that moves) loses them, and a
+updates to new subscribers. Subscriptions live in the instance's memory: a replaced build hands
+them to its successor (below), but an instance that stops (a singleton that moves) loses them, and a
 renewal of a subscription the projection does not know is answered with
 `ProjectionSubscriptionsCancelled(List(id))`, so the listener subscribes again (F133). Subscriptions are kept per
 type in insertion-ordered sets, the listeners watched (one that stops loses its subscriptions), at most 100 000 of
@@ -1204,6 +1210,15 @@ work): an attempt that rolls back pushes nothing (F161). Pushes are at most once
 the truth. Each subscription's filter runs on its own, and an id used again replaces its
 subscription, telling the listener it replaced. The one-minute tick that expires subscriptions
 also trims the cache, and stops with the projection (F95).
+
+**At a switch (F406)** the replaced build and the new one run side by side for a moment, usually milliseconds. The supervisor
+sends the new one `Replaces(old, within)` before `Activate`, and the old one `ReplacedBy(new)`: it sends
+`SubscriptionsHandedOver`, with the filters, which must not use its stores, and goes on pushing. Only once it answered `HandedOver` do the buses get `RemoveOnceAnswered`:
+the old one is sent no new event, and is removed when it answered all that was sent to it or held for it (F93). So an event
+either reaches the old build, which pushes it, or comes to the new one after the subscriptions did. The new one pushes at once to the
+subscriptions made with it, and holds its updates for those handed over until the old one stopped (`Terminated`): updates may come twice, the newest last. It holds them for at most `handoverWithin` (30 seconds)
+and 10 000 of them (`MaxHeldUpdates`), then pushes them and tells the old one to push no more; the supervisor takes an old build that did
+not finish by then off the buses at once (`RemoveSubscriber`, repeated until each answered). Outside a switch this costs a check whether one is under way.
 
 ### 6.7 `AggregateListenerActor`
 
@@ -1326,10 +1341,13 @@ handlers. It runs on the build dispatcher (§4.4) and reads synchronously on its
    `Reading`), before the page's chunks go, so the build holds a part of an aggregate, never its
    history; an aggregate whose state cannot be restored is read whole, as before. `restoreThreads` (4)
    threads of the builder's own read aggregates, each with its connection and each taking the next one
-   as it is free, so a long history holds up its own thread only (B3); the items are made on the
-   builder's thread, in the aggregates' order, so a page is the same whatever the threads. No read
-   begins once the page's bytes are reached, and none runs on after the page ended. A page is at most
-   `pageSize` aggregates and `pageBytes` (64 MB); a page its bytes cut short is not the type's last. A
+   as it is free, so a long history holds up its own thread only (B3), at most eight aggregates a reader ahead of the
+   one the builder waits for; the items are made on the builder's thread, in the aggregates' order. The builder waits
+   `restoreTimeout` (2 minutes) for an aggregate, then gives the page up, interrupts its reads and reads it again,
+   waiting twice as long each time in a row, up to 64 times (F404): a dead connection holds up nothing for long, and an
+   aggregate that only takes long is read in the end. A driver need not heed the interrupt; its read then keeps one of
+   the pool's threads until it ends, so set `socketTimeout` too. A page is at most `pageSize` aggregates and about
+   `pageBytes` (64 MB), which reads under way at once can exceed; a page its bytes cut short is not the type's last. A
    chunk is at most `chunkEvents` (1 000) events and `chunkBytes` (16 MB), at least one event each
    (F126), and ends before an item that would not fit (F140). In both, events count with their stored
    sizes and a state with about its own (`SizeEstimate.likely`, B1), so large states no longer make a
@@ -1384,7 +1402,7 @@ database's. What a build waits for otherwise is in `GetBuilds` (§8.2). How long
 
 **Wiring.** The host creates one `Projections(actorSystem, ProjectionsSettings(eventStore,
 subscriptionsState, registry, contexts, builder, buildsAtOnce = 2, restartAfter = 10 s, holdBuilds = None, dropOrphans =
-true, dropRetryAfter = 10 minutes, repairsAtOnce = 2))` and starts each managed projection with
+true, dropRetryAfter = 10 minutes, repairsAtOnce = 2, handoverWithin = 30 s))` and starts each managed projection with
 `projections.start[P](name, version, actorName) { build => new P(...) }`. The result is the
 projection's **supervisor**, whose `ActorRef` the host uses where it used the projection's:
 queries, the REST layer, `RegisterSubscribers`. `create` makes an instance of the projection for
@@ -1417,6 +1435,9 @@ subscription rows of that the store no longer has (deleted for good meanwhile, F
 rows that are behind the last version), then a reconciliation-only builder gives it what it lacks. The catch-up is
 owed from before the abandon is committed, as the line `catch-up` of the projection's pending targets (F363), and
 purges are refused until it ends (F313).
+A projection that cannot clear them (no `clearForRebuild`) reconciles what is left and then needs to be built again (F405):
+it says so (`ReplacementRequired`) unless a build is in progress, keeps its line, so purges stay refused, and takes no
+turn from others. The switch of a new build ends it; a start tries the clearing again.
 It binds each instance to its build (`BindSubscriber`), subscribes the instances that take
 deliveries (`ConnectedTo`, answering the bus's `GetSubscriptionRequests`, or `AddSubscriptions`
 once the bus runs), puts the build in progress into `BuildFromStore`, and runs its
@@ -1439,9 +1460,9 @@ answers the deliveries still on their way unapplied (`ServeUnchanged`, F153).
 **The switch.** When the builder reports `BuildCaughtUp` and the build has no failed
 subscription (else it is checked again every 30 s; `ToBuildInProgress` reaches its instance for
 a retry or a skip), the registry switches, the new instance gets `Activate` (`rebuilding` ends,
-`onActivated()` runs), and the old instance leaves the bus (`RemoveSubscriber`: no delivery
-waits for it any more, so no outbox row does), is retired (`Retire`: its push subscriptions go
-to the new instance, its parked queries are answered with `None`) and stops; then its tables,
+`onActivated()` runs), and the old instance hands its push subscriptions to the new one, leaves the bus once it
+answered what it was sent (`RemoveOnceAnswered`, F406, §6.6: no delivery
+waits for it any more, so no outbox row does), is retired (`Retire`: its parked queries are answered with `None`) and stops; then its tables,
 subscription versions and failures are dropped (F94).
 
 **What replaced builds leave** (B5, F217, `rebuild/Retirement`). The supervisor passes every query of its projection on,
@@ -1468,7 +1489,8 @@ while something fails and is tried again, which the build's `BuildStatus` says (
 | `ChangedRegistry` | cannot switch in: the registry has another build in progress now |
 
 `activeWork` is what the serving build does beside live events: `CatchingUp` or `RebuildingPart(target, waiting, …)`,
-each with what it last failed on and whether it waits for a turn. `notDropped` lists the builds and tables that could not be
+each with what it last failed on and whether it waits for a turn, or `ReplacementRequired(reason)`, when it has to be built
+again. `notDropped` lists the builds and tables that could not be
 dropped, with their size and why. `GetProblems` (§16) turns all of it into an operator's list.
 
 **What an update will build** (O4, `rebuild/UpdatePlan`). `UpdatePlan.read(code, contexts, recorded)`, with a `ProjectionCode(name,
@@ -2057,12 +2079,12 @@ cannot be restored are listed. The most urgent come first:
 
 | Severity | Codes |
 |---|---|
-| `NeedsOperator`: stays until someone acts | `DATABASE_NO_SPACE`, `DATABASE_READ_ONLY`, `NODE_LOST`, `READ_MODEL_DOWN`, `SUBSCRIBER_STOPPED`, `REGISTRY_CHANGED`, `BUILD_LACKS_CONTEXT`, `BUILD_FAILS`, `ONLINE_JOB_FAILED`, `RECORD_HAS_A_GAP`, `RECORD_FAILS`, `MORE_RECORDS`, `EVENTS_UNDELIVERED` |
+| `NeedsOperator`: stays until someone acts | `DATABASE_NO_SPACE`, `DATABASE_READ_ONLY`, `NODE_LOST`, `READ_MODEL_DOWN`, `SUBSCRIBER_STOPPED`, `REGISTRY_CHANGED`, `BUILD_LACKS_CONTEXT`, `BUILD_FAILS`, `READ_MODEL_NEEDS_REBUILD`, `ONLINE_JOB_FAILED`, `RECORD_HAS_A_GAP`, `RECORD_FAILS`, `MORE_RECORDS`, `EVENTS_UNDELIVERED` |
 | `RetriesItself`: ends by itself once its cause does | `DATABASE_NO_CONNECTION`, `DATABASE_LOCK`, `DATABASE_TIMEOUT`, `DATABASE_NO_RESOURCES`, `DATABASE_CONFLICT`, `DATABASE_OTHER`, `NODE_SILENT`, `NO_ANSWER`, `BUILD_WAITS_FOR_BUS`, `BUILD_STANDS_STILL`, `PART_REBUILD_FAILS` |
 | `Information`: nothing waits for it | `VERSIONS_DIFFER`, `READ_MODEL_CATCHES_UP`, `SUBSCRIBER_BEHIND`, `BUILD_HELD`, `RECORD_NOT_RESTORED`, `ONLINE_JOB_LEFT_SOME`, `TABLES_NOT_DROPPED`, `TABLES_OF_NO_ONE` |
 
-Each code names what can be done, the usual first (`ProblemAction`: `Retry`, `SkipGap`, `Skip`, `RestartNode`, `CheckDatabase`,
-`CallSupport`); the host has the commands for them, and a guide with an entry per code.
+Each code names what can be done, the usual first (`ProblemAction`: `Retry`, `SkipGap`, `Skip`, `Rebuild`, `RestartNode`,
+`CheckDatabase`, `CallSupport`); the host has the commands for them, and a guide with an entry per code.
 
 **Locks** (O3, `DatabaseSessions`). `blocking(atLeast)` finds the sessions at the head of a queue in which one of the
 application's own has waited for a lock for `lockWait` (1 minute): the process number, its state and since when, how many wait, and on which

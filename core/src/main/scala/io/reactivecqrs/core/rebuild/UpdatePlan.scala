@@ -33,7 +33,7 @@ object BuildReason {
   /** Its read model was built at another version of the projection. */
   case class OtherVersion(from: Int) extends BuildReason
   /** The versions of these aggregate contexts, whose states it receives, changed since (D63). `certain` is false when
-    * its read model does not say which states it receives, as one built before 1.0.9: it may not be built then. */
+    * its read model does not say which states it receives, as one built before 1.0.10: it may not be built then. */
   case class ChangedContexts(types: Seq[String], certain: Boolean) extends BuildReason
   /** A build of this version was begun and goes on from where it stopped. */
   case class Unfinished(build: Int) extends BuildReason

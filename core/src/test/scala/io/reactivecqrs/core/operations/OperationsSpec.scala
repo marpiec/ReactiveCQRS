@@ -122,6 +122,13 @@ class OperationsSpec extends CommonSpec {
         (ProblemCode.BuildStandsStill, Seq("b-still")))
     }
 
+    Scenario("F405 a read model that could not forget what was deleted for good is to be built again, not reported as a failing build") {
+      val stale = managed("carts", serving("carts").copy(activeWork = Some(ActiveWork.ReplacementRequired("it has to be built again"))))
+      val found = problems(Seq(stale)).problems
+      found mustBe Seq(Problem(ProblemCode.ReadModelNeedsRebuild, "carts", "it has to be built again", affects = Seq(Affected("carts"))))
+      found.head.actions mustBe Seq(ProblemAction.Rebuild)
+    }
+
     Scenario("O2 a projection that does not start is down, and one that does not answer is said to be silent, since the first time") {
       val down = answering("down")(GetBuildStatus -> BuildStatus("Starting", 0, 0, 0, 0, 0, retrying = Some("its builds could not be read"), retryingSince = Some(since)))
       val asked = Seq(down, answering("mute-proxy")())

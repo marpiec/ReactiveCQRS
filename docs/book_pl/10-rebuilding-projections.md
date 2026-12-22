@@ -330,8 +330,10 @@ Obie wartości znajdziesz w `io.reactivecqrs.core.rebuild.ProjectionSupervisor`.
 > starej postaci. Nie musisz niczego wysyłać. Nadrabianie jest zapisane, więc ruszy ponownie, jeśli
 > aplikacja zatrzyma się przed jego końcem, a czyszczenie organizacji jest do tego czasu odrzucane.
 > Agregat usunięty na dobre w międzyczasie znika z modelu odczytu tylko wtedy, gdy projekcja
-> implementuje `clearForRebuild`; w przeciwnym razie log o tym informuje, a jego dokumenty zostają do
-> ponownej budowy projekcji.
+> implementuje `clearForRebuild`. Bez tego dokumenty usuniętych agregatów zostają, więc projekcję trzeba
+> zbudować ponownie: `activeWork` ma wtedy wartość `ReplacementRequired`, a `GetProblems`
+> ([rozdział 18](18-production.md)) wymienia `READ_MODEL_NEEDS_REBUILD`. Wyślij `RebuildProjection`. Dopóki
+> nowa budowa nie zacznie obsługiwać zapytań, czyszczenie organizacji jest odrzucane, także po restarcie.
 
 > **Wskazówka:** funkcja dostaje budowę, a budowa zna własną wersję (`build.version`). Instancja
 > zrobiona dla aktywnej budowy wersji 1 zachowuje się jak wersja 1, dopóki buduje się wersja 2.
@@ -697,6 +699,10 @@ Co pomaga:
   tylko swój wątek, a pozostałe czytają dalej. Każdy wątek trzyma połączenie z bazą, gdy
   czyta, więc dobierz pulę połączeń na `buildsAtOnce` × `restoreThreads` ponad pracę na żywo
   ([rozdział 18](18-production.md), krok 1). Projekcja nanosi porcje po jednej.
+  Gdy agregatu nie uda się odczytać w czasie `BuilderSettings.restoreTimeout` (2 minuty), budowa podaje go
+  w logu i w swoim statusie i czyta go ponownie, za każdym razem czekając dwa razy dłużej. Budowy nie
+  zatrzyma więc ani zerwane połączenie, ani bardzo długa historia. Ustaw też `socketTimeout` w adresie
+  JDBC: zakończy on porzucony odczyt.
 - **Projekcje tylko na stanach mają mniej pracy.** Gdy każdy listener projekcji jest
   `AggregateListener`, jak w `CartNames`, budowa pomija historię: przekazuje końcowy stan każdego
   agregatu, jeden raz.

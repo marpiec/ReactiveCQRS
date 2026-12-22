@@ -39,7 +39,7 @@ Events p95 minute by minute:
 
 - **The table settings (S1).** Both changed runs wrote 5 to 6% less WAL than both default runs, and their rebuild took 30 to 32 s
   instead of 42 to 45 s. `subscriptions` ended 4% larger. The projections' p95 differs more between runs of the same settings than between the
-  settings, so it shows nothing. New tables get the settings (1.0.9).
+  settings, so it shows nothing. New tables get the settings (1.0.10).
 - **The bench's own noise (M1).** The aim was that two runs of the same code agree within 10% on the projections' p95. **They do not:**
   events p95 was 5.70 and 3.87 ms with the defaults, 7.13 and 4.30 ms with the change. The first of each pair shared the
   machine with other work, so this run cannot say what a quiet machine gives. Differences below a factor of two in these

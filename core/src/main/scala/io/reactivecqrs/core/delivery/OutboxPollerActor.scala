@@ -20,7 +20,8 @@ object OutboxPollerActor {
   case object Poll
   /** Asks the poller for its `OutboxStatus`. */
   case object GetOutboxStatus
-  /** `waiting`: aggregates with rows in the outbox at the last poll (at most `maxTracked`, and half as many newest);
+  /** `waiting`: aggregates with rows in the outbox at the last poll (at most `maxTracked`, half as many newest and
+    * a part of those between);
     * `gaveUp`: the first 100 of those reported as undelivered, the longest waiting first, and `gaveUpTotal` all of
     * them: an answer stays small enough for another node (F228). `unread`: while the outbox cannot be read, why. */
   case class OutboxStatus(waiting: Int, gaveUp: Seq[WaitingInOutbox], gaveUpTotal: Int = 0, unread: Option[OutboxUnread] = None)
@@ -36,7 +37,8 @@ object OutboxPollerActor {
   * @param redelivery when it has an aggregate's events re-published, and when it gives up
   * @param maxTracked how many waiting aggregates a poll reads and keeps track of at most, the oldest first; when there
   *                   are more, it reads half as many of the newest too, so aggregates waiting for a subscriber that
-  *                   stays away cannot keep a newer lost delivery from being re-published (F260)
+  *                   stays away cannot keep a newer lost delivery from being re-published (F260), and goes through
+  *                   those between the two, a quarter of `maxRepublishPerPoll` at each poll (F403)
   * @param readTimeout how long a read may run: the database ends it by then (F300), and a poll gives one up that did not
   *                    end, its connection lost, logs it and reads again (F186)
   */
@@ -61,9 +63,15 @@ class OutboxPollerActor(eventStore: EventStoreState, eventBus: ActorRef, options
   private val maxLinesPerPoll = 10
   private val StatusItems = 100
   private var memory = Map[AggregateId, RedeliveryPolicy.Tracked]()
+  // F403: those of earlier polls that the last one did not read, while their last re-publication is recent: the walk may be
+  // back at one within minutes, which would be re-published again as if for the first time.
+  private var passedBy = Map[AggregateId, RedeliveryPolicy.Tracked]()
   private var unread = Option.empty[OutboxUnread] // since the last read that gave a result
   private var lastWaiting = 0 // F169: the memory leaves out new aggregates postponed beyond a poll's re-publications
   private val reads = new ReadWatch(options.readTimeout)
+  // F403: no more than a poll re-publishes of them, whatever else is due: the retries of given-up ones take at most half
+  // of its re-publications, and as many as these are left for the newest.
+  private val walk = math.max(1, options.redelivery.maxRepublishPerPoll / 4)
 
   private val polls = context.system.scheduler.scheduleWithFixedDelay(options.firstPollAfter, options.pollInterval, self, Poll)
 
@@ -95,14 +103,16 @@ class OutboxPollerActor(eventStore: EventStoreState, eventBus: ActorRef, options
   // F27: the read runs on the blocking dispatcher; its result comes back as a message.
   private def read(number: Int): Unit =
     Future {
-      val waiting = eventStore.readOutbox(options.maxTracked, options.maxTracked / 2, options.readTimeout)
+      val waiting = eventStore.readOutbox(options.maxTracked, options.maxTracked / 2, walk, options.readTimeout)
       (waiting, Try(eventStore.restoreFailuresCount()).toOption)
     }(BlockingDispatcher(context.system)).onComplete(result => self ! Read(number, result.map(_._1), result.toOption.flatMap(_._2)))
 
   // A failed read is logged and retried at the next poll (AR7: a throw would restart the poller and forget the attempts).
   private def poll(result: Try[Seq[WaitingInOutbox]]): Unit = result match {
     case Success(waiting) =>
-      val decision = RedeliveryPolicy.decide(waiting, memory, startedAt, clock.instant(), options.redelivery, Members(context.system).lastLost)
+      val now = clock.instant()
+      val known = passedBy ++ memory
+      val decision = RedeliveryPolicy.decide(waiting, known, startedAt, now, options.redelivery, Members(context.system).lastLost)
       decision.republish.foreach(w => eventBus ! Republish(w.aggregateType, w.aggregateId))
       // A few lines per poll; under overload the count says the rest (GetOutboxStatus lists them all).
       decision.gaveUp.take(maxLinesPerPoll).foreach(w => log.error("Undelivered: " + w.aggregateType.simpleName + " " + w.aggregateId.asLong +
@@ -110,6 +120,8 @@ class OutboxPollerActor(eventStore: EventStoreState, eventBus: ActorRef, options
       if (decision.gaveUp.size > maxLinesPerPoll) {
         log.error(s"${decision.gaveUp.size - maxLinesPerPoll} more aggregates are undelivered after ${options.redelivery.giveUpAfter}")
       }
+      val recent = now.minusMillis(options.redelivery.retryGivenUpEvery.toMillis)
+      passedBy = (known -- waiting.map(_.aggregateId)).filter(_._2.lastTry.exists(_.isAfter(recent)))
       memory = decision.memory
       unread = None
       lastWaiting = waiting.size

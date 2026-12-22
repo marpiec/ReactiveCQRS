@@ -355,8 +355,10 @@ val outboxPoller = system.actorOf(Props(new OutboxPollerActor(eventStore, eventB
 The defaults: `firstPollAfter` 10 seconds, `pollInterval` 30 seconds, `maxTracked` 100 000, and in
 `RedeliveryPolicy.Options`: `attemptsAfter` 3 and 6 minutes, `giveUpAfter` 10 minutes,
 `maxRepublishPerPoll` 1 000 and `retryGivenUpEvery` 30 minutes. When more carts than `maxTracked` wait,
-the poller reads the 50 000 newest too, so carts waiting for a subscriber that stays away cannot hide
-a newer lost delivery. A cart the poller first sees late gets as much time after its re-publication
+the poller also reads half as many of the newest, so carts waiting for a subscriber that is gone for
+long cannot hide a newer lost delivery. It goes through those in between a part at a time: a quarter of
+`maxRepublishPerPoll` carts at each poll.
+A cart the poller first sees late gets as much time after its re-publication
 as any other before it is reported. `OutboxStatus.gaveUp` lists the 100 waiting longest, and
 `gaveUpTotal` counts them all.
 

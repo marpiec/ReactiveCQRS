@@ -141,6 +141,9 @@ final class FlowControl[S](window: Int, windowBytes: Long, maxPulls: Int, pullTi
     forgetIfIdle(subscriber, s)
   }
 
+  /** Whether `subscriber` answered every message sent to it, and nothing is held for it or pulled. */
+  def idle(subscriber: S): Boolean = !subscribers.contains(subscriber)
+
   /** The subscriber stopped or was removed: nothing waits for it any more. */
   def remove(subscriber: S): Unit = subscribers.remove(subscriber)
 

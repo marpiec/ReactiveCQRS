@@ -98,9 +98,11 @@ subskrypcji. Wtedy nadzorca **przełącza**, jedną aktualizacją rejestru.
 Przełączenie to aktualizacja jednego wiersza: od tej chwili zapytania trafiają do nowej budowy. Potem:
 
 - wykonuje się `onActivated()` nowej budowy, a `rebuilding` zmienia się dla niej na fałsz;
-- stara budowa odłącza się od szyny zdarzeń każdego węzła, przekazuje swoje subskrypcje push nowej
-  budowie ([rozdział 11](11-subscribable-projections.md)), odpowiada na swoje odłożone zapytania `None`
-  i się zatrzymuje;
+- stara budowa przekazuje swoje subskrypcje push nowej budowie
+  ([rozdział 11](11-subscribable-projections.md)), kończy to, co wysłała jej szyna zdarzeń każdego węzła,
+  odpowiada na swoje odłożone zapytania `None` i się zatrzymuje. Trwa to chwilę, a aktualizacje nowej
+  budowy dla tych subskrybentów na nią czekają. Budowa, która nie skończy w 30 sekund (`handoverWithin`),
+  zostaje zatrzymana, z ostrzeżeniem w logu, a subskrybent może wtedy stracić aktualizację;
 - jej wersje subskrypcji zostają skasowane (partiami po 10 000), jej zapisy o awariach i zapisy
   o agregatach, których nie umiała odtworzyć, usunięte, a na koniec znikają jej tabele i sekwencje.
 

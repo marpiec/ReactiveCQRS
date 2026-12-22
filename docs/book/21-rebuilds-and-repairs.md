@@ -97,8 +97,11 @@ the registry.
 The switch is a single row update: from that moment, queries go to the new build. Then:
 
 - the new build's `onActivated()` runs, and `rebuilding` turns false for it;
-- the old build leaves every node's event bus, hands its push subscriptions to the new build
-  ([chapter 11](11-subscribable-projections.md)), answers its parked queries with `None`, and stops;
+- the old build hands its push subscriptions to the new build
+  ([chapter 11](11-subscribable-projections.md)), finishes what the event bus of each node had sent it,
+  answers its parked queries with `None`, and stops. That takes a moment; the new build's updates for
+  those subscribers wait for it. One that is not done after 30 seconds (`handoverWithin`) is made to stop,
+  with a warning in the log, and a subscriber may then miss an update;
 - its subscription versions are deleted (in batches of 10 000), its failure records and its records of
   aggregates it could not restore removed, and its tables and sequences dropped.
 

@@ -135,7 +135,7 @@ One per system. Messages from `io.reactivecqrs.core.delivery.OutboxPollerActor._
 
 | You send | You get back | Good to know |
 |---|---|---|
-| `GetOutboxStatus` | `OutboxStatus(waiting, gaveUp, gaveUpTotal)` | `waiting`: how many aggregates had events waiting in the outbox at the poller's last poll (it reads at most 100 000, and the 50 000 newest beyond). `gaveUp`: the 100 reported undelivered that wait longest, each `WaitingInOutbox(aggregateType, aggregateId, oldestVersion, since)`; `gaveUpTotal`: all of them. |
+| `GetOutboxStatus` | `OutboxStatus(waiting, gaveUp, gaveUpTotal)` | `waiting`: how many aggregates had events waiting in the outbox at the poller's last poll (it reads at most 100 000, the 50 000 newest beyond, and a part of those between). `gaveUp`: the 100 reported undelivered that wait longest, each `WaitingInOutbox(aggregateType, aggregateId, oldestVersion, since)`; `gaveUpTotal`: all of them. |
 | `Poll` | Nothing | Reads the outbox now. Its own timer sends it every 30 seconds, the first time 10 seconds after start. |
 
 ---
@@ -302,6 +302,7 @@ These are the values in the code; the last column says where to change them.
 | Builds at the same time | 2 | `ProjectionsSettings(buildsAtOnce)` |
 | Projections that rebuild a type or an organization in place at the same time | 2 | `ProjectionsSettings(repairsAtOnce)` |
 | A drop of a retired build that failed is tried again | every 10 minutes | `ProjectionsSettings(dropRetryAfter)` |
+| A replaced build finishes what the event buses sent it | within 30 seconds | `ProjectionsSettings(handoverWithin)` |
 | Squash scheduler | first run after 1 minute, then every hour, up to 100 aggregates per type per run | `SquashSchedulerOptions` |
 | Push subscriptions | expire after 10 minutes without renewal | `SubscribableProjectionActor(subscriptionTTL)` |
 | Threads for owners and short database work | 32 | `reactivecqrs.blocking-dispatcher` |

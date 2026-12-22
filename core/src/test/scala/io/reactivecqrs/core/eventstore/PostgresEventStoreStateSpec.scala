@@ -7,6 +7,7 @@ import io.mpjsons.MPJsons
 import io.reactivecqrs.api.{AggregateSquashedException, AggregateType, AggregateVersion, CustomSuccessResponse, Event, EventMetadata, EventTooLargeException, EventWithVersion, FirstEvent, TooManyEventsException}
 import io.reactivecqrs.api.id.{AggregateId, SpaceId, UserId}
 import io.reactivecqrs.core.commandhandler.PostgresCommandResponseState
+import io.reactivecqrs.core.delivery.RedeliveryPolicy
 import io.reactivecqrs.core.projection.PostgresSubscriptionsState
 import io.reactivecqrs.core.types.PostgresTypesNamesState
 import io.reactivecqrs.testkit.TestDatabase
@@ -223,6 +224,44 @@ class PostgresEventStoreStateSpec extends EventStoreStateSpec(PostgresEventStore
     eventStoreState.readNewestWaitingInOutbox(2) mustBe all.reverse.take(2) // F260
   }
 
+  // The rows stay, as those of a subscriber that never answers do; a delivery lost among them has to be re-published.
+  private def republishedIn(polls: Int, store: EventStoreState, maxTracked: Int, budget: Int): Set[AggregateId] = {
+    val options = RedeliveryPolicy.Options(maxRepublishPerPoll = budget)
+    val started = Instant.parse("2026-03-01T00:00:00Z")
+    (1 to polls).foldLeft((Map.empty[AggregateId, RedeliveryPolicy.Tracked], Set.empty[AggregateId])) { case ((memory, republished), n) =>
+      val waiting = store.readOutbox(maxTracked, maxTracked / 2, walk = math.max(1, budget / 4), 10.seconds)
+      val decision = RedeliveryPolicy.decide(waiting, memory, started, started.plusSeconds(30L * n), options)
+      (decision.memory, republished ++ decision.republish.map(_.aggregateId))
+    }._2
+  }
+
+  private def onlyWaiting(count: Int): Seq[AggregateId] = {
+    DB.autoCommit(implicit session => sql"DELETE FROM events_to_publish".update())
+    (1 to count).map { n =>
+      val f = new TestFixture(eventStoreState)
+      eventStoreState.localTx(session => eventStoreState.persistEvents(f.aggregateId, NewEvents(f.userId, AggregateVersion.ZERO,
+        Instant.parse("2026-02-02T10:00:00Z").plusSeconds(n), Seq(EventA("waiting"))))(session)).get
+      f.aggregateId
+    }
+  }
+
+  Scenario("F403 every aggregate waiting in a large outbox is re-published in turn, also when a poll re-publishes fewer than it reads") {
+    val waiting = onlyWaiting(60)
+    waiting.toSet -- republishedIn(polls = 80, eventStoreState, maxTracked = 20, budget = 4) mustBe empty
+  }
+
+  Scenario("F403 outbox rows of aggregates the store does not have hold up no others") {
+    for (orphans <- Seq(0 until 4, 3 until 7, 8 until 12)) withClue("the rows " + orphans + ": ") { // the oldest, in between, the newest
+      val waiting = onlyWaiting(12)
+      val left = orphans.map(waiting(_))
+      DB.autoCommit { implicit session =>
+        sql"UPDATE events_to_publish SET aggregate_id = -aggregate_id WHERE aggregate_id IN (${left.map(_.asLong)})".update()
+      }
+      val small = new PostgresEventStoreState(new MPJsons, new PostgresTypesNamesState(), outboxRowsRead = 3)
+      republishedIn(polls = 40, small, maxTracked = 2, budget = 4) mustBe (waiting.toSet -- left)
+    }
+  }
+
   Scenario("F300 the poller's read takes a bounded number of rows at both ends of the outbox, and ends by its timeout") {
     val busy = new TestFixture(eventStoreState)
     val newer = new TestFixture(eventStoreState)
@@ -233,15 +272,28 @@ class PostgresEventStoreStateSpec extends EventStoreStateSpec(PostgresEventStore
     store(newer, 0, "2026-02-02T10:00:01Z")
     val small = new PostgresEventStoreState(new MPJsons, new PostgresTypesNamesState(), outboxRowsRead = 3)
 
-    small.readOutbox(limit = 10, newest = 5, 10.seconds).map(w => (w.aggregateId, w.oldestVersion.asInt)) mustBe
+    small.readOutbox(limit = 10, newest = 5, walk = 1, 10.seconds).map(w => (w.aggregateId, w.oldestVersion.asInt)) mustBe
       Seq(busy.aggregateId -> 1, newer.aggregateId -> 1) // 3 rows from the start are the first's alone; the newest rows show the second
-    small.readOutbox(limit = 1, newest = 0, 10.seconds).map(_.aggregateId) mustBe Seq(busy.aggregateId)
-    eventStoreState.readOutbox(limit = 10, newest = 5, 10.seconds) mustBe eventStoreState.readWaitingInOutbox()
+    small.readOutbox(limit = 1, newest = 0, walk = 1, 10.seconds).map(_.aggregateId) mustBe Seq(busy.aggregateId)
+    eventStoreState.readOutbox(limit = 10, newest = 5, walk = 1, 10.seconds) mustBe eventStoreState.readWaitingInOutbox()
+
+    // Keep the head blocked and append faster than the newest sample can cover.
+    val middle = new TestFixture(eventStoreState)
+    store(middle, 0, "2026-02-02T10:00:02Z")
+    // The first walk began before the insert, so the second one is to find it, while newer rows keep coming.
+    val seen = (1 to 16).flatMap { _ =>
+      (1 to 4).foreach(_ => store(new TestFixture(eventStoreState), 0, "2026-02-02T10:00:03Z"))
+      val rows = small.readOutbox(limit = 2, newest = 2, walk = 2, 10.seconds)
+      rows.head.aggregateId mustBe busy.aggregateId
+      rows.size must be <= 6
+      rows.map(_.aggregateId)
+    }
+    seen must contain(middle.aggregateId)
 
     DB.localTx { implicit session =>
       sql"LOCK TABLE events_to_publish IN ACCESS EXCLUSIVE MODE".execute()
       val started = System.nanoTime()
-      val refused = the[java.sql.SQLException] thrownBy eventStoreState.readOutbox(limit = 10, newest = 5, 1.second)
+      val refused = the[java.sql.SQLException] thrownBy eventStoreState.readOutbox(limit = 10, newest = 5, walk = 1, 1.second)
       refused.getSQLState mustBe "57014"
       (System.nanoTime() - started).nanos must be < 5.seconds
     }

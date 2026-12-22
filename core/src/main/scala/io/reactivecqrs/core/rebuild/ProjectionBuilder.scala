@@ -12,11 +12,10 @@ import io.reactivecqrs.core.rebuild.ProjectionBuilder._
 import io.reactivecqrs.core.util.{DatabaseFailure, MyActorLogging}
 import org.apache.pekko.actor.{Actor, ActorRef, Status, Terminated}
 
-import java.util.concurrent.Executors
+import java.util.concurrent.{Callable, Future, LinkedBlockingQueue, ThreadPoolExecutor, TimeUnit, TimeoutException}
 import java.util.concurrent.atomic.AtomicLong
 
 import scala.collection.mutable
-import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
@@ -57,10 +56,16 @@ object ProjectionBuilder {
     * @param pageBytes the events and states a page of the bulk pass holds at most (F126, B1), in the same sizes; a page
     *                  that reaches them ends early
     * @param restoreThreads D96: how many aggregates the bulk pass reads at once, their events and states, each on a thread
-    *                       of the builder's own and with a database connection while it reads; 1 reads them on its thread */
+    *                       of the builder's own and with a database connection while it reads
+    * @param restoreTimeout how long the bulk pass waits for an aggregate to be read, before it gives the page up and reads
+    *                       it again: a connection that no longer answers would hold it for ever. Each time in a row it waits
+    *                       twice as long, up to 64 times this, so an aggregate that only takes long is read in the end (F404) */
   case class BuilderSettings(pageSize: Int = 1000, chunkEvents: Int = 1000, chunksInFlight: Int = 2,
                              retryAfter: FiniteDuration = 5.seconds, pageBytes: Long = 64L * 1024 * 1024, chunkBytes: Long = 16L * 1024 * 1024,
-                             restoreThreads: Int = 4)
+                             restoreThreads: Int = 4, restoreTimeout: FiniteDuration = 2.minutes)
+
+  /** F404: the bulk pass waited `restoreTimeout` for an aggregate. */
+  private class ReadTookTooLong(message: String) extends RuntimeException(message)
 
   /** To `reportTo`: the projection is live and has applied every event committed before it went live, or recorded a
     * failure for it (D20a). */
@@ -185,8 +190,8 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
   private val reports = if (reportStatus) Some(context.system.scheduler.scheduleWithFixedDelay(2.seconds, 2.seconds, self, ReportStatus)(context.dispatcher)) else None
 
   // D96: the threads the bulk pass reads its aggregates on, when more than one.
-  private val restorers = if (settings.restoreThreads > 1) Some(Executors.newFixedThreadPool(settings.restoreThreads)) else None
-  private val restoring = restorers.map(ExecutionContext.fromExecutor)
+  private val readers = math.max(1, settings.restoreThreads)
+  private val restorers = new ThreadPoolExecutor(readers, readers, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue[Runnable]())
 
   // CR-8: where the time went, in nanoseconds, and since when the builder waits for the projection.
   private var reading = 0L
@@ -218,7 +223,7 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
 
   override def postStop(): Unit = {
     reports.foreach(_.cancel())
-    restorers.foreach(_.shutdown())
+    restorers.shutdownNow()
   }
 
   private def status: BuildStatus = {
@@ -251,8 +256,10 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
     retrying = None
   }
 
-  private def stuck(what: String, e: Throwable): Unit =
-    retrying = Some((what + ": " + Errors.describe(e), retrying.fold(java.time.Instant.now)(_._2), DatabaseFailure.of(e).map(_.code)))
+  private def stuck(what: String, e: Throwable): Unit = stuck(what + ": " + Errors.describe(e), DatabaseFailure.of(e))
+
+  private def stuck(why: String, kind: Option[DatabaseFailure]): Unit =
+    retrying = Some((why, retrying.fold(java.time.Instant.now)(_._2), kind.map(_.code)))
 
   private def reads[T](body: => T): T = timed(body)(reading += _)
   private def replays[T](body: => T): T = timed(body)(replaying += _)
@@ -435,6 +442,7 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
     }
     val lastPage = count < settings.pageSize && !cut // a page its bytes ended is short, but not the last (F126)
     aggregatesRead += count
+    waitedInVain = 0
     moved()
     work ++= long
     chunked(items, reached).foreach { case (chunk, at) => ready.enqueue(chunk -> Reached(typeIndex, at)) }
@@ -445,12 +453,22 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
     } else readAll = lastPage
     true
   } catch {
+    case slow: ReadTookTooLong =>
+      waitedInVain += 1
+      log.error("Building " + subscriberName + ": " + slow.getMessage)
+      stuck(slow.getMessage, Some(DatabaseFailure.Timeout))
+      retryLater()
+      false
     case NonFatal(e) =>
       log.error(e, "Building " + subscriberName + " could not read the store at position " + position + "; trying again in " + settings.retryAfter)
       stuck("the store could not be read", e)
       retryLater()
       false
   }
+
+  // F404: longer each time in a row; the read given up before may go on, as a driver need not heed an interrupt.
+  private var waitedInVain = 0
+  private def restoreTimeout: FiniteDuration = settings.restoreTimeout * (1L << math.min(waitedInVain, 6))
 
   private def retryLater(): Unit = if (!waitingToRetry) {
     waitingToRetry = true
@@ -483,29 +501,55 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
   }
 
   // Takes the first step of each aggregate and hands it to `taken` on this thread, in the aggregates' order, from the first
-  // one on, until what was read reaches `pageBytes`. No step runs any more once it returns or throws.
+  // one on, until what was read reaches `pageBytes`. Discard speculative results on a cut or retry.
   private def firstSteps(aggregates: Seq[StoredAggregate])(taken: (AggregateRead, AggregateVersion, Step) => Unit): Unit = {
     val bytes = new AtomicLong()
-    // None: not read, as the page was full.
-    def stepOf(a: StoredAggregate): Option[(AggregateRead, AggregateVersion, Step)] = if (bytes.get >= settings.pageBytes) None else {
+    def weight(step: Step): Long = step.toOption.iterator.flatMap(_.iterator).flatMap(_._2.toOption)
+      .flatMap(_.items.iterator).map(_.bytes).sum
+    // Always read the first aggregate. A faster later reader can fill the page before it starts.
+    def stepOf(a: StoredAggregate): Option[(AggregateRead, AggregateVersion, Step)] = if (a != aggregates.head && bytes.get >= settings.pageBytes) None else {
       val read = new AggregateRead(a.aggregateType, a.aggregateId, plan.kindsOf(a.aggregateType), AggregateVersion(1), a.squashedUpTo, Some(a.version))
       val at = read.at
-      // F375: a fatal error too, which would leave this thread's future without an end, and the builder waiting for it for
-      // ever; the builder's thread throws it.
+      // F375: propagate fatal failures to the builder thread as well.
       val step: Step = try Success(read.step()) catch { case e: Throwable => Failure(e) }
-      bytes.addAndGet(step.toOption.toSeq.flatten.flatMap(_._2.toOption).flatMap(_.items).map(_.bytes).sum)
+      bytes.addAndGet(weight(step))
       Some((read, at, step))
     }
-    def takeInOrder(steps: Iterator[Option[(AggregateRead, AggregateVersion, Step)]]): Unit =
-      steps.takeWhile(_.isDefined).flatten.foreach { case (read, at, step) => taken(read, at, step) }
-    restoring match {
-      case Some(pool) if aggregates.size > 1 =>
-        val steps = aggregates.map(a => Future(stepOf(a))(pool))
-        try takeInOrder(steps.iterator.map(Await.result(_, Duration.Inf))) finally {
-          bytes.set(Long.MaxValue / 2) // those not begun begin no more
-          steps.foreach(Await.ready(_, Duration.Inf))
+    type Result = Option[(AggregateRead, AggregateVersion, Step)]
+    val pending = mutable.Queue.empty[(StoredAggregate, Future[Result])]
+    val remaining = aggregates.iterator
+    // Keep fast readers busy behind a slow prefix without submitting a future for every listed id.
+    val window = if (readers == 1) 1 else readers * 8
+    var accepted = 0L
+    try {
+      var more = true
+      while (more) {
+        while (pending.size < window && remaining.hasNext && (pending.isEmpty || bytes.get < settings.pageBytes)) {
+          val a = remaining.next()
+          pending.enqueue(a -> restorers.submit(new Callable[Result] { def call(): Result = stepOf(a) }))
         }
-      case _ => takeInOrder(aggregates.iterator.map(stepOf))
+        if (pending.isEmpty) more = false
+        else {
+          val (a, answer) = pending.front
+          val result = try answer.get(restoreTimeout.toNanos, TimeUnit.NANOSECONDS) catch {
+            case _: TimeoutException => throw new ReadTookTooLong("reading " + a.aggregateType.simpleName + " " + a.aggregateId.asLong + " of " +
+              a.version.asInt + " events took longer than " + restoreTimeout.toCoarsest + "; it is read again")
+          }
+          pending.dequeue()
+          result match {
+            case None => more = false
+            case Some((read, at, step)) =>
+              taken(read, at, step)
+              accepted += weight(step)
+              more = accepted < settings.pageBytes
+          }
+        }
+      }
+    } finally {
+      // Future.get leaves the timed-out task in the queue. Interrupt it too. A driver that
+      // ignores interruption still occupies its original slot, never a new pool per retry.
+      pending.foreach(_._2.cancel(true))
+      if (pending.nonEmpty) restorers.purge()
     }
   }
 

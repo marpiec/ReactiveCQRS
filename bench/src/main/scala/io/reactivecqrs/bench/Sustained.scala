@@ -7,7 +7,7 @@ import io.reactivecqrs.core.delivery.OutboxPollerActor
 import io.reactivecqrs.core.documentstore.{Document, NoopDocumentStoreCache, PostgresDocumentStore}
 import io.reactivecqrs.core.eventbus.EventsBusActor
 import io.reactivecqrs.core.projection.{PostgresSubscriptionsState, ProjectionActor}
-import io.reactivecqrs.core.rebuild.ProjectionSupervisor.{Builds, GetBuilds, RebuildProjection}
+import io.reactivecqrs.core.rebuild.ProjectionSupervisor.{Builds, GetBuilds, RebuildProjection, RebuildStarted}
 import io.reactivecqrs.core.rebuild.{Projections, ProjectionsSettings}
 import io.reactivecqrs.core.uid.UidGeneratorActor
 import org.apache.pekko.actor.{ActorRef, ActorSystem, Props}
@@ -79,10 +79,10 @@ object Sustained {
     })
   }
 
-  /** Rebuilt in the middle; it measures nothing. */
+  /** Rebuilt in the middle. One quarter of the queries can probe its serving instance. */
   private class Rebuilt(name: String, val subscriptionsState: PostgresSubscriptionsState, store: PostgresDocumentStore[Counter]) extends ProjectionActor {
     override protected val projectionName: String = name
-    override protected def receiveQuery: Receive = PartialFunction.empty
+    override protected def receiveQuery: Receive = { case GetCounter(id) => sender() ! store.getDocument(id.asLong) }
     protected val listeners = List(EventsListener[Counter] { (id, events) => implicit session =>
       store.updateDocument(0, id.asLong, d => Document(Counter(d.map(_.document.value).getOrElse(0L) + events.size)))
     })
@@ -105,12 +105,13 @@ object Sustained {
   def main(args: Array[String]): Unit = {
     java.util.Locale.setDefault(java.util.Locale.ROOT)
     val named = args.map(_.split('=')).collect { case Array(k, v) => k -> v.toInt }.toMap
-    val unknown = named.keySet -- Set("minutes", "rate", "keys", "queries", "fillfactor", "rebuild")
+    val unknown = named.keySet -- Set("minutes", "rate", "keys", "queries", "fillfactor", "rebuild", "probe")
     require(unknown.isEmpty, "Unknown: " + unknown.mkString(", "))
     val minutes = named.getOrElse("minutes", 10)
     val rate = named.getOrElse("rate", 1000)
     val keys = named.getOrElse("keys", 20000)
     val queries = named.getOrElse("queries", 100)
+    require(minutes > 0 && keys > 0 && rate > 0 && queries >= 0 && queries <= rate)
     val fillfactor = named.getOrElse("fillfactor", 0)
     val rebuildAt = if (named.getOrElse("rebuild", 1) == 1) Some(minutes / 2) else None
 
@@ -165,7 +166,18 @@ object Sustained {
       val note = "n" * 200
       val failures = new AtomicInteger()
       @volatile var commandsMs, queriesMs, late = new Latencies
-      var rebuildEnded = Option.empty[Double]
+      var rebuild = Option.empty[scala.concurrent.Future[Double]]
+      val queryTargets = if (named.getOrElse("probe", 0) == 1) measured :+ rebuilt else measured
+      class Phase(val label: String) {
+        val commands, queries, replacementQueries = new Latencies
+        def report(): Unit = println(f"PHASE $label commands=${commands.count} cmd99=${commands.percentileMillis(99)}%.2f " +
+          f"queries=${queries.count} query99=${queries.percentileMillis(99)}%.2f " +
+          f"replacementQueries=${replacementQueries.count} replacement99=${replacementQueries.percentileMillis(99)}%.2f")
+      }
+      val normal = new Phase("normal")
+      val building = new Phase("building")
+      val retiring = new Phase("retiring")
+      @volatile var phase = normal
       val before = tables()
       println(s"SUSTAINED minutes=$minutes rate=$rate keys=$keys queries=$queries fillfactor=$fillfactor rebuild=${rebuildAt.isDefined}")
       val start = System.nanoTime()
@@ -173,38 +185,54 @@ object Sustained {
       val perMinute = (0 until minutes).map { minute =>
         val gc = gcMillis()
         if (rebuildAt.contains(minute)) {
+          val old = builds(rebuilt).active.get.number
+          phase = building
           val asked = System.nanoTime()
-          ask(rebuilt, RebuildProjection)(60.seconds)
-          new Thread(() => {
-            Thread.sleep(1000)
-            rebuildEnded = Baseline.awaitUntil(30.minutes)(built(rebuilt)).map(_ => (System.nanoTime() - asked) / 1e9)
-          }).start()
+          val accepted = ask(rebuilt, RebuildProjection)(60.seconds).mapTo[RebuildStarted]
+          rebuild = Some(accepted.map { started =>
+            require(Baseline.awaitUntil(10.minutes)(builds(rebuilt).active.exists(_.number == started.build)).isDefined,
+              "Replacement did not become active")
+            val seconds = (System.nanoTime() - asked) / 1e9
+            phase = retiring
+            require(Baseline.awaitUntil(5.minutes)(!stores.registry.builds("srebuilt").exists(_.number == old)).isDefined,
+              "Old build still registered")
+            phase = normal
+            seconds
+          }(io.reactivecqrs.core.util.BlockingDispatcher(system)))
         }
         val every = rate / math.max(queries, 1)
         for (_ <- 0 until rate * 60) {
           val due = start + sentCount * 1000000000L / rate
           while (System.nanoTime() < due) LockSupport.parkNanos(due - System.nanoTime())
           val now = System.nanoTime()
+          val atSend = phase
           late.record(now - due)
           val key = if (random.nextInt(5) < 4) random.nextInt(hotKeys) else random.nextInt(keys)
           values(key) += 1
           sent.set(key, values(key), now)
           ask(commands, Increment(user, ids(key), note))(60.seconds).onComplete { answer =>
-            commandsMs.record(System.nanoTime() - now)
+            val elapsed = System.nanoTime() - now
+            commandsMs.record(elapsed)
+            atSend.commands.record(elapsed)
             if (!answer.toOption.exists(_.isInstanceOf[SuccessResponse])) failures.incrementAndGet()
           }(ExecutionContext.parasitic)
-          if (queries > 0 && sentCount % every == 0) ask(measured((sentCount / every % 3).toInt), GetCounter(ids(random.nextInt(keys))))(60.seconds)
-            .onComplete { answer =>
-              queriesMs.record(System.nanoTime() - now)
-              if (answer.isFailure) failures.incrementAndGet()
+          if (queries > 0 && sentCount % every == 0) {
+            val target = queryTargets((sentCount / every % queryTargets.size).toInt)
+            ask(target, GetCounter(ids(random.nextInt(keys))))(60.seconds).onComplete { answer =>
+              val elapsed = System.nanoTime() - now
+              queriesMs.record(elapsed)
+              atSend.queries.record(elapsed)
+              if (target == rebuilt) atSend.replacementQueries.record(elapsed)
+              if (!answer.toOption.exists { case Some(_: Document[_]) => true; case _ => false }) failures.incrementAndGet()
             }(ExecutionContext.parasitic)
+          }
           sentCount += 1
         }
         val row = Seq(commandsMs.percentileMillis(95), commandsMs.percentileMillis(99)) ++ fresh.map(_._2.samples.percentileMillis(95)) ++
-          Seq(queriesMs.percentileMillis(95), late.percentileMillis(99))
+          Seq(queriesMs.percentileMillis(95), late.percentileMillis(99), queriesMs.percentileMillis(99))
         commandsMs = new Latencies; queriesMs = new Latencies; late = new Latencies
         fresh.foreach(_._2.samples = new Latencies)
-        println(s"MINUTE $minute " + Seq("cmd95", "cmd99", "state95", "events95", "view95", "query95", "late99").zip(row)
+        println(s"MINUTE $minute " + Seq("cmd95", "cmd99", "state95", "events95", "view95", "query95", "late99", "query99").zip(row)
           .map { case (name, value) => f"$name=$value%.2f" }.mkString(" ") + s" outbox=${waiting()} gc=${gcMillis() - gc}ms")
         row
       }
@@ -218,10 +246,24 @@ object Sustained {
           require(sum == values.sum - failures.get, s"$name holds $sum of ${values.sum}")
         }
       }
-      require(rebuildAt.isEmpty || Baseline.awaitUntil(10.minutes)(rebuildEnded.isDefined).isDefined, "the rebuild did not end")
-      def median(xs: Seq[Double]): Double = xs.sorted.apply(xs.size / 2)
-      val counted = perMinute.drop(1) // the first minute warms up
-      println("MEDIAN " + Seq("cmd95", "cmd99", "state95", "events95", "view95", "query95", "late99").zipWithIndex
+      val rebuildEnded = rebuild.map(Await.result(_, 16.minutes))
+      val phases = Seq(normal, building, retiring)
+      require(Baseline.awaitUntil(65.seconds)(phases.map(_.commands.count.toLong).sum == sentCount &&
+        phases.map(_.queries.count.toLong).sum == (if (queries == 0) 0L else (sentCount - 1) / (rate / queries) + 1)).isDefined)
+      phases.filter(_.commands.count > 0).foreach(_.report())
+      require(failures.get == 0, "A command or query failed")
+      val activeTable = "projection_srebuilt" + builds(rebuilt).active.get.suffix
+      DB.readOnly { implicit session =>
+        // This listener counts creation as well as increments.
+        val actual = SQL("SELECT id, (document->>'value')::bigint FROM " + activeTable).map(r => r.long(1) -> r.long(2)).list().toMap
+        require(actual.size == keys && ids.indices.forall(i => actual(ids(i).asLong) == values(i) + 1L), "Incorrect rebuilt counters")
+      }
+      def median(xs: Seq[Double]): Double = {
+        val ordered = xs.sorted
+        (ordered((xs.size - 1) / 2) + ordered(xs.size / 2)) / 2
+      }
+      val counted = if (minutes > 1) perMinute.drop(1) else perMinute
+      println("MEDIAN " + Seq("cmd95", "cmd99", "state95", "events95", "view95", "query95", "late99", "query99").zipWithIndex
         .map { case (name, i) => f"$name=${median(counted.map(_(i)))}%.2f" }.mkString(" ") +
         f" failures=${failures.get} drain=${Baseline.millis(drained.get)} rebuild=${rebuildEnded.getOrElse(0.0)}%.1fs")
       println(f"WAL ${(after.wal - before.wal) / 1048576.0}%.0f MB, ${(after.wal - before.wal).toDouble / sentCount}%.0f bytes per command")

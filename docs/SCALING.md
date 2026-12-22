@@ -30,8 +30,8 @@ receive bursts must bound the commands it lets in** (section 2).
 | --- | --- | --- |
 | PostgreSQL commits | one transaction per command (measured: 1.0) | The commit rate bounds the command rate. Measured: 11 226 commands/s on existing aggregates and 4 269/s on new ones (load-M5), with no subscribers. |
 | Blocking dispatcher (`reactivecqrs.blocking-dispatcher`) | 32 threads (`reference.conf`) | Owners and the library's short JDBC calls run on it. Work waits in its queue, which is unbounded. A long restore holds a thread for its whole length. |
-| Projection dispatcher (`reactivecqrs.projection-dispatcher`) | 16 threads (`reference.conf`, since 1.0.9, A6) | Projections apply events and answer queries on it, one thread each at a time. With more projections busy than threads, the others wait their turn; commands keep their own threads. |
-| Build dispatcher (`reactivecqrs.build-dispatcher`) | 8 threads (`reference.conf`, since 1.0.9, A6) | Builds, the drops of what they replaced and the online jobs wait for each other. |
+| Projection dispatcher (`reactivecqrs.projection-dispatcher`) | 16 threads (`reference.conf`, since 1.0.10, A6) | Projections apply events and answer queries on it, one thread each at a time. With more projections busy than threads, the others wait their turn; commands keep their own threads. |
+| Build dispatcher (`reactivecqrs.build-dispatcher`) | 8 threads (`reference.conf`, since 1.0.10, A6) | Builds, the drops of what they replaced and the online jobs wait for each other. |
 | JDBC pool (set up by the host) | ScalikeJDBC: 8 connections, a 5 s wait | A thread that waits more than 5 s for a connection fails its work. For a command, the caller gets `EventHandlingError`. |
 | Owner mailbox | unbounded (Pekko) | The commands of one busy aggregate wait in it. Each one's 60 s timeout starts when the owner takes it. |
 | Command handlers (`reactivecqrs.handler-dispatcher`) | 32 threads (`reference.conf`, F127) | A handler that holds its thread holds one of them; when all are held, every command of the node waits. The buses and projections run elsewhere (section 8). |
@@ -45,7 +45,7 @@ receive bursts must bound the commands it lets in** (section 2).
 | Outbox poller (`OutboxPollerOptions`) | a poll every 30 s over the 100 000 aggregates waiting longest, reading at most 1 000 000 rows at each end of the outbox (F300), at most 1 000 re-published per poll, gives up after 10 min | A large backlog drains at 1 000 aggregates per poll. Given-up aggregates are tried again every 30 minutes (section 4). |
 | Re-publication parts (`OwnerSettings`) | 1 000 events and 16 MB per message | The bus splits them again for a subscriber on another node (F121, section 6). |
 | Subscription version cache | 10 000 aggregates (LRU) | Misses read the database. |
-| Rebuild (`BuilderSettings`) | a type at a time; pages of 1 000 aggregates and 64 MB of their events and (since 1.0.9, estimated) states, read on 4 threads; chunks of 1 000 events and 16 MB, 2 chunks in flight | Measured: 5 749 to 5 879 events/s for a projection writing a document per event, 6 355 with 1.0.4's commit-order builder the same night (d96-before, d96-after, one run each; the same code varied up to 25% between runs): bound by the projection's writes. A final-state build: 3 593 to 4 900 aggregates/s on 4 threads (section 4). |
+| Rebuild (`BuilderSettings`) | a type at a time; pages of 1 000 aggregates and 64 MB of their events and (since 1.0.10, estimated) states, read on 4 threads; chunks of 1 000 events and 16 MB, 2 chunks in flight | Measured: 5 749 to 5 879 events/s for a projection writing a document per event, 6 355 with 1.0.4's commit-order builder the same night (d96-before, d96-after, one run each; the same code varied up to 25% between runs): bound by the projection's writes. A final-state build: 3 593 to 4 900 aggregates/s on 4 threads (section 4). |
 | Owners in memory | local: an owner idle for 2 min beyond the 200 most recent, or idle for 12 h, is stopped by a sweep every 5 min (`Owners.scala`). Sharded: Pekko passivates after 120 s idle. | Not a limit: every aggregate touched in the last minutes has an owner and its state in memory (section 9). |
 | Messages between nodes (Artery) | `maximum-frame-size` 256 KiB | Pekko drops a larger message unseen. The library splits deliveries, sends what is still too large by reference (F365), refuses large commands and fails other large messages at once (section 6). |
 | Shard region buffer | 100 000 messages per region | It holds messages while a shard is located or handed over. Beyond that, Pekko drops them. |
@@ -235,19 +235,22 @@ Estimated from the measured numbers. None of this was run at this scale.
   again does the rest.
 - **The outbox.** `events_to_publish` takes an insert and a delete per event. Autovacuum must keep
   up with it, or the table and its index bloat. The outbox poller reads the outbox every 30 s, which
-  is cheap while it is near empty (normal running). Since 1.0.9 it reads at most 1 000 000 rows at each
-  end of it, however large the backlog after an outage, and PostgreSQL ends a read that takes longer
-  than half of `readTimeout` (5 minutes) (F300). Since M5 it keeps only the 100 000 aggregates waiting longest (F122),
+  is cheap while it is near empty (normal running). It reads at most 1 000 000 rows at each
+  end of it, however large the backlog after an outage, and as many between them, and PostgreSQL ends each of its
+  statements after a fifth of `readTimeout` (5 minutes) (F300). It keeps the 100 000 aggregates waiting longest, 50 000 of the
+  newest and what it re-published within half an hour (F122),
   and it tries given-up aggregates again every 30 minutes, so a subscriber that is back without
   a restart gets them (F123). Each such retry re-publishes to every subscriber (the others
   acknowledge duplicates) and restores an owner; while newer rows are due, retries take at most
-  half of a poll's 1 000 (F141). Aggregates past the oldest 100 000 wait until those are delivered,
+  half of a poll's 1 000 (F141). Those between the oldest and the newest get their turn by a
+  walk through them, 250 at a poll by default, so 100 000 of them take about 3.5 hours (calculated; a larger
+  `maxRepublishPerPoll` shortens it) (F403),
   and subscribers' gap requests fill any aggregate that gets new events. Rows that wait only for a
   subscriber that stopped go once the node restarts without it, or once it is removed from the
   buses (`RemoveSubscriber`).
 - **Hot tables.** `aggregates` (one update per command) and `subscriptions` (one update per event
   per projection) churn the same way. No index covers what these updates change, so with free room in a row's page PostgreSQL
-  leaves the indexes alone. Tables made since 1.0.9 keep 15% of each page free and are vacuumed after 2% of their rows
+  leaves the indexes alone. Tables made since 1.0.10 keep 15% of each page free and are vacuumed after 2% of their rows
   changed (`fillfactor = 85, autovacuum_vacuum_scale_factor = 0.02`). Measured: 5 to 6% less WAL, a rebuild beside the load in
   30 to 32 s instead of 42 to 45 s, and `subscriptions` 4% larger
   ([sustained-1.0.9](perf/sustained-1.0.9.md)).
@@ -256,7 +259,7 @@ Estimated from the measured numbers. None of this was run at this scale.
 - **Plan rebuild windows from the rate.** About 5 800 events/s per build on the measured machine.
   Run two builds at once at most (the default).
 - **Prefer final-state builds for state-only projections**, and snapshots for long aggregates.
-- **Give older tables the settings of the new ones.** A database made before 1.0.9 keeps what it had. These statements stop
+- **Give older tables the settings of the new ones.** A database made before 1.0.10 keeps what it had. These statements stop
   no reads or writes (they do wait for a running vacuum or index build of the table), and count for pages written from then on:
 
   ```sql
@@ -341,7 +344,7 @@ default.
 | A command | the owner runs on another node (sharded) | the application's command | Over the limit, it is refused at once with `FailureResponse`, wherever its owner runs. |
 | A command's answer, `GetAggregate` and `GetAggregateMinVersion` answers | the owner runs on another node | the response; the whole state | Over the limit, the asker fails at once with `MessageTooLargeException`. |
 | `GetEventsForAggregate` answer | never | the whole history: 23 573 KiB for 50 000 events (measured) | Read on the asking node, from the store. |
-| A delivery to a subscriber | the subscriber (a projection's singleton, a saga) runs on another node | the publication's events, plus the state for `AggregateWithType` and `AggregateWithTypeAndEvents` kinds: 561 bytes for one event (measured) | Several events go in parts of at most half the limit. Since 1.0.9 (F365), a single event or a state over the limit goes by reference: the subscriber reads it from the store of its own node. |
+| A delivery to a subscriber | the subscriber (a projection's singleton, a saga) runs on another node | the publication's events, plus the state for `AggregateWithType` and `AggregateWithTypeAndEvents` kinds: 561 bytes for one event (measured) | Several events go in parts of at most half the limit. Since 1.0.10 (F365), a single event or a state over the limit goes by reference: the subscriber reads it from the store of its own node. |
 | A re-publication part | as a delivery | up to 1 000 events: 470 KiB with 200-character notes (measured) | Split as a delivery. |
 | A projection's query and its answer | the projection's singleton runs on another node | the application's query result | Over the limit, the asker fails at once with `MessageTooLargeException`. |
 
@@ -401,7 +404,7 @@ host that needs larger events raises `eventSizeLimitPerClassName` for those clas
   its window bounds.
 - **`GetEventsForAggregate`:** the whole history in one answer: 324 MB at the peak for 20 events
   (measured).
-- **Between nodes:** one such event is 4.8 MB serialized, far over the limit. Since 1.0.9 (F365) it
+- **Between nodes:** one such event is 4.8 MB serialized, far over the limit. Since 1.0.10 (F365) it
   goes by reference, and a subscriber on another node reads it from the store. For sharded types, a
   command over the limit is refused.
 - **States and snapshots:** a state that holds the document goes with every publication to state
@@ -422,7 +425,7 @@ host that needs larger events raises `eventSizeLimitPerClassName` for those clas
   - bound the bytes of commands in flight at the edge (for example, uploads at once × the largest
     document ≤ a quarter of the heap);
   - in a cluster with sharded types, raise `pekko.remote.artery.advanced.maximum-frame-size` above the
-    largest command or answer (deliveries need no such change since 1.0.9). Pekko keeps up to 128 buffers of that size in direct memory, so 8 MiB frames can take up to
+    largest command or answer (deliveries need no such change since 1.0.10). Pekko keeps up to 128 buffers of that size in direct memory, so 8 MiB frames can take up to
     1 GiB (estimated). Alternatively, route the projections' paths to `large-message-destinations`
     and raise `maximum-large-frame-size` (32 buffers).
 - **Size disk and WAL for the documents:** 5 MB per event in the table (measured), and about as
@@ -505,7 +508,7 @@ leaves room for bursts and lag; the owners' states set the rest (estimated).
   stopped subscribers, and the deliveries held for subscribers behind their window, with the
   aggregates held per subscriber (F93).
 - **`GetOutboxStatus`** (outbox poller): aggregates waiting in the outbox, and those given up.
-- **`GetProblems`** (`Operations`, since 1.0.9): what the other answers in this list say is wrong, in
+- **`GetProblems`** (`Operations`, since 1.0.10): what the other answers in this list say is wrong, in
   one list for the whole cluster, with a code, a severity and what can be done (ARCHITECTURE §16).
 - **`GetProjectionStatus`** (each projection): failures, aggregates being retried, those the database
   refuses work for, and gaps.
@@ -539,7 +542,7 @@ Recorded in [KNOWN-ISSUES](KNOWN-ISSUES.md); the fixed ones are in [its archive]
 | Issue | Planned in |
 | --- | --- |
 | F121: messages between nodes could exceed Artery's frame and were dropped silently | fixed in M5 |
-| F122: the outbox poll kept every waiting aggregate in memory | fixed in M5; since 1.0.9 a poll reads a bounded part of the outbox (F300) |
+| F122: the outbox poll kept every waiting aggregate in memory | fixed in M5; since 1.0.10 a poll reads a bounded part of the outbox (F300) |
 | F123: given-up aggregates waited for the poller's next start | fixed in M5 |
 | F141: retries of given-up aggregates could take a poll's whole budget | fixed in M5 |
 | F124: a commit-order build walks the events of every type to find its own | fixed in M6; since D96 builds read by type and aggregate, without event keys |
@@ -565,7 +568,7 @@ twice; the carts list caught up with every cart.
 | Shards and singletons started elsewhere after the decision | 20 to 22 s (the removal margin, by default `stable-after`) |
 | From a kill to the singletons running elsewhere | 48 s and 49 s |
 | A cut-off oldest node: its singletons stopped, and started on the next oldest | 21 s apart; never two at once |
-| Events a killed node had stored but not delivered | 2 or 3 after a kill of another node, re-published 3.5 min later (before 1.0.9, below); 2 and 8 after a kill of the oldest, about 1 min later (the moved poller's first poll) |
+| Events a killed node had stored but not delivered | 2 or 3 after a kill of another node, re-published 3.5 min later (before 1.0.10, below); 2 and 8 after a kill of the oldest, about 1 min later (the moved poller's first poll) |
 | Deliveries to a cut-off singleton left in the outbox | 16 and 10, delivered about 1 min after the cut |
 | A graceful stop | 3 to 5 s, nothing left in the outbox |
 
@@ -576,7 +579,7 @@ twice; the carts list caught up with every cart.
   answer sooner but down nodes that only paused (a long garbage collection), and every downed node
   restarts: change them together, and only with measurements of your own.
 - What a killed node had not delivered is re-published at the outbox poller's next poll (30 s) after the
-  node's removal, since 1.0.9 (A5; these fault tests were not repeated). Before, it waited for the
+  node's removal, since 1.0.10 (A5; these fault tests were not repeated). Before, it waited for the
   poller's 3 minutes.
 
 Run 1 found F182: the node that downed itself logged an error from its event bus as it ended; fixed,

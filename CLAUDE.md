@@ -64,7 +64,7 @@ sbt "project core" "~compile"   # incremental
   Memory-backed variants (`Memory*State`, `MemoryDocumentStore`) are test doubles.
 - Publishing: `publishMavenStyle`, target `https://nexus.neula.in/...`
   (overridable via `-DsnapshotsRepo=`). Version lives in `project/Common.scala`
-  (`version := "1.0.9"`; released: 1.0.0, 18/10/2026, tag `v1.0.0`; 1.0.1 and 1.0.2, 22/10/2026; 1.0.3, 23/10/2026; 1.0.4 to 1.0.9 only in local Maven repositories so far) — bump it there,
+  (`version := "1.0.10"`; released: 1.0.0, 18/10/2026, tag `v1.0.0`; 1.0.1 and 1.0.2, 22/10/2026; 1.0.3, 23/10/2026; 1.0.4 to 1.0.10 only in local Maven repositories so far) — bump it there,
   not per-module. The README and the book give users the last release's coordinates.
 
 ---
@@ -161,7 +161,7 @@ AggregateOwner → EventsBusActor → subscribers (ProjectionActor, sagas,
   What is too large for a message to another node goes as DeliveryByReference: the
   subscriber reads the versions from the store of its own node (F365).
   OutboxPollerActor (one per system) alone re-delivers: every 30 s it reads the oldest
-  100 000 waiting aggregates of the outbox (at most 1 000 000 rows at each end, F300) and
+  100 000 waiting aggregates of the outbox (at most 1 000 000 rows at each end, F300, and a walk through what waits between them, F403) and
   has owners re-publish (Republish via the bus) at 3 and 6 minutes, reports "undelivered"
   at 10, then retries every 30 minutes (F123); rows from before the start, or from before
   a node was lost (A5), go out at the next poll.
@@ -230,7 +230,7 @@ Design of the delivery work in M2: `docs/design/M2-delivery.md`.
   lock): the online jobs in order (indexes, spaces, leftovers: 0.12's unused tables, F360), saved in `online_jobs`
   and skipped once done; long statements on its own connection with `longStatementTimeout`. `BuildHold.untilStoreReady` in
   `ProjectionsSettings.holdBuilds` holds full builds until the store's `buildReadiness` (or `releaseBuildHold()`).
-- **`Operations`** (`core/.../operations/`, 1.0.9) — opt-in (`Operations.start`, on every node): `GetProblems` answers
+- **`Operations`** (`core/.../operations/`, 1.0.10) — opt-in (`Operations.start`, on every node): `GetProblems` answers
   with everything that is wrong in the whole cluster, each `Problem` with a stable `ProblemCode`, a severity and the
   actions that solve it; `DatabaseSessions` names the sessions that block the library's (ARCHITECTURE §16).
 - **`UidGeneratorActor`** — hands out id pools (`PostgresUidGenerator` reads
@@ -303,7 +303,7 @@ procedures** (`add_event`, `add_undo_event`, `add_duplication_event`) defined in
   projection name the active build and the build in progress; per build its version, table suffix,
   subscriber identity, context versions, position, types, time worked and records skipped; the tables and sequences
   each build named.
-- **`projection_history`** (1.0.9, O4) — a row per finished build: versions, records, time worked, skipped, bytes.
+- **`projection_history`** (1.0.10, O4) — a row per finished build: versions, records, time worked, skipped, bytes.
 - **`projection_<name>`** (`PostgresDocumentStore.scala`) — read models stored as
   `JSONB` with `space_id, id PK, version, document`. Supports dynamically created
   GIN/expression indices over JSON paths. Auto-migrates (adds `space_id`, drops
