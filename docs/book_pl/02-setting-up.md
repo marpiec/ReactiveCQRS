@@ -9,7 +9,7 @@ później oszczędzi ci najwięcej drapania się po głowie. Zróbmy miejsce na 
 
 ## Co musisz mieć na biurku
 
-- **JDK w wersji 25 lub nowszej.** Biblioteka JSON, z której korzysta biblioteka, mpjsons 0.7.8,
+- **JDK w wersji 25 lub nowszej.** Biblioteka JSON, z której korzysta biblioteka, mpjsons 0.7.12,
   wymaga do działania Javy 25. Własne klasy biblioteki są nadal kompilowane dla Javy 21 (`-release 21`
   w jej ustawieniach kompilacji).
 - **Scala 2.13.** Biblioteka jest kompilowana Scalą 2.13.18 i publikowana tylko dla 2.13.

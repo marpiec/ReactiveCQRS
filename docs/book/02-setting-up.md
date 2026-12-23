@@ -9,7 +9,7 @@ of the book, and the one that saves you the most head-scratching later. Let's cl
 
 ## What you need on your desk
 
-- **A JDK, version 25 or newer.** The library's JSON library, mpjsons 0.7.8, needs Java 25 to
+- **A JDK, version 25 or newer.** The library's JSON library, mpjsons 0.7.12, needs Java 25 to
   run. The library's own classes are still compiled for Java 21 (`-release 21` in its build).
 - **Scala 2.13.** The library is built with Scala 2.13.18 and published for 2.13 only.
 - **sbt**, the Scala build tool. Any 1.x release will do; the library's own build uses 1.11.7.

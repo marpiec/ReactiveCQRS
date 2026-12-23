@@ -4,6 +4,10 @@ Notable changes of ReactiveCQRS, newest first. Dates are DD/MM/YYYY.
 
 ## Unreleased
 
+- **Changed: mpjsons 0.7.12** (was 0.7.8). The library's own JSON is unchanged (`StoredFormatsSpec`). Two changes of 0.7.9 and 0.7.11
+  reach your classes: `@jsonName`, `@nullable` and `@skipSerialization` on a member of a trait or superclass now apply to the
+  fields that implement it, so the JSON of classes that already have them there changes; and writing more than 100 MiB at once
+  fails with a `JsonTooLargeException` (`MPJsonsConfig.maxOutputBytes`).
 - **Fixed: slow updates of a read model right after its rebuild** (F411). Until PostgreSQL's statistics knew the new build, a
   group of updates could read every subscription of it, and queries of the read model waited behind them. Each update now
   looks up its own rows.
