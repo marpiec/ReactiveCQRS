@@ -1,6 +1,6 @@
 # Query latency during rebuilds on ReactiveCQRS 1.0.12
 
-See the [grouped update fix](#grouped-version-update-investigation-and-fix) and [replay startup results](#query-latency-during-replay).
+See the [grouped update fix](#grouped-version-update-investigation-and-fix), [replay startup results](#query-latency-during-replay) and [reader ramp and replay overlap](#reader-ramp-and-replay-overlap).
 
 ## Experiment
 
@@ -172,6 +172,35 @@ py -B bench/query_trace.py target/query-ctrlQ0.csv target/query-stageA1.csv
 
 
 All 26 ProjectionBuilderSpec tests passed with the default. The multithreaded ordering scenario also passed in a separate JVM with the flag enabled, checking one concurrent first-page read and parallel reads later. The full repository suite was not run.
+
+## Reader ramp and replay overlap
+
+**For this workload, use the existing serial first page with one chunk in flight when query latency takes priority.** Set `reactivecqrs.rebuild.serial-first-page = true` in application.conf and `BuilderSettings(chunksInFlight = 1)` on the builder, retaining four readers and a page size of 1,000. The default remains parallel startup and two chunks. With one chunk the builder waits for application of the preceding chunk before reading the next page. This costs some overlap between reads and writes.
+
+The median of the three build-window p99s fell from 7.30 to 4.10 ms (44%). Median rebuild time rose from 8.3 to 9.8 seconds (18%). There were 3 queries above 10 ms in 2,913 build queries versus 29 in 2,477 at defaults. Using just the first 600 scheduled build queries in every run also favored this combination, with median p99 of 4.02 versus 9.33 ms. The post-activation median p99 over the next 1,000 queries was 2.58 versus 1.72 ms. No fourth-target query exceeded 50 ms after activation in any of these runs.
+
+### Measurements
+
+D and E used reverse orders. F repeated four selected settings after E. Entries list D / E / F, with a dash for an omitted confirmation. Startup is the first 100 build queries. Peak counts the most requests above 10 ms in any 100 consecutive build queries, so a burst shifted into later replay still counts.
+
+| Startup policy | Chunks in flight | Build seconds | Build p99 ms | Startup p99 ms | Peak count |
+|---|---:|---|---|---|---|
+| Parallel | 2 | 8.4 / 8.3 / 8.1 | 6.87 / 7.30 / 17.38 | 14.49 / 7.30 / 34.11 | 3 / 3 / 15 |
+| Serial first page | 2 | 8.9 / 9.0 / 9.5 | 4.84 / 4.57 / 9.60 | 4.70 / 3.61 / 6.02 | 2 / 1 / 5 |
+| Gradual | 2 | 9.8 / 9.9 / — | 5.38 / 7.15 / — | 4.22 / 4.41 / — | 2 / 5 / — |
+| Parallel | 1 | 8.9 / 9.0 / — | 5.28 / 11.99 / — | 5.28 / 36.98 / — | 1 / 10 / — |
+| Serial first page | 1 | 9.8 / 9.6 / 9.8 | 3.44 / 5.09 / 4.10 | 4.03 / 5.97 / 3.98 | 0 / 1 / 0 |
+| Gradual | 1 | 9.5 / 9.5 / 9.8 | 4.05 / 3.48 / 4.46 | 4.05 / 5.10 / 5.35 | 1 / 1 / 0 |
+
+With four readers, gradual startup limits outstanding reads to one on the first nonempty page, then two on the second, then restores full parallelism and lookahead. At one chunk its median p99 was 4.05 ms, just 0.05 ms below the simpler serial-first-page setting. This small sample does not establish a reliable advantage for the experimental setting. At two chunks the worst rolling window in rampE1 began 786 queries into the build. Startup p99 alone misses that spike.
+
+Both controls and all 16 rebuilds passed final counters, zero failures and 0 ms reported drain. Trace validation checked stage sums, actor overlap, 12,000 samples and matching target order. Matched control p99 ranged from 1.44–1.55 ms in D and 2.54–2.59 ms in E. F reuses E's control. Another Java process was present at low CPU use. These are local results with short windows, shared controls and variable background load. Defaults and query visibility semantics are unchanged.
+
+### Reproduce the comparison
+
+Use the preceding two-minute setup with both traces, JDK 25, 512 MiB heap, 20,000 keys, 1,000 commands/s, 100 queries/s, four targets, cap 100, offset 12 and a fresh schema and JVM per run. Use the G–O launcher below, taking the flag from `$id[-1]`. Pass `page=1000 readers=4 inflight=2` or `inflight=1` for names containing Solo. Set the JVM properties `-Dreactivecqrs.rebuild.serial-first-page=true` only for stage and `-Dreactivecqrs.rebuild.ramp-readers=true` only for ramp. Set both false for plain and ref, and the unused property false in each variant.
+
+Run refD0, plainD1, stageD1, rampD1, stageSoloD1, rampSoloD1, plainSoloD1. Reverse that list for E, replacing D with E. Finish with stageSoloF1, plainF1, rampSoloF1, stageF1. Use [replay_windows.py](../../bench/replay_windows.py) with the rebuild CSVs and [query_trace.py](../../bench/query_trace.py) with the corresponding control and each rebuild. Peak start is zero-based within the build, with a dash when no query exceeds 10 ms.
 
 ## Reading the trace
 

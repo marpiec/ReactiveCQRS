@@ -177,6 +177,22 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
   private def persistPlain[AGGREGATE_ROOT](aggregateId: AggregateId, newEvents: NewEvents[AGGREGATE_ROOT], events: Seq[Event[AGGREGATE_ROOT]],
                                            expectedVersion: AggregateVersion, metadata: Option[String])(implicit session: DBSession): (AggregateVersion, Seq[Int]) = {
     val serialized = events.zipWithIndex.map { case (event, i) => serializedChecked(aggregateId, event, expectedVersion.incrementBy(i), adds = true) }
+    // The usual single-event command needs no JDBC array allocation or text array escaping.
+    // Keep the same procedure (including its concurrency checks and atomic outbox insert).
+    if (events.size == 1) {
+      val event = events.head
+      val space = event match {
+        case first: FirstEvent[_] => first.spaceId.asLong
+        case _ => -1L
+      }
+      val eventType = typesNamesState.typeIdByClassName(event.getClass.getName)
+      val aggregateType = typesNamesState.typeIdByClassName(aggregateTypeName(event))
+      val version = sql"""SELECT add_events(${newEvents.userId.asLong}, ARRAY[$space]::bigint[], ${aggregateId.asLong},
+           |  ${expectedVersion.asInt}, $aggregateType, ARRAY[$eventType]::smallint[], ${utc(newEvents.timestamp)},
+           |  ARRAY[${serialized.head}]::text[], $metadata::jsonb, ${newEvents.expectedGeneration.getOrElse(-1)})"""
+        .stripMargin.map(_.int(1)).single().get
+      return (AggregateVersion(version), Seq(PostgresEventStoreState.utf8Length(serialized.head)))
+    }
     val spaceIds = events.map {
       case first: FirstEvent[_] => Long.box(first.spaceId.asLong)
       case _ => Long.box(-1L)
@@ -267,15 +283,18 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
           AggregateVersion(sql"""SELECT coalesce(max(version), 0) FROM events WHERE aggregate_id = ${aggregateId.asLong} AND event_time <= ${utc(instant)}"""
             .map(_.int(1)).single().getOrElse(0))
       }
+      // A single upper bound lets PostgreSQL use (aggregate_id, version). Inherited
+      // histories stop at their recorded base version, only our own uses the requested one.
       val query = version match {
         case Some(v) =>
           sql"""SELECT user_id, event_time, event_type_id, event_type_version, event, events.version, events.aggregate_id, events.metadata::text,
                 noop_events.id IS NOT NULL AND (events.aggregate_id != ? AND noop_events.from_version <= aggregates.base_version OR events.aggregate_id = ? AND noop_events.from_version <= ?) as noop, events.id,
                 octet_length(events.event), (SELECT squashed_version FROM aggregates own WHERE own.id = ? AND own.base_id = own.id)
              FROM events
-             JOIN aggregates ON events.aggregate_id = aggregates.base_id AND (events.aggregate_id != ? AND events.version <= aggregates.base_version OR events.aggregate_id = ? AND events.version <= ?)
+             JOIN aggregates ON events.aggregate_id = aggregates.base_id
+               AND events.version <= CASE WHEN aggregates.base_id = ? THEN ? ELSE aggregates.base_version END
              LEFT JOIN noop_events ON events.id = noop_events.id AND noop_events.from_version <= aggregates.base_version
-             WHERE aggregates.id = ? ORDER BY aggregates.base_order, version""".stripMargin.bind(aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong, aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong)
+             WHERE aggregates.id = ? ORDER BY aggregates.base_order, version""".stripMargin.bind(aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong)
         case None =>
           sql"""SELECT user_id, event_time, event_type_id, event_type_version, event, events.version, events.aggregate_id, events.metadata::text,
                 noop_events.id IS NOT NULL AND noop_events.from_version <= aggregates.base_version as noop, events.id,

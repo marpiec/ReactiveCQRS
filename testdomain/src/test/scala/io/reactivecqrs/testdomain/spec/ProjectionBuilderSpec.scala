@@ -1013,7 +1013,8 @@ class ProjectionBuilderSpec extends CommonSpec {
       Then("four threads restored several states at once, one thread one at a time")
       oneSource.mostAtOnce.get mustBe 1
       fourSource.mostAtOnce.get must be > 1
-      if (system.settings.config.getBoolean("reactivecqrs.rebuild.serial-first-page"))
+      if (system.settings.config.getBoolean("reactivecqrs.rebuild.serial-first-page") ||
+          system.settings.config.getBoolean("reactivecqrs.rebuild.ramp-readers"))
         fourSource.firstEight.get mustBe 1
       else fourSource.firstEight.get must be > 1
 

@@ -1170,7 +1170,7 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
     runTogether(Seq(work))
   }
 
-  // D61, D100: keep sequential advancement for creates, repeated keys and nontransactional listeners.
+  // D61, D100: keep sequential advancement for live creates, repeated keys and nontransactional listeners.
   private[reactivecqrs] def newWriteTrace(): LocalWriteTrace = null
 
   private def runTogether(works: Seq[Work]): Unit = {
@@ -1198,8 +1198,9 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
       }
     }
     // At low arrival rates the plan and lock overhead of a VALUES join can exceed a few point updates.
-    if (works.size >= 8 && works.forall(w => !w.noTransaction && w.batch.applied != AggregateVersion.ZERO) &&
-      works.distinctBy(_.key).size == works.size) {
+    def canGroup = works.forall(w => !w.noTransaction && w.batch.applied != AggregateVersion.ZERO) ||
+      works.forall(w => !w.noTransaction && w.batch.fromBuilder && w.batch.applied == AggregateVersion.ZERO)
+    if (works.size >= 8 && canGroup && works.distinctBy(_.key).size == works.size) {
       if (trace != null) trace.grouped = true
       subscriptionsState.advanceGroup(subscriberName, works) { work =>
         listen(work)

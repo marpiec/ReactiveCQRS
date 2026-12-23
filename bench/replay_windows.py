@@ -13,6 +13,20 @@ def p99(rows):
     return f"{sorted(r['total'] for r in rows)[-(len(rows) // 100 + 1)] / 1e6:.2f}"
 
 
+def worst_burst(build):
+    """Count queries above 10 ms in the worst 100 consecutive dispatches."""
+    if len(build) < 100:
+        return "-", "-"
+    slow = [r["total"] > 10_000_000 for r in build]
+    count = peak = sum(slow[:100])
+    start = 0
+    for end in range(100, len(slow)):
+        count += slow[end] - slow[end - 100]
+        if count > peak:
+            peak, start = count, end - 99
+    return peak, start if peak else "-"
+
+
 def summarize(path):
     rows, _ = load(path)
     indices = [i for i, r in enumerate(rows) if r["phase"] == 1]
@@ -27,10 +41,10 @@ def summarize(path):
     print(path, len(build), *(p99(w) for w in windows),
           sum(r["total"] > 10_000_000 for r in build[:100]),
           sum(r["total"] > 10_000_000 for r in build),
-          sum(r["target"] == 3 and r["total"] > 50_000_000 for r in rows[end:]))
+          sum(r["target"] == 3 and r["total"] > 50_000_000 for r in rows[end:]), *worst_burst(build))
 
 
 if __name__ == "__main__":
-    print("path build_count p99_ms_pre1000 build first100 rest post1000 first_gt10 build_gt10 fourth_post_gt50")
+    print("path build_count p99_ms_pre1000 build first100 rest post1000 first_gt10 build_gt10 fourth_post_gt50 peak100_gt10 peak_start_index")
     for filename in sys.argv[1:]:
         summarize(filename)

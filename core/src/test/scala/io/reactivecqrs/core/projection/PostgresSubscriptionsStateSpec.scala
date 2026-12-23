@@ -31,6 +31,40 @@ class PostgresSubscriptionsStateSpec extends AnyFeatureSpec with GivenWhenThen w
 
   Feature("The version cache") {
 
+    Scenario("a conflict in the second replay insert rolls back earlier keys and listener writes") {
+      val state = newState()
+      val ids = Vector.fill(1001)(newAggregateId()).sortBy(_.asLong)
+      val kind = SubscriptionType.EVENTS
+      state.lastVersions(projection, kind, ids, cache = true)
+      advance(newState(), projection, ids.last, 0, 3)
+      DB.autoCommit { implicit session => sql"CREATE TABLE IF NOT EXISTS replay_insert_test (id bigint)".execute() }
+      val failure = intercept[java.sql.SQLException] {
+        state.localTx { implicit session =>
+          state.advanceGroup(projection, ids.reverse) { id =>
+            if (id == ids.head) sql"INSERT INTO replay_insert_test VALUES (${id.asLong})".update()
+            VersionChange(kind, id, AggregateVersion.ZERO, AggregateVersion(2))
+          }
+        }
+      }
+      failure.getSQLState mustBe "23505"
+      DB.readOnly { implicit session => sql"SELECT count(*) FROM replay_insert_test".map(_.long(1)).single().get } mustBe 0L
+      Seq(state, newState()).foreach { reader =>
+        reader.lastVersion(projection, kind, ids.last) mustBe AggregateVersion(3)
+        reader.lastVersion(projection, kind, ids.head) mustBe AggregateVersion.ZERO
+      }
+      state.localTx { implicit session =>
+        state.advanceGroup(projection, ids.init) { id =>
+          VersionChange(kind, id, AggregateVersion.ZERO, AggregateVersion(2))
+        }
+        state.newVersion(projection, kind, ids.head, AggregateVersion(2), AggregateVersion(4))
+      }
+      val saved = newState().lastVersions(projection, kind, ids)
+      saved.size mustBe ids.size
+      saved(ids.head) mustBe AggregateVersion(4)
+      saved(ids.last) mustBe AggregateVersion(3)
+      ids.slice(1, 1000).forall(id => saved(id) == AggregateVersion(2)) mustBe true
+    }
+
     Scenario("a stale member of a group rolls back listener writes and evicts the stale version") {
       val state = newState()
       val other = newState()

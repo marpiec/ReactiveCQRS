@@ -174,7 +174,7 @@ object Sustained {
   def main(args: Array[String]): Unit = {
     java.util.Locale.setDefault(java.util.Locale.ROOT)
     val named = args.map(_.split('=')).collect { case Array(k, v) => k -> v.toInt }.toMap
-    val unknown = named.keySet -- Set("minutes", "rate", "keys", "queries", "fillfactor", "rebuild", "probe", "offset", "readers", "cap", "page")
+    val unknown = named.keySet -- Set("minutes", "rate", "keys", "queries", "fillfactor", "rebuild", "probe", "offset", "readers", "cap", "page", "inflight")
     require(unknown.isEmpty, "Unknown: " + unknown.mkString(", "))
     val minutes = named.getOrElse("minutes", 10)
     val rate = named.getOrElse("rate", 1000)
@@ -189,7 +189,8 @@ object Sustained {
     val defaults = io.reactivecqrs.core.rebuild.ProjectionBuilder.BuilderSettings()
     val readers = named.getOrElse("readers", defaults.restoreThreads)
     val page = named.getOrElse("page", defaults.pageSize)
-    require(page > 0)
+    val inflight = named.getOrElse("inflight", defaults.chunksInFlight)
+    require(page > 0 && inflight > 0)
     val cap = named.getOrElse("cap", ProjectionActorOptions.DEFAULT.maxBatchesPerTransaction)
     require(cap > 0)
     require(readers > 0)
@@ -206,7 +207,7 @@ object Sustained {
       val fresh = Seq("state", "events", "view").map(_ -> new Fresh)
       val context = new CounterContext
       val runtime = new Projections(system, ProjectionsSettings(stores.eventStore, subs, stores.registry, Seq(context),
-        builder = defaults.copy(restoreThreads = readers, pageSize = page)))
+        builder = defaults.copy(restoreThreads = readers, pageSize = page, chunksInFlight = inflight)))
       def store(table: String) = new PostgresDocumentStore[Counter](table, stores.mpjsons, new NoopDocumentStoreCache)
       val measured: Seq[ActorRef] = fresh.map { case (name, samples) =>
         runtime.start[Measured]("s" + name, 1, name) { build =>
@@ -258,7 +259,9 @@ object Sustained {
       val retiring = new Phase("retiring")
       @volatile var phase = normal
       val before = tables()
-      println(s"SUSTAINED minutes=$minutes rate=$rate keys=$keys queries=$queries fillfactor=$fillfactor rebuild=${rebuildAt.isDefined} readers=$readers cap=$cap page=$page")
+      println(s"SUSTAINED minutes=$minutes rate=$rate keys=$keys queries=$queries fillfactor=$fillfactor rebuild=${rebuildAt.isDefined} readers=$readers cap=$cap page=$page inflight=$inflight " +
+        s"serialFirst=${system.settings.config.getBoolean("reactivecqrs.rebuild.serial-first-page")} " +
+        s"ramp=${system.settings.config.getBoolean("reactivecqrs.rebuild.ramp-readers")}")
       val start = System.nanoTime()
       val transactions = sys.props.get("bench.transactionTrace").map { path =>
         val trace = new TransactionTrace(start)
