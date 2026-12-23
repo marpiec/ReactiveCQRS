@@ -1,5 +1,7 @@
 # Performance reports
 
+[PostgreSQL replay and command performance on 1.0.12](postgres-speed-1.0.12.md) covers state restoration, replay inserts, throughput and latency under live load.
+
 Each file here is the report of one run of the `bench` module, the end-to-end load driver of
 the implementation plan (§7). `baseline-M1.md` is the reference that later milestones are
 compared with; `baseline-M2.md` adds the delivery soak of M2; `baseline-M3.md` adds serial command mode and
@@ -15,6 +17,9 @@ the same scenarios at the M7 close, on JDK 25; `m6-on-jdk25.md` runs the M6 tag'
 and `rebuild-check-M7.md` and `rebuild-check-M6.md` repeat the pair to check the rebuild's difference (F184).
 
 ## Running it
+
+How queries fare during a rebuild was measured with tools that are no longer in the code, see
+[Query latency during rebuilds](query-latency-1.0.12.md).
 
 ```bash
 sbt "bench/run baseline-M5 soakAggregates=100000 scenarios=commands,contended,serial,rebuild,restore,soak,deliverySoak"

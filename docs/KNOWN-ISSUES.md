@@ -8,7 +8,8 @@ into milestones.
 Fixed for 1.0.11 (22/12/2026): F403 (the middle of a large outbox), F404 (a build's read that does not end) and F405 (a read
 model that has to be built again), and F406 (push updates lost at a switch), found on the way; each in the archive. The
 [review of 1.0.11](REVIEW-1.0.11.md) found F407 to F409 (a switch whose old build does not finish, renewals and the limit of
-subscriptions at a switch) and F410 (what a build says when its readers are stuck), fixed for 1.0.12. The
+subscriptions at a switch) and F410 (what a build says when its readers are stuck), fixed for 1.0.12.
+F411 (slow updates right after a rebuild) is fixed for 1.0.13. The
 [handoff](REACTIVE-CQRS-HANDOFF.md) has the measurements and what is left to test.
 
 The [1.0.9 improvement plan](IMPROVEMENT-PLAN.md) tracks the follow-up work. Fixed in 1.0.10 (not
@@ -148,7 +149,7 @@ behaviour.
 
 | ID | Decision |
 |---|---|
-| D100 | Full replacement compares JSONB in PostgreSQL on a cache miss. The row version still advances. In a projection transaction with at least eight distinct existing subscription keys, PostgreSQL advances the versions after the listeners in ordered, checked groups of at most 1,000 keys. A mismatch rolls back the transaction. Creates, repeated keys and nontransactional listeners keep individual advances. See [measurements](perf/projection-updates-1.0.9.md). |
+| D100 | Full replacement compares JSONB in PostgreSQL on a cache miss. The row version still advances. In a projection transaction with at least eight distinct existing subscription keys, PostgreSQL advances the versions after the listeners in ordered, checked groups of at most 1,000 keys. A mismatch rolls back the transaction. All-new transactional replay groups of at least eight distinct keys use [batched inserts](perf/postgres-speed-1.0.12.md). Live creates, mixed groups, repeated keys and nontransactional listeners keep individual advances. See [measurements](perf/projection-updates-1.0.9.md). |
 | D57 | Shadow rebuild: a new projection version builds into its own tables (`projection_<name>_v<N>`) under its own subscription identity (class + version), reading the event store; the old version keeps serving; when caught up it takes over, old tables are dropped; indexes are built before the switch; a failed rebuild leaves the old version untouched. Replaces clear-then-replay. **Refined in M4 (17/10/2026):** builds, not versions, own tables (`_v<N>`, then `_v<N>_b<build>` for a later build of the same version, as a context version bump or a repair rebuilds it) and subscriptions (`projection:<name><suffix>`, independent of the class); the switch waits while the new build has failed subscriptions; on one node, the active build keeps applying live events with the current code while a version is built (`ServeLive`, the default) or serves unchanged (`ServeStale`). |
 | D58 | Rebuild reads the store and delivers only to the projection being rebuilt (no bus, no other subscribers). **Refined in M4:** a projection with side effects is not managed, so it is never rebuilt; a managed projection's listeners see `rebuilding` until its build serves. |
 | D59 | **Superseded by D96.** Replay follows commit order (`events.id`) across types, grouping consecutive events of one aggregate; replay states live in a bounded cache restored from snapshot + tail when evicted; a duplicate's first event reuses the base's in-memory state when the base is exactly at `base_version`. |

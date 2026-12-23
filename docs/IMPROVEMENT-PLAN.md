@@ -56,7 +56,7 @@ Follow-up after `67def0c2` passed 499 core, 323 testdomain and 110 examples test
 | C3 · Every bus confirms an added build (F364) | The slot, the removals and the switch wait for it | C10 |
 | C4 · F363, F311, F313 | A refused sweep keeps the catch-up marker, blocks purge and is listed as `READ_MODEL_NEEDS_REBUILD` (F405) | Neula has to show the new state and code |
 | P1 · No read before a full replacement | 2 400 fewer reads per 2 400 commands (measured) | Large unchanged documents cost about the same as before |
-| P2 · Grouped subscription writes (D100) | About 2 400 statements became 41 to 64 at 4 000 commands/s (measured) | Inserts and groups under eight keys go one at a time |
+| P2 · Grouped subscription writes (D100) | About 2 400 statements became 41 to 64 at 4 000 commands/s (measured) | [All-new replay groups](perf/postgres-speed-1.0.12.md) also batch inserts. Live creates and groups under eight keys go one at a time |
 | C5 · F281 | `ServeUnchanged` goes only to an instance other than the one being built | — |
 | C6 · F283 | A build's failed reset is tried again and holds its switch; the active build's while the database failed, else the requester is refused | The reset is still one transaction (F217) |
 | C7 · F302 | History is only what lies below the first live version of an aggregate that was reset, or old events of an unmanaged projection | — |

@@ -1164,7 +1164,7 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
     runTogether(Seq(work))
   }
 
-  // D61, D100: keep sequential advancement for creates, repeated keys and nontransactional listeners.
+  // D61, D100: keep sequential advancement for live creates, repeated keys and nontransactional listeners.
   private def runTogether(works: Seq[Work]): Unit = {
     val from = System.nanoTime()
     commitTogether(works)
@@ -1175,8 +1175,10 @@ abstract class ProjectionActor(options: ProjectionActorOptions = ProjectionActor
 
   private def commitTogether(works: Seq[Work]): Unit = committing(subscriptionsState.localTx { session =>
     // At low arrival rates the plan and lock overhead of a VALUES join can exceed a few point updates.
-    if (works.size >= 8 && works.forall(w => !w.noTransaction && w.batch.applied != AggregateVersion.ZERO) &&
-      works.distinctBy(_.key).size == works.size) {
+    // A group's subscriptions either all exist, or are all new ones of a build.
+    def allStored = works.forall(_.batch.applied != AggregateVersion.ZERO)
+    def allBuilt = works.forall(w => w.batch.fromBuilder && w.batch.applied == AggregateVersion.ZERO)
+    if (works.size >= 8 && works.forall(!_.noTransaction) && (allStored || allBuilt) && works.distinctBy(_.key).size == works.size) {
       subscriptionsState.advanceGroup(subscriberName, works) { work =>
         asHistory(work.batch.fromBuilder)(work.apply(session))
         VersionChange(work.key.subscriptionType, work.key.aggregateId, work.batch.applied, work.batch.to)

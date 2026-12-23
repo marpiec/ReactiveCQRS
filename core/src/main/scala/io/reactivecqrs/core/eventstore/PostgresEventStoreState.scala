@@ -267,15 +267,18 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
           AggregateVersion(sql"""SELECT coalesce(max(version), 0) FROM events WHERE aggregate_id = ${aggregateId.asLong} AND event_time <= ${utc(instant)}"""
             .map(_.int(1)).single().getOrElse(0))
       }
+      // A single upper bound lets PostgreSQL use (aggregate_id, version). Inherited
+      // histories stop at their recorded base version, only our own uses the requested one.
       val query = version match {
         case Some(v) =>
           sql"""SELECT user_id, event_time, event_type_id, event_type_version, event, events.version, events.aggregate_id, events.metadata::text,
                 noop_events.id IS NOT NULL AND (events.aggregate_id != ? AND noop_events.from_version <= aggregates.base_version OR events.aggregate_id = ? AND noop_events.from_version <= ?) as noop, events.id,
                 octet_length(events.event), (SELECT squashed_version FROM aggregates own WHERE own.id = ? AND own.base_id = own.id)
              FROM events
-             JOIN aggregates ON events.aggregate_id = aggregates.base_id AND (events.aggregate_id != ? AND events.version <= aggregates.base_version OR events.aggregate_id = ? AND events.version <= ?)
+             JOIN aggregates ON events.aggregate_id = aggregates.base_id
+               AND events.version <= CASE WHEN aggregates.base_id = ? THEN ? ELSE aggregates.base_version END
              LEFT JOIN noop_events ON events.id = noop_events.id AND noop_events.from_version <= aggregates.base_version
-             WHERE aggregates.id = ? ORDER BY aggregates.base_order, version""".stripMargin.bind(aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong, aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong)
+             WHERE aggregates.id = ? ORDER BY aggregates.base_order, version""".stripMargin.bind(aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong, aggregateId.asLong, v.asInt, aggregateId.asLong)
         case None =>
           sql"""SELECT user_id, event_time, event_type_id, event_type_version, event, events.version, events.aggregate_id, events.metadata::text,
                 noop_events.id IS NOT NULL AND noop_events.from_version <= aggregates.base_version as noop, events.id,

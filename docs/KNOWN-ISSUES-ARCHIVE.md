@@ -8,6 +8,15 @@ lists them all. Each entry is as it was when it was closed. Severity and confide
 
 ### Managed projections in 1.0.10
 
+#### F411 — Right after a rebuild, a group of updates reads every subscription of the new build
+- **Medium, confirmed by its test** · **Fixed for 1.0.13** (23/12/2026, unreleased) · `PostgresSubscriptionsState.advanceGroup`
+- Grouped updates (D100) joined the changes with `subscriptions`. A new build has a new subscriber identity, which PostgreSQL's statistics
+  do not know until the next `ANALYZE`, so it expected one row and read all of the subscriber's for each group: on 20 000 subscriptions 37 ms instead
+  of 0.14 ms (measured on 23/12/2026 with `bench/subscription_plan.sql`). Queries of the read model waited behind those updates.
+- **Fix:** each change looks up its own row through the unique index (a lateral join), in the order of the keys as before.
+- **Test:** `PostgresSubscriptionsStateSpec`: that of F411 (seen red: 3 010 rows read for eight updates).
+- **Found:** the [measurements of query latency during rebuilds](perf/query-latency-1.0.12.md#grouped-version-update-investigation-and-fix).
+
 #### F407 — After a switch whose old build did not finish in time, a subscriber can end with an older state than it was shown
 - **High, confirmed by its tests** · **Fixed for 1.0.12** (22/12/2026, unreleased) · `SubscribableProjectionActor`
 - Continues F406. At `handoverWithin`, or with 10 000 updates waiting, the new build sent the old one `StopPushing` and pushed at

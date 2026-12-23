@@ -71,7 +71,10 @@ object ProjectionRebuilds {
         DB.readOnly { implicit session =>
           val rows = SQL("SELECT count(*) FROM projection_" + name + "_v1 WHERE (document->>'value')::int = 19")
             .map(_.int(1)).single().get
-          require(rows == 1000 && inserts.sum() == 2000 && updates.sum() == 0, s"rows=$rows inserts=$inserts updates=$updates")
+          val versions = sql"""SELECT count(*) FROM subscriptions WHERE aggregate_version = 20
+                                AND aggregate_id BETWEEN 4000000001 AND 4000001000""".map(_.int(1)).single().get
+          require(rows == 1000 && versions == (iteration + 1) * 1000 && inserts.sum() == (if (state) 1001 else 1020) && updates.sum() == 0,
+            s"rows=$rows versions=$versions inserts=$inserts updates=$updates")
         }
         println(s"REBUILD state=$state iteration=$iteration warmup=${iteration < 5} ms=$ms inserts=$inserts updates=$updates")
       }
