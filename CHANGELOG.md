@@ -4,6 +4,12 @@ Notable changes of ReactiveCQRS, newest first. Dates are DD/MM/YYYY.
 
 ## Unreleased
 
+- **Fixed: slow updates of a read model right after its rebuild** (F411). Until PostgreSQL's statistics knew the new build, a
+  group of updates could read every subscription of it, and queries of the read model waited behind them. Each update now
+  looks up its own rows.
+- **Faster rebuilds.** A build inserts its new subscriptions in groups instead of one by one, and a state is read up to its
+  version with a condition the index `(aggregate_id, version)` serves. Rebuilds of 1 000 aggregates took about a fifth to a
+  quarter less time ([measurements](docs/perf/postgres-speed-1.0.12.md)).
 - **Fixed: a push subscriber could miss an update at the switch to a rebuilt read model** (F406, chapters 11 and 21). The
   replaced build now hands its subscriptions over first, finishes what the event buses sent it and pushes it; what the new
   one has for them meanwhile follows. An update may come twice around a switch, the newest last. The replaced build has

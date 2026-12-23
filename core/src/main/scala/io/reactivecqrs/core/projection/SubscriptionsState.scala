@@ -446,7 +446,7 @@ class PostgresSubscriptionsState(typesNamesState: TypesNamesState, eventsLogger:
       } else changes.grouped(1000).foreach { group =>
         val values = List.fill(group.size)("(?::smallint, ?::bigint, ?::int, ?::int)").mkString(",")
         val params = group.flatMap(c => Seq[Any](c.kind.id, c.id.asLong, c.from.asInt, c.to.asInt))
-        // A new subscriber may be absent from PostgreSQL statistics. A plain join can then
+        // F411: a new subscriber may be absent from PostgreSQL statistics. A plain join can then
         // scan all its subscriptions once per group. Drive locking lookups from sorted keys
         // so each parameterized scan can use the full unique index even before ANALYZE.
         val updated = SQL(s"""WITH changes(kind, agg, expected, next_version) AS (VALUES $values),

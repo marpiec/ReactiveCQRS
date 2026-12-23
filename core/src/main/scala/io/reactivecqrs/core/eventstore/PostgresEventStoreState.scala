@@ -177,22 +177,6 @@ class PostgresEventStoreState(mpjsons: MPJsons, typesNamesState: TypesNamesState
   private def persistPlain[AGGREGATE_ROOT](aggregateId: AggregateId, newEvents: NewEvents[AGGREGATE_ROOT], events: Seq[Event[AGGREGATE_ROOT]],
                                            expectedVersion: AggregateVersion, metadata: Option[String])(implicit session: DBSession): (AggregateVersion, Seq[Int]) = {
     val serialized = events.zipWithIndex.map { case (event, i) => serializedChecked(aggregateId, event, expectedVersion.incrementBy(i), adds = true) }
-    // The usual single-event command needs no JDBC array allocation or text array escaping.
-    // Keep the same procedure (including its concurrency checks and atomic outbox insert).
-    if (events.size == 1) {
-      val event = events.head
-      val space = event match {
-        case first: FirstEvent[_] => first.spaceId.asLong
-        case _ => -1L
-      }
-      val eventType = typesNamesState.typeIdByClassName(event.getClass.getName)
-      val aggregateType = typesNamesState.typeIdByClassName(aggregateTypeName(event))
-      val version = sql"""SELECT add_events(${newEvents.userId.asLong}, ARRAY[$space]::bigint[], ${aggregateId.asLong},
-           |  ${expectedVersion.asInt}, $aggregateType, ARRAY[$eventType]::smallint[], ${utc(newEvents.timestamp)},
-           |  ARRAY[${serialized.head}]::text[], $metadata::jsonb, ${newEvents.expectedGeneration.getOrElse(-1)})"""
-        .stripMargin.map(_.int(1)).single().get
-      return (AggregateVersion(version), Seq(PostgresEventStoreState.utf8Length(serialized.head)))
-    }
     val spaceIds = events.map {
       case first: FirstEvent[_] => Long.box(first.spaceId.asLong)
       case _ => Long.box(-1L)

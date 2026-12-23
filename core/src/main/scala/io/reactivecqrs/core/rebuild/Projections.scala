@@ -1036,13 +1036,7 @@ class ProjectionSupervisor(spec: ProjectionSpec, create: ProjectionBuild => Proj
     }
     case request: RequestRepublish => builder.foreach(_.forward(request)) // from the build in progress, before its builder runs
     case Terminated(ref) => terminated(ref)
-    case message => serving.foreach { instance =>
-      message match {
-        case trace: io.reactivecqrs.core.projection.LocalQueryTrace => trace.forwardedAt = System.nanoTime()
-        case _ =>
-      }
-      instance.ref.forward(message)
-    }
+    case message => serving.foreach(_.ref.forward(message))
   }
 
   // F152: an instance's record keeps the position its build started from; the builder saves its progress in the registry.

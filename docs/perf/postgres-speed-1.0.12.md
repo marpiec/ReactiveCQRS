@@ -2,11 +2,28 @@
 
 The largest improvement was in version-bounded state restoration. A 1,000-counter state rebuild went from 745 to 223.5 ms. At 5,000 counters with four readers the gain was smaller, 946 to 708 ms. The measurements do not support a 10× overall speedup.
 
+## Review of 23/12/2026
+
+The changes were measured again on the developer's computer (Windows, JDK 25, PostgreSQL 18, other programs running), 1.0.12 against `6f6f489c`:
+
+| Measure | 1.0.12 | `6f6f489c` |
+|---|---:|---:|
+| Rebuild from state, statistics up to date, two runs, ms | 335.5 / 323 | 276 / 243 |
+| Rebuild from state, without `ANALYZE`, two runs, ms | 347 / 654.5 | 270 / 249 |
+| Rebuild from events, statistics up to date, two runs, ms | 344.5 / 291 | 241 / 240 |
+| Rebuild from events, without `ANALYZE`, two runs, ms | 343.5 / 311.5 | 270 / 231 |
+| Commands/s with two projections, four runs | 7,590 / 7,185 / 7,510 / 7,506 | 7,840 / 7,498 / 6,474 / 5,787 |
+
+- **Expect about a fifth to a quarter, not a factor of three.** The large gain below appears where PostgreSQL has no good statistics of a freshly filled store. With them, the old query found its events through an index too.
+- **The scalar binding for single events was removed.** It showed no gain here, and it was a second path through the write of every command. The last command runs were noisy, so they show no slowdown either.
+- **The tools were removed** from the code: the query and transaction traces, their scripts and the `serial-first-page` and `ramp-readers` settings. Check out `6f6f489c` to reproduce the runs that use them.
+
 ## Changes retained
 
 - [PostgresEventStoreState](../../core/src/main/scala/io/reactivecqrs/core/eventstore/PostgresEventStoreState.scala) uses one upper bound on the event version. The requested version applies to the aggregate itself. Each inherited history still ends at its recorded base version. This gives PostgreSQL an indexable range instead of two OR branches.
 - [ProjectionActor](../../core/src/main/scala/io/reactivecqrs/core/projection/ProjectionActor.scala) groups creation of at least eight distinct transactional subscription keys when all are new and from replay. [PostgresSubscriptionsState](../../core/src/main/scala/io/reactivecqrs/core/projection/SubscriptionsState.scala) inserts at most 1,000 at once after listener work in the same transaction. A conflict aborts the transaction. Existing grouped updates are unchanged. Mixed groups, live creates, repeated keys and nontransactional listeners retain individual advancement. Custom stores inherit sequential advancement.
-- Plain single-event commands bind scalar parameters inside SQL arrays. The existing add_events procedure still handles expected version, generation, metadata and the transactional outbox. Multi-event commands keep JDBC arrays. No schema or durability setting changed.
+
+Tried and not kept: binding scalar parameters for commands with a single event (see [the review](#review-of-23122026)). No schema or durability setting changed.
 
 ## Experiments
 
@@ -57,7 +74,7 @@ Rebuilds finished sooner in every pair. Query latency was mixed. The [earlier re
 
 ## Reproduction and tests
 
-Use the [local database setup](README.md) and run each main class separately with the exported bench classpath. Repeat for each revision. For the original insert-count assertion use the original ProjectionRebuilds source. Use distinct report names and trace paths.
+Use the [local database setup](README.md) and run each main class separately with the exported bench classpath. Repeat for each revision; the last two commands and the serial variant need `6f6f489c`. For the original insert-count assertion use the original ProjectionRebuilds source. Use distinct report names and trace paths.
 
 ```powershell
 java -Xmx512m -cp $cp io.reactivecqrs.bench.ProjectionRebuilds events

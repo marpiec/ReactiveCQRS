@@ -1,5 +1,10 @@
 # Query latency during rebuilds on ReactiveCQRS 1.0.12
 
+> **What came of it (23/12/2026).** The [grouped update](#grouped-version-update-investigation-and-fix) is fixed (F411). The rest was an experiment and is not in the
+> code: the traces and their scripts, and the settings `reactivecqrs.rebuild.serial-first-page` and `reactivecqrs.rebuild.ramp-readers`.
+> To favour queries over the speed of a rebuild, set `BuilderSettings(restoreThreads = 1)`: in the runs below it gave a build p99 of 3.92 and 4.32 ms, near the best
+> of the removed settings, with builds of about 10 seconds instead of 6 to 8. To repeat the measurements, check out `6f6f489c`.
+
 See the [grouped update fix](#grouped-version-update-investigation-and-fix), [replay startup results](#query-latency-during-replay) and [reader ramp and replay overlap](#reader-ramp-and-replay-overlap).
 
 ## Experiment
@@ -77,14 +82,14 @@ Mailbox or own flush dominated every post tail request. Mean routing stayed unde
 
 ### Fourth-target writes and reader count
 
-M (control), N (four restore readers) and O (two) repeated the two-minute workload in that order with [transaction recording](../../bench/src/main/scala/io/reactivecqrs/bench/TransactionTrace.scala) enabled. All passed. Recording retains samples on heap, so compare within this series. M is reused with each build's own boundaries. Query p99 and transaction p99 are in ms. The transaction columns cover fourth-target live work in the post window.
+M (control), N (four restore readers) and O (two) repeated the two-minute workload in that order with transaction recording enabled. All passed. Recording retains samples on heap, so compare within this series. M is reused with each build's own boundaries. Query p99 and transaction p99 are in ms. The transaction columns cover fourth-target live work in the post window.
 
 | Pair | Build seconds | Build query p99 | Post query p99 | Post transaction p99 | Mean batches per transaction | p99 batches |
 |---|---:|---|---|---|---|---|
 | M → N | 9.7 | 2.95 → 5.34 | 2.67 → 182.07 | 1.03 → 96.81 | 1.09 → 4.61 | 2 → 40 |
 | M → O | 10.3 | 2.92 → 5.22 | 2.56 → 145.81 | 0.96 → 103.22 | 1.08 → 7.11 | 2 → 41 |
 
-[ProjectionActor.runTogether](../../core/src/main/scala/io/reactivecqrs/core/projection/ProjectionActor.scala) emits duration and batch count consecutively on the same thread after successful grouped work. Duration includes the transaction wrapper. It excludes failed attempts and does not isolate listener SQL. The [summary](../../bench/transaction_trace.py) bins completions by elapsed time from load start, using the first build query, first post query and 1,001st post query as boundaries. The projection name can span both generations. Batch counts do not measure event versions.
+[ProjectionActor.runTogether](../../core/src/main/scala/io/reactivecqrs/core/projection/ProjectionActor.scala) emits duration and batch count consecutively on the same thread after successful grouped work. Duration includes the transaction wrapper. It excludes failed attempts and does not isolate listener SQL. The summary bins completions by elapsed time from load start, using the first build query, first post query and 1,001st post query as boundaries. The projection name can span both generations. Batch counts do not measure event versions.
 
 In N and O, respectively, 294 of 2,140 and 325 of 1,384 live post transactions on the fourth target carried at least eight batches. **All 48 and 44 transactions over 50 ms were in that group.** Single-batch p99 was 0.66 and 0.72 ms. The other event listener's overall post transaction p99 stayed at 0.95 and 1.13 ms. Eight is where the grouped version update becomes eligible subject to other conditions. A backlog can itself increase group size, so this association cannot identify the responsible SQL path.
 
@@ -129,14 +134,14 @@ After the fix, PostgresSubscriptionsStateSpec, ProjectionGroupsSpec and Projecti
 
 Run `psql -X -v ON_ERROR_STOP=1 -f bench/subscription_plan.sql` against the benchmark database. The fixture rolls back both plans. Use the G–O launcher below with transaction tracing enabled on every run, four readers, the durations above and `"cap=$cap"` from the table. Use IDs p1 through z1 and v0 (control at cap 100). To reproduce the original series use the pre-fix grouped SQL shown in the fixture. Recompile between variants.
 
-Run `py -B bench/write_profile.py target/query-y1.csv target/tx-y1.csv` for each complete window. The [profile](../../bench/write_profile.py) validates fourth-target live intervals, groups by exact batch size and path, and compares the ten seconds preceding the first observed post query with the next 1,000 queries. Completion time selects transactions. Both generations can contribute. Setup includes connection checkout and transaction entry. The document modify callback divides read from write, including application overhead. Advance is time inside the transaction outside listener callbacks, including version bookkeeping. Finish includes commit and callbacks. Due counts pending keys plus staged batches at transaction start, excluding messages still waiting in the mailbox. These are elapsed intervals, not server-side SQL timings.
+Run `py -B bench/write_profile.py target/query-y1.csv target/tx-y1.csv` for each complete window. The profile validates fourth-target live intervals, groups by exact batch size and path, and compares the ten seconds preceding the first observed post query with the next 1,000 queries. Completion time selects transactions. Both generations can contribute. Setup includes connection checkout and transaction entry. The document modify callback divides read from write, including application overhead. Advance is time inside the transaction outside listener callbacks, including version bookkeeping. Finish includes commit and callbacks. Due counts pending keys plus staged batches at transaction start, excluding messages still waiting in the mailbox. These are elapsed intervals, not server-side SQL timings.
 
 
 ## Query latency during replay
 
-**For latency-sensitive rebuilds, try `reactivecqrs.rebuild.serial-first-page = true` in the host's application.conf.** This opt-in [builder setting](../../core/src/main/scala/io/reactivecqrs/core/rebuild/ProjectionBuilder.scala) allows one outstanding aggregate read at a time for the first nonempty bulk page. The usual parallel submission window resumes on the next page, including after a byte-limited page. The executor, replay order, commit behavior and query visibility barrier stay unchanged. A retry before progress keeps the limit. The setting is per actor system and also applies when resuming a bulk pass.
+**The experiment: `reactivecqrs.rebuild.serial-first-page = true` in the host's application.conf (removed since).** This opt-in [builder setting](../../core/src/main/scala/io/reactivecqrs/core/rebuild/ProjectionBuilder.scala) allows one outstanding aggregate read at a time for the first nonempty bulk page. The usual parallel submission window resumes on the next page, including after a byte-limited page. The executor, replay order, commit behavior and query visibility barrier stay unchanged. A retry before progress keeps the limit. The setting is per actor system and also applies when resuming a bulk pass.
 
-Leave the [default](../../core/src/main/resources/reference.conf) off when rebuild speed matters more or early histories can be very slow. A slow first-page history will hold up the next read. A build fitting in one page loses all within-page parallelism. The setting does not bound the time a live query waits.
+The default was off, for when rebuild speed matters more or early histories can be very slow. A slow first-page history will hold up the next read. A build fitting in one page loses all within-page parallelism. The setting does not bound the time a live query waits.
 
 ### Why test the first page?
 
@@ -175,7 +180,7 @@ All 26 ProjectionBuilderSpec tests passed with the default. The multithreaded or
 
 ## Reader ramp and replay overlap
 
-**For this workload, use the existing serial first page with one chunk in flight when query latency takes priority.** Set `reactivecqrs.rebuild.serial-first-page = true` in application.conf and `BuilderSettings(chunksInFlight = 1)` on the builder, retaining four readers and a page size of 1,000. The default remains parallel startup and two chunks. With one chunk the builder waits for application of the preceding chunk before reading the next page. This costs some overlap between reads and writes.
+**For this workload the serial first page with one chunk in flight gave the lowest query latency.** It took `reactivecqrs.rebuild.serial-first-page = true` in application.conf and `BuilderSettings(chunksInFlight = 1)` on the builder, retaining four readers and a page size of 1,000. The default remains parallel startup and two chunks. With one chunk the builder waits for application of the preceding chunk before reading the next page. This costs some overlap between reads and writes.
 
 The median of the three build-window p99s fell from 7.30 to 4.10 ms (44%). Median rebuild time rose from 8.3 to 9.8 seconds (18%). There were 3 queries above 10 ms in 2,913 build queries versus 29 in 2,477 at defaults. Using just the first 600 scheduled build queries in every run also favored this combination, with median p99 of 4.02 versus 9.33 ms. The post-activation median p99 over the next 1,000 queries was 2.58 versus 1.72 ms. No fourth-target query exceeded 50 ms after activation in any of these runs.
 
@@ -200,7 +205,7 @@ Both controls and all 16 rebuilds passed final counters, zero failures and 0 ms 
 
 Use the preceding two-minute setup with both traces, JDK 25, 512 MiB heap, 20,000 keys, 1,000 commands/s, 100 queries/s, four targets, cap 100, offset 12 and a fresh schema and JVM per run. Use the G–O launcher below, taking the flag from `$id[-1]`. Pass `page=1000 readers=4 inflight=2` or `inflight=1` for names containing Solo. Set the JVM properties `-Dreactivecqrs.rebuild.serial-first-page=true` only for stage and `-Dreactivecqrs.rebuild.ramp-readers=true` only for ramp. Set both false for plain and ref, and the unused property false in each variant.
 
-Run refD0, plainD1, stageD1, rampD1, stageSoloD1, rampSoloD1, plainSoloD1. Reverse that list for E, replacing D with E. Finish with stageSoloF1, plainF1, rampSoloF1, stageF1. Use [replay_windows.py](../../bench/replay_windows.py) with the rebuild CSVs and [query_trace.py](../../bench/query_trace.py) with the corresponding control and each rebuild. Peak start is zero-based within the build, with a dash when no query exceeds 10 ms.
+Run refD0, plainD1, stageD1, rampD1, stageSoloD1, rampSoloD1, plainSoloD1. Reverse that list for E, replacing D with E. Finish with stageSoloF1, plainF1, rampSoloF1, stageF1. Use replay_windows.py with the rebuild CSVs and query_trace.py with the corresponding control and each rebuild. Peak start is zero-based within the build, with a dash when no query exceeds 10 ms.
 
 ## Reading the trace
 
@@ -221,7 +226,7 @@ The trace is local to one JVM. Each sampled request uses a fresh message with a 
 
 The follow-up records overlap with earlier turns of the same projection in a bounded ring. `priorQueries` includes those queries' own flushes. `priorFlushes` covers explicit `FlushGroup` messages. `priorOther` includes deliveries, control messages and any writes triggered inside those handlers. The balance is time outside recorded turns, including scheduling, actor infrastructure and overwritten samples. All are elapsed times. A handler can be blocked on a database operation or paused by the JVM. These fields subdivide mailbox time and must not be added to total latency.
 
-The [analysis script](../../bench/query_trace.py) validates stage sums, target order and sample counts. It reports nearest-rank percentiles and averages the component durations of the same slowest 1% of queries, rounded up to whole requests. Component percentiles cannot be added to reconstruct end-to-end p99.
+The analysis script validates stage sums, target order and sample counts. It reports nearest-rank percentiles and averages the component durations of the same slowest 1% of queries, rounded up to whole requests. Component percentiles cannot be added to reconstruct end-to-end p99.
 
 ## Reproduce
 

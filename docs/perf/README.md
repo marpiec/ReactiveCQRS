@@ -18,7 +18,7 @@ and `rebuild-check-M7.md` and `rebuild-check-M6.md` repeat the pair to check the
 
 ## Running it
 
-For matched control and rebuild runs with per-query timestamps, see
+How queries fare during a rebuild was measured with tools that are no longer in the code, see
 [Query latency during rebuilds](query-latency-1.0.12.md).
 
 ```bash

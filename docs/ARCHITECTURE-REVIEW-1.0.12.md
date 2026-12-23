@@ -6,7 +6,7 @@ Reviewed `969bb16b` (1.0.12). This is a source review. No new benchmarks, produc
 
 ## What the measurements establish
 
-The [1.0.10 handoff](HANDOFF-2026-12-22.md#L41) recorded two five-minute post-import runs at 1,000 commands/s and 100 queries/s with four projections. Warm projection p95 was 7.39–9.42 ms. During rebuild, query p99 for the projection being rebuilt was 123.27 and 433.60 ms, compared with 19.51 and 32.99 ms for commands. Warmup also showed a query spike. The retirement samples were too small for a useful p99.
+The [1.0.10 handoff](HANDOFF-2026-12-22.md#verification-and-post-import-results) recorded two five-minute post-import runs at 1,000 commands/s and 100 queries/s with four projections. Warm projection p95 was 7.39–9.42 ms. During rebuild, query p99 for the projection being rebuilt was 123.27 and 433.60 ms, compared with 19.51 and 32.99 ms for commands. Warmup also showed a query spike. The retirement samples were too small for a useful p99.
 
 These are different metrics and phases. They justify investigating query tails first. They cannot attribute the delay to a specific actor, establish a rebuild regression, or serve as current 1.0.12 measurements. Repeat on this revision with a no-rebuild control and quiet database.
 

@@ -24,15 +24,6 @@ import io.reactivecqrs.core.util.Errors
 /** The builder's messages and settings: it builds a managed projection from the event store (D57, chapter 10). */
 object ProjectionBuilder {
 
-  // Limit outstanding tasks only during startup. Once all readers are available,
-  // keep the normal lookahead so a slow history does not starve other readers.
-  private[rebuild] final class ReadWindow(readers: Int, serialFirst: Boolean, ramp: Boolean) {
-    private var limit = if (serialFirst || ramp) 1 else readers
-    def size: Int = if (limit < readers || readers == 1) limit else readers * 8
-    def completedPage(count: Int): Unit = if (count > 0 && limit < readers)
-      limit = if (ramp) math.min(readers, limit * 2) else readers
-  }
-
   /** What a build delivers: the projection's subscriptions, one per aggregate type and listener kind (D58), in the order
     * of the projection's listeners. D96: a build delivers the types in that order, each whole before the next. */
   case class BuildPlan(subscriptions: Seq[(AggregateType, SubscriptionType)]) {
@@ -200,9 +191,6 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
 
   // D96: the threads the bulk pass reads its aggregates on, when more than one.
   private val readers = math.max(1, settings.restoreThreads)
-  private val readWindow = new ReadWindow(readers,
-    context.system.settings.config.getBoolean("reactivecqrs.rebuild.serial-first-page"),
-    context.system.settings.config.getBoolean("reactivecqrs.rebuild.ramp-readers"))
   private val restorers = new ThreadPoolExecutor(readers, readers, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue[Runnable]())
   // F410: the reads that have a thread now, those given up among them, and since when.
   private val underWay = new ConcurrentHashMap[Callable[_], (StoredAggregate, Long)]()
@@ -461,7 +449,6 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
     work ++= long
     chunked(items, reached).foreach { case (chunk, at) => ready.enqueue(chunk -> Reached(typeIndex, at)) }
     position = reached
-    if (phase == Bulk) readWindow.completedPage(count)
     if (phase == Bulk && lastPage && typeIndex + 1 < plan.types.size) {
       typeIndex += 1
       position = 0L
@@ -540,9 +527,7 @@ class ProjectionBuilder(target: ActorRef, subscriberName: String, plan: BuildPla
     val pending = mutable.Queue.empty[(StoredAggregate, ReadTask, Future[Result])]
     val remaining = aggregates.iterator
     // Keep fast readers busy behind a slow prefix without submitting a future for every listed id.
-    // Bound submissions rather than changing the executor. A failed page retries with
-    // the same limit. A byte-limited page counts as soon as it makes progress.
-    val window = readWindow.size
+    val window = if (readers == 1) 1 else readers * 8
     var accepted = 0L
     try {
       var more = true

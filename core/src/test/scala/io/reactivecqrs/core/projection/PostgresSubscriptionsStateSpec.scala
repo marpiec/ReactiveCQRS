@@ -88,6 +88,32 @@ class PostgresSubscriptionsStateSpec extends AnyFeatureSpec with GivenWhenThen w
       }
     }
 
+    Scenario("a group of a subscriber the statistics do not know yet reads its own rows only (F411)") {
+      val state = newState()
+      val kind = SubscriptionType.EVENTS
+      val ids = Vector.fill(3000)(newAggregateId())
+      def fill(subscriber: String): Unit = state.localTx { implicit session =>
+        state.advanceGroup(subscriber, ids)(id => VersionChange(kind, id, AggregateVersion.ZERO, AggregateVersion(1)))
+      }
+      Given("statistics from before a build with a new subscriber identity")
+      (1 to 4).foreach(n => fill(projection + "Before" + n))
+      DB.autoCommit { implicit session => sql"ANALYZE subscriptions".execute() }
+      fill(projection + "New")
+
+      When("eight of its subscriptions move together")
+      val read = state.localTx { implicit session =>
+        def rowsRead() = sql"SELECT coalesce(seq_tup_read, 0) + coalesce(idx_tup_fetch, 0) FROM pg_stat_xact_user_tables WHERE relid = 'subscriptions'::regclass"
+          .map(_.long(1)).single().get
+        val before = rowsRead()
+        state.advanceGroup(projection + "New", ids.take(8))(id => VersionChange(kind, id, AggregateVersion(1), AggregateVersion(2)))
+        rowsRead() - before
+      }
+
+      Then("only their rows are read, not every one of the subscriber")
+      read must be <= 100L
+      newState().lastVersions(projection + "New", kind, ids.take(9)).values.map(_.asInt).toSeq.sorted mustBe (1 +: Seq.fill(8)(2))
+    }
+
     Scenario("a grouped move is visible to the next move in the transaction and to the cache only after commit") {
       val state = newState()
       val id = newAggregateId()

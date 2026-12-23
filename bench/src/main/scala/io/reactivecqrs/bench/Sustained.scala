@@ -6,7 +6,7 @@ import io.reactivecqrs.core.commandhandler.AggregateCommandBusActor
 import io.reactivecqrs.core.delivery.OutboxPollerActor
 import io.reactivecqrs.core.documentstore.{Document, NoopDocumentStoreCache, PostgresDocumentStore}
 import io.reactivecqrs.core.eventbus.EventsBusActor
-import io.reactivecqrs.core.projection.{LocalWriteTrace, ProjectionActorOptions, PostgresSubscriptionsState, ProjectionActor}
+import io.reactivecqrs.core.projection.{PostgresSubscriptionsState, ProjectionActor}
 import io.reactivecqrs.core.rebuild.ProjectionSupervisor.{Builds, GetBuilds, RebuildProjection, RebuildStarted}
 import io.reactivecqrs.core.rebuild.{Projections, ProjectionsSettings}
 import io.reactivecqrs.core.uid.UidGeneratorActor
@@ -38,65 +38,12 @@ object Sustained {
 
   private class Fresh { @volatile var samples = new Latencies }
 
-  private case class GetCounter(id: AggregateId) extends io.reactivecqrs.core.projection.LocalQueryTrace {
-    var started, acquired, read, replying = 0L
-    var earlierQueries, earlierFlushes, earlierOther = 0L
-
-    def lookup(store: PostgresDocumentStore[Counter]): Option[Document[Counter]] = {
-      started = System.nanoTime()
-      // Same read-only boundary as PostgresDocumentStore.inSession on a cache miss.
-      val result = DB.readOnly { implicit session =>
-        acquired = System.nanoTime()
-        val doc = store.getDocument(id.asLong)
-        read = System.nanoTime()
-        doc
-      }
-      replying = System.nanoTime()
-      result
-    }
-  }
-
-  // Attribute the mailbox interval to earlier actor turns without logging every delivery.
-  // Elapsed handler time includes blocking I/O and pauses. The residual is an upper
-  // bound on scheduling time, including time outside receive and any overwritten turns.
-  private abstract class TimedProjection(options: ProjectionActorOptions = ProjectionActorOptions.DEFAULT) extends ProjectionActor(options) {
-    override def receive: Receive = {
-      val base = super.receive
-      if (!sys.props.contains("bench.queryTrace")) base else new Receive {
-        private val size = 8192
-        private val starts, ends = new Array[Long](size)
-        private val kinds = new Array[Class[_]](size)
-        private var next = 0
-        override def isDefinedAt(message: Any): Boolean = base.isDefinedAt(message)
-        override def apply(message: Any): Unit = {
-          val from = System.nanoTime()
-          message match {
-            case q: GetCounter =>
-              var i = (next + size - 1) % size
-              while (ends(i) > q.forwardedAt && kinds(i) != null && i != next) {
-                val elapsed = ends(i) - math.max(starts(i), q.forwardedAt)
-                if (kinds(i) == classOf[GetCounter]) q.earlierQueries += elapsed
-                else if (kinds(i).getName.endsWith("$FlushGroup$")) q.earlierFlushes += elapsed
-                else q.earlierOther += elapsed
-                i = (i + size - 1) % size
-              }
-            case _ =>
-          }
-          try base(message) finally {
-            starts(next) = from
-            ends(next) = System.nanoTime()
-            kinds(next) = message.getClass
-            next = (next + 1) % size
-          }
-        }
-      }
-    }
-  }
+  case class GetCounter(id: AggregateId)
 
   private abstract class Measured(name: String, val subscriptionsState: PostgresSubscriptionsState, store: PostgresDocumentStore[Counter],
-                                  keyOf: AggregateId => Int, sent: Sent, fresh: Fresh) extends TimedProjection {
+                                  keyOf: AggregateId => Int, sent: Sent, fresh: Fresh) extends ProjectionActor {
     override protected val projectionName: String = name
-    override protected def receiveQuery: Receive = { case q: GetCounter => sender() ! q.lookup(store) }
+    override protected def receiveQuery: Receive = { case GetCounter(id) => sender() ! store.getDocument(id.asLong) }
     private val last = scala.collection.mutable.Map.empty[AggregateId, Long]
 
     protected def applied(id: AggregateId, value: Long): Unit = afterCommit {
@@ -133,27 +80,11 @@ object Sustained {
   }
 
   /** Rebuilt in the middle. One quarter of the queries can probe its serving instance. */
-  private class Rebuilt(name: String, val subscriptionsState: PostgresSubscriptionsState, store: PostgresDocumentStore[Counter], cap: Int)
-      extends TimedProjection(ProjectionActorOptions.DEFAULT.copy(maxBatchesPerTransaction = cap)) {
-    private val tracing = sys.props.contains("bench.transactionTrace")
-    private var current: LocalWriteTrace = _
-    override private[reactivecqrs] def newWriteTrace(): LocalWriteTrace = {
-      if (tracing) current = TransactionTrace.begin()
-      current
-    }
+  private class Rebuilt(name: String, val subscriptionsState: PostgresSubscriptionsState, store: PostgresDocumentStore[Counter]) extends ProjectionActor {
     override protected val projectionName: String = name
-    override protected def receiveQuery: Receive = { case q: GetCounter => sender() ! q.lookup(store) }
+    override protected def receiveQuery: Receive = { case GetCounter(id) => sender() ! store.getDocument(id.asLong) }
     protected val listeners = List(EventsListener[Counter] { (id, events) => implicit session =>
-      val start = if (current == null) 0L else System.nanoTime()
-      var modified = start
-      store.updateDocument(0, id.asLong, d => {
-        if (current != null) modified = System.nanoTime()
-        Document(Counter(d.map(_.document.value).getOrElse(0L) + events.size))
-      })
-      if (current != null) {
-        current.read += modified - start
-        current.write += System.nanoTime() - modified
-      }
+      store.updateDocument(0, id.asLong, d => Document(Counter(d.map(_.document.value).getOrElse(0L) + events.size)))
     })
   }
 
@@ -174,7 +105,7 @@ object Sustained {
   def main(args: Array[String]): Unit = {
     java.util.Locale.setDefault(java.util.Locale.ROOT)
     val named = args.map(_.split('=')).collect { case Array(k, v) => k -> v.toInt }.toMap
-    val unknown = named.keySet -- Set("minutes", "rate", "keys", "queries", "fillfactor", "rebuild", "probe", "offset", "readers", "cap", "page", "inflight")
+    val unknown = named.keySet -- Set("minutes", "rate", "keys", "queries", "fillfactor", "rebuild", "probe")
     require(unknown.isEmpty, "Unknown: " + unknown.mkString(", "))
     val minutes = named.getOrElse("minutes", 10)
     val rate = named.getOrElse("rate", 1000)
@@ -183,17 +114,7 @@ object Sustained {
     require(minutes > 0 && keys > 0 && rate > 0 && queries >= 0 && queries <= rate)
     val fillfactor = named.getOrElse("fillfactor", 0)
     val rebuildAt = if (named.getOrElse("rebuild", 1) == 1) Some(minutes / 2) else None
-    val offset = named.getOrElse("offset", 0)
-    require(offset >= 0 && offset < 60)
 
-    val defaults = io.reactivecqrs.core.rebuild.ProjectionBuilder.BuilderSettings()
-    val readers = named.getOrElse("readers", defaults.restoreThreads)
-    val page = named.getOrElse("page", defaults.pageSize)
-    val inflight = named.getOrElse("inflight", defaults.chunksInFlight)
-    require(page > 0 && inflight > 0)
-    val cap = named.getOrElse("cap", ProjectionActorOptions.DEFAULT.maxBatchesPerTransaction)
-    require(cap > 0)
-    require(readers > 0)
     BenchDatabase.init()
     val system = ActorSystem("sustained")
     try {
@@ -206,8 +127,7 @@ object Sustained {
       val sent = new Sent(keys)
       val fresh = Seq("state", "events", "view").map(_ -> new Fresh)
       val context = new CounterContext
-      val runtime = new Projections(system, ProjectionsSettings(stores.eventStore, subs, stores.registry, Seq(context),
-        builder = defaults.copy(restoreThreads = readers, pageSize = page, chunksInFlight = inflight)))
+      val runtime = new Projections(system, ProjectionsSettings(stores.eventStore, subs, stores.registry, Seq(context)))
       def store(table: String) = new PostgresDocumentStore[Counter](table, stores.mpjsons, new NoopDocumentStoreCache)
       val measured: Seq[ActorRef] = fresh.map { case (name, samples) =>
         runtime.start[Measured]("s" + name, 1, name) { build =>
@@ -219,7 +139,7 @@ object Sustained {
           }
         }
       }
-      val rebuilt = runtime.start[Rebuilt]("srebuilt", 1, "rebuilt")(build => new Rebuilt("srebuilt", subs, store(build.documentStore("srebuilt")), cap))
+      val rebuilt = runtime.start[Rebuilt]("srebuilt", 1, "rebuilt")(build => new Rebuilt("srebuilt", subs, store(build.documentStore("srebuilt"))))
       val bus = system.actorOf(Props(new EventsBusActor()))
       val uids = system.actorOf(Props(new UidGeneratorActor(stores.aggregatesUids, stores.commandsUids, stores.sagasUids)))
       val commands = system.actorOf(AggregateCommandBusActor(context, uids, stores.eventStore, stores.commandResponseState, bus))
@@ -259,20 +179,12 @@ object Sustained {
       val retiring = new Phase("retiring")
       @volatile var phase = normal
       val before = tables()
-      println(s"SUSTAINED minutes=$minutes rate=$rate keys=$keys queries=$queries fillfactor=$fillfactor rebuild=${rebuildAt.isDefined} readers=$readers cap=$cap page=$page inflight=$inflight " +
-        s"serialFirst=${system.settings.config.getBoolean("reactivecqrs.rebuild.serial-first-page")} " +
-        s"ramp=${system.settings.config.getBoolean("reactivecqrs.rebuild.ramp-readers")}")
+      println(s"SUSTAINED minutes=$minutes rate=$rate keys=$keys queries=$queries fillfactor=$fillfactor rebuild=${rebuildAt.isDefined}")
       val start = System.nanoTime()
-      val transactions = sys.props.get("bench.transactionTrace").map { path =>
-        val trace = new TransactionTrace(start)
-        io.reactivecqrs.core.metrics.ReactiveMetrics(system).use(trace)
-        path -> trace
-      }
-      val traces = sys.props.get("bench.queryTrace").map(_ => new java.util.concurrent.ConcurrentLinkedQueue[Array[Long]]())
       var sentCount = 0L
       val perMinute = (0 until minutes).map { minute =>
         val gc = gcMillis()
-        def beginRebuild(): Unit = {
+        if (rebuildAt.contains(minute)) {
           val old = builds(rebuilt).active.get.number
           phase = building
           val asked = System.nanoTime()
@@ -289,8 +201,7 @@ object Sustained {
           }(io.reactivecqrs.core.util.BlockingDispatcher(system)))
         }
         val every = rate / math.max(queries, 1)
-        for (tick <- 0 until rate * 60) {
-          if (tick == offset * rate && rebuildAt.contains(minute)) beginRebuild()
+        for (_ <- 0 until rate * 60) {
           val due = start + sentCount * 1000000000L / rate
           while (System.nanoTime() < due) LockSupport.parkNanos(due - System.nanoTime())
           val now = System.nanoTime()
@@ -307,15 +218,8 @@ object Sustained {
           }(ExecutionContext.parasitic)
           if (queries > 0 && sentCount % every == 0) {
             val target = queryTargets((sentCount / every % queryTargets.size).toInt)
-            val q = GetCounter(ids(random.nextInt(keys)))
-            val sentAt = System.nanoTime()
-            ask(target, q)(60.seconds).onComplete { answer =>
-              val end = System.nanoTime()
-              val elapsed = end - now
-              traces.foreach(_.add(Array(now - start, queryTargets.indexOf(target).toLong, if (atSend == building) 1L else if (atSend == retiring) 2L else 0L,
-                sentAt - now, q.forwardedAt - sentAt, q.dequeuedAt - q.forwardedAt, q.started - q.dequeuedAt,
-                q.acquired - q.started, q.read - q.acquired, q.replying - q.read, end - q.replying, elapsed,
-                q.earlierQueries, q.earlierFlushes, q.earlierOther)))
+            ask(target, GetCounter(ids(random.nextInt(keys))))(60.seconds).onComplete { answer =>
+              val elapsed = System.nanoTime() - now
               queriesMs.record(elapsed)
               atSend.queries.record(elapsed)
               if (target == rebuilt) atSend.replacementQueries.record(elapsed)
@@ -348,15 +252,6 @@ object Sustained {
         phases.map(_.queries.count.toLong).sum == (if (queries == 0) 0L else (sentCount - 1) / (rate / queries) + 1)).isDefined)
       phases.filter(_.commands.count > 0).foreach(_.report())
       require(failures.get == 0, "A command or query failed")
-      transactions.foreach { case (path, trace) => trace.write(path) }
-      traces.foreach { rows =>
-        require(rows.size == phases.map(_.queries.count).sum)
-        scala.util.Using.resource(new java.io.PrintWriter(sys.props("bench.queryTrace"))) { out =>
-          out.println("at,target,phase,dispatch,route,mailbox,flush,acquire,read,release,reply,total,priorQueries,priorFlushes,priorOther")
-          rows.iterator.asScala.foreach(row => out.println(row.mkString(",")))
-          require(!out.checkError(), "Failed to write query trace")
-        }
-      }
       val activeTable = "projection_srebuilt" + builds(rebuilt).active.get.suffix
       DB.readOnly { implicit session =>
         // This listener counts creation as well as increments.
